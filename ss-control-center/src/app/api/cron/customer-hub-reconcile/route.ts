@@ -1,4 +1,4 @@
-/** Retire disabled browser inbox tasks and report Amazon mail-source health. */
+/** Every 15 min: close cases mail shows as answered, build the cards the sync could not (inbox-watch.ts). */
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { inboxStatus, reconcileInbox } from "@/lib/customer-hub/inbox-watch";
@@ -23,7 +23,7 @@ export async function GET(request: NextRequest) {
           startedAt,
           completedAt: new Date(),
           status: result.errors.length ? "error" : "done",
-          itemsSynced: result.built.length,
+          itemsSynced: result.built.length + result.closedByMail.length,
           error: result.errors.join(" | ").slice(0, 1000) || null,
         },
       })

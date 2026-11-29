@@ -1,33 +1,23 @@
 import unittest
-from datetime import datetime, timezone
-from digest import render
+from digest import FAILED, render
+
+TEXT = 'Customer Service — ждут ответа: 1\nПРОСРОЧЕНО · Jason · 114-9973587-4401856'
+
 
 class DigestTest(unittest.TestCase):
-    def test_screen_membership_wins_over_legacy_card_state(self):
-        now = datetime(2026, 11, 9, 13, tzinfo=timezone.utc)
-        rows = [{'storeIndex': 1, 'order': name, 'cardStatus': status} for name, status in
-                [('Dee', 'SENT'), ('Scott', 'SUPERSEDED'), ('Russell', 'CLOSED')]]
-        data = {'source':'seller_central_screen','state':'fresh','lastScanAt': now.isoformat(), 'stale': False, 'threads': rows}
-        self.assertIn('Dee', render(data, now))
-        data['threads'].append({'storeIndex': 1, 'order': 'new', 'cardStatus': 'PUBLISHED'})
-        self.assertIn('new', render(data, now))
-        self.assertIn('Scott', render(data, now))
+    def test_mail_queue_text_is_printed_as_is(self):
+        self.assertEqual(render({'source': 'amazon_mail', 'stale': False, 'digestRu': TEXT}), TEXT)
+        self.assertEqual(render({'source': 'hub_ingest', 'stale': False, 'digestRu': TEXT}), TEXT)
 
-    def test_stale_fail_closed(self):
-        now = datetime(2026, 11, 9, 13, tzinfo=timezone.utc)
-        for at, stale in [('2026-11-09T10:59:59Z', False), ('2026-11-09T13:00:00Z', True), (None, False)]:
-            result = render({'source':'seller_central_screen','state':'fresh','lastScanAt': at, 'stale': stale, 'threads': [{'order':'secret'}]}, now)
-            self.assertNotIn('secret', result)
-            self.assertIn('не удалось проверить', result)
+    def test_nobody_waiting_stays_silent(self):
+        self.assertEqual(render({'source': 'amazon_mail', 'stale': False, 'digestRu': 'NO_REPLY'}), 'NO_REPLY')
 
-    def test_partial_source_never_silently_omits_unreadable_rows(self):
-        now = datetime(2026, 11, 20, 15, tzinfo=timezone.utc)
-        data={'source':'seller_central_screen','state':'fresh','readStatus':'partial','lastScanAt':now.isoformat(),'stale':False,'coverage':{'expected':2,'read':0},'threads':[]}
-        result=render(data,now);self.assertNotEqual(result,'NO_REPLY');self.assertIn('Частичная проверка',result);self.assertIn('0 из 2',result)
+    def test_stale_or_malformed_fails_closed(self):
+        for data in [None, {}, {'source': 'amazon_mail', 'stale': True, 'digestRu': TEXT},
+                     {'source': 'amazon_mail', 'digestRu': TEXT}, {'source': 'amazon_mail', 'stale': False},
+                     {'source': 'seller_central_screen', 'stale': False, 'digestRu': TEXT}]:
+            self.assertEqual(render(data), FAILED)
 
-    def test_mail_never_enters_queue(self):
-        result=render({'source':'amazon_mail','state':'fresh','stale':False,'threads':[{'order':'mail-only'}]})
-        self.assertIn('Не проверено',result);self.assertNotIn('mail-only',result)
 
 if __name__ == '__main__':
     unittest.main()

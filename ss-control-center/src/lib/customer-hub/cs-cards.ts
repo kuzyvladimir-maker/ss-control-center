@@ -1,4 +1,4 @@
-import { assertQueueMembership } from "./screen-inbox";
+import { assertCaseOpen, loadQueueSources } from "./case-queue";
 import { assertSendPolicy } from "./reply-policy";
 import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
 /**
@@ -10,44 +10,68 @@ import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
 import { prisma } from "@/lib/prisma";
 import { enqueueSendTask } from "./cs-tasks";
 import { learnOwnerReply, ownerRuleId } from "./owner-learning";
-import { ALERT_CARD_MESSAGE_ID } from "./inbox-watch";
+import { ALERT_CARD_MESSAGE_ID, urgencyOf } from "./inbox-watch";
 
 /**
- * Cards to post, only for active stores. Legacy alerts are never returned.
- * Every reply card carries `urgency` (overdue / due_soon / card_stale /
- * ok), its Amazon deadline and hours left (owner, 2026-11-01).
+ * Cards to post, only for active stores. Alert cards are never returned
+ * (owner, 2026-11-06: reminders go out as a digest instead).
+ * Every reply card carries `urgency` (overdue / due_soon / card_stale / ok),
+ * its Amazon deadline and hours left (owner, 2026-11-01).
+ *
+ * A card is posted while its case is open per case-queue.ts: mail is the
+ * signal, the Seller Central screen only annotates (owner, 2026-11-29).
  */
 export async function pendingCards(limit = 10) {
-  const allowed = await prisma.buyerMessage.findMany({ where: { storeIndex: { in: ACTIVE_CS_STORES } }, select: { id: true, status: true, responseSentAt: true, storeIndex:true, amazonOrderId:true } });
   const rows = await prisma.csCard.findMany({
-    where: { status: "PENDING", buyerMessageId: { in: allowed.map((m) => m.id) } },
+    where: { status: "PENDING", buyerMessageId: { not: ALERT_CARD_MESSAGE_ID } },
     orderBy: { createdAt: "asc" },
-    take: limit,
+    // Cards of cases answered meanwhile are skipped below; over-fetch so
+    // they cannot crowd out the actionable ones.
+    take: limit * 5,
   });
-  const out = await Promise.all(
-    rows.map(async (r) => {
-      const card = JSON.parse(r.cardJson);
-      if (r.buyerMessageId === ALERT_CARD_MESSAGE_ID || card.kind === "info") return card;
-      const message = allowed.find((m) => m.id === r.buyerMessageId);
-      if (!message || message.responseSentAt || ["SENT", "RESOLVED", "CLOSED"].includes(message.status)) return null;
-      try {const view=await assertQueueMembership(message.storeIndex,message.amazonOrderId);if(card.queueSource!==view.source||card.queueObservedAt!==view.lastScanAt)return null;}catch{return null;}
-      const evidence=await assertQueueMembership(message.storeIndex,message.amazonOrderId);
-      const thread=evidence.threads.find(t=>t.order===message.amazonOrderId)!;
-      return {
-        ...card,
-        urgency: thread.overSla===true?"overdue":thread.overSla===false?"ok":"unknown",
-        urgencyFlags: thread.overSla===true?["overdue"]:[],
-        deadline: thread.deadline,
-        hoursLeft: null,
-      };
-    })
-  );
-  return out.filter((c) => c && c.kind !== "alert");
+  if (!rows.length) return [];
+  const messages = await prisma.buyerMessage.findMany({
+    where: { id: { in: rows.map((r) => r.buyerMessageId) }, storeIndex: { in: ACTIVE_CS_STORES } },
+  });
+  const src = await loadQueueSources();
+  const now = new Date();
+  const out: unknown[] = [];
+  for (const r of rows) {
+    if (out.length >= limit) break;
+    const card = JSON.parse(r.cardJson);
+    if (card.kind === "alert") continue;
+    const message = messages.find((m) => m.id === r.buyerMessageId);
+    if (!message) continue;
+    if (card.kind === "info") {
+      out.push(card);
+      continue;
+    }
+    let evidence;
+    try {
+      evidence = await assertCaseOpen(message, src);
+    } catch {
+      continue;
+    }
+    const u = urgencyOf({ receivedAt: message.receivedAt || message.createdAt, now, card: r, covered: true });
+    out.push({
+      ...card,
+      urgency: u.level,
+      urgencyFlags: u.flags,
+      deadline: u.deadline,
+      hoursLeft: u.hoursLeft,
+      queueSource: evidence.source,
+      screenCheck: evidence.screen,
+    });
+  }
+  return out;
 }
 
 export async function markPublished(cardId: string, telegramMessageId: string) {
-  const card=await prisma.csCard.findUniqueOrThrow({where:{id:cardId}});
-  if(JSON.parse(card.cardJson).kind!=="info"){const m=await prisma.buyerMessage.findUniqueOrThrow({where:{id:card.buyerMessageId}});const view=await assertQueueMembership(m.storeIndex,m.amazonOrderId);const payload=JSON.parse(card.cardJson);if(payload.queueSource!==view.source||payload.queueObservedAt!==view.lastScanAt)throw Error("Historical card has no current screen provenance");}
+  const card = await prisma.csCard.findUniqueOrThrow({ where: { id: cardId } });
+  if (JSON.parse(card.cardJson).kind !== "info") {
+    const m = await prisma.buyerMessage.findUniqueOrThrow({ where: { id: card.buyerMessageId } });
+    await assertCaseOpen(m);
+  }
   const res = await prisma.csCard.updateMany({
     where: { id: cardId, status: "PENDING" },
     data: { status: "PUBLISHED", telegramMessageId, publishedAt: new Date() },

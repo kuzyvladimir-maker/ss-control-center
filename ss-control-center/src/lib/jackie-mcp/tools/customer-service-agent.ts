@@ -238,7 +238,7 @@ const cardSetReply: JackieTool = {
 const inboxStatusTool: JackieTool = {
   name: "cs_inbox_status",
   description:
-    "Seller Central screen-only queue: separate metrics, lastSuccessfulCheckAt, unknown/stale and thread/card links. Mail never establishes the current queue. Counts are null without fresh screen evidence. Walmart/eBay/TikTok are not covered. reconcile=true only retires disabled Chrome inbox tasks; no browser scans, buyer sends or alert cards.",
+    "Customer Service queue (owner 2026-11-29: mail is the signal). Open cases with Amazon's 24-hour deadline, hours left, card and send state; a buyer email opens a case, Amazon's reply confirmation closes it; the Seller Central screen snapshot is only a cross-check (screenCheck). digestRu is the ready reminder text. Counts are null only when mail was not read for 45+ min. Walmart/eBay/TikTok are not covered. reconcile=true closes mail-answered cases and builds missing cards first.",
   // reconcile=true retires disabled tasks; the plain call only reads.
   write: true,
   input_schema: { type: "object", properties: { reconcile: { type: "boolean" } }, additionalProperties: false },
@@ -331,7 +331,7 @@ const cardAuditTool: JackieTool = {
 
 const openThreadsTool: JackieTool = {
   name: "cs_open_threads",
-  description: "Only fresh account-bound Seller Central screen evidence. Separate Response needed, unread, Over SLA and Reported unresolved metrics. Unknown/stale returns no current threads; never infer queue from mail history.",
+  description: "Open buyer cases, mail-driven (owner 2026-11-29): order, buyer, deadline, hoursLeft, urgency, card link, mail verdict and Seller Central screenCheck. digestRu is the ready reminder text (NO_REPLY when nobody waits).",
   write: false,
   input_schema: { type: "object", properties: {}, additionalProperties: false },
   handler: async () => openThreads(),

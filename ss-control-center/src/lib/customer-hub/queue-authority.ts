@@ -1,4 +1,7 @@
-/** Only account-bound Seller Central screen evidence can establish a current queue. */
+/**
+ * Seller Central screen snapshot: validation and view. Since 2026-11-29 it is a
+ * cross-check only — the queue itself is mail-driven (case-queue.ts).
+ */
 export const QUEUE_SOURCE = 'seller_central_screen';
 export const QUEUE_TTL_MS = 60 * 60_000;
 export interface ScreenSnapshot {

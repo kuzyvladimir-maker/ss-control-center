@@ -24,8 +24,9 @@ export async function closeAnsweredByReply(
   via: "SELLER_CENTRAL" | "VPS_AGENT",
   opts: { exceptId?: string; skip?: (messageId: string) => Promise<boolean> } = {}
 ): Promise<string[]> {
-  // Email confirmations remain history evidence; they cannot complete a SEND.
-  if(via !== "VPS_AGENT") return [];
+  // Owner, 2026-11-29: Amazon's "Your e-mail to …" confirmation is the signal
+  // that a case is handled — a reply typed by hand in Seller Central closes it
+  // here. (Between 18.11 and 29.11 only a verified VPS send could.)
   const open = await prisma.buyerMessage.findMany({
     where: {
       storeIndex,

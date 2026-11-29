@@ -1,4 +1,4 @@
-import { screenInbox } from "@/lib/customer-hub/screen-inbox";
+import { openThreads } from "@/lib/customer-hub/inbox-watch";
 /**
  * Jackie MCP tools — Customer Hub.
  *
@@ -40,8 +40,9 @@ const messagesList: JackieTool = {
     const status = optionalString(args, "status") ?? "unread";
     const limit = optionalNumber(args, "limit") ?? 50;
     if(['unread','response_needed','active'].includes(status)){
-      if(channel!=='AMAZON_SALUTEM')return {source:'seller_central_screen',state:'not_covered',count:null,messages:[]};
-      const q=await screenInbox();return {...q,count:status==='unread'?q.metrics.unread:q.metrics.responseNeeded,messages:status==='unread'?[]:q.threads,metric:status==='unread'?'unread':'responseNeeded'};
+      if(channel!=='AMAZON_SALUTEM')return {source:'amazon_mail',state:'not_covered',count:null,messages:[]};
+      // Mail-driven queue (owner, 2026-11-29). "unread" has no mail equivalent.
+      const q=await openThreads();return {...q,count:status==='unread'?null:q.metrics.responseNeeded,messages:status==='unread'?[]:q.threads,metric:status==='unread'?'unread':'responseNeeded'};
     }
 
     const channelTag = channel === "WALMART" ? "Walmart" : "Amazon";
