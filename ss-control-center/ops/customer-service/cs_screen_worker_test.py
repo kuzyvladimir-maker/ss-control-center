@@ -46,15 +46,15 @@ class PartialCycleTest(unittest.TestCase):
    self.assertIsNone(result['metrics']['overSla']);self.assertEqual(result['threadErrors'][0]['row'],0)
 
 class NotificationTest(unittest.TestCase):
- def test_delivery_failure_is_persisted_not_silenced(self):
+ def test_failed_screen_read_is_recorded_and_never_sent_to_the_owner(self):
   import tempfile,json
   from pathlib import Path
   from unittest.mock import patch
   import cs_screen_worker as w
-  with tempfile.TemporaryDirectory() as d,patch.object(w,'notify_once',side_effect=TimeoutError()):
+  with tempfile.TemporaryDirectory() as d,patch.object(w,'notify_once') as send:
    w.notify_failure('SLA unreadable',Path(d))
    saved=json.loads((Path(d)/'notification.json').read_text())
-   self.assertEqual(saved['state'],'unconfirmed');self.assertEqual(saved['error'],'TimeoutError')
+   self.assertEqual(saved,{'state':'recorded','reason':'SLA unreadable'});send.assert_not_called()
  def test_new_episode_only_after_absence(self):
   from cs_screen_worker import arrival_keys
   k,s=arrival_keys(['order'],{});self.assertEqual(k['order'],'arrival:order')
@@ -307,8 +307,222 @@ class UiaWakeTest(unittest.TestCase):
         import cs_screen_worker as w
         import cs_uia_reader as reader
         with patch.object(reader, 'read_inbox', side_effect=ValueError('UIA refused: seller_document')) as read:
-            w.wake_uia_page()
-        read.assert_called_once_with(own_rdp=True)
+            self.assertEqual(w.wake_uia_page(), 'UIA refused: seller_document')
+        # The first request may only build Chrome's tree: exactly one more read, both connected.
+        self.assertEqual([c.kwargs for c in read.call_args_list], [dict(own_rdp=True)] * 2)
+
+    def test_wake_outcome_is_recorded_without_page_text(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        import cs_uia_reader as reader
+        for effect, want in ((None, 'read'), (ValueError('UIA refused: page_layout'), 'UIA refused: page_layout'),
+                             (ValueError('UIA result invalid: row text Buyer Name'), 'failed')):
+            with self.subTest(want=want), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(reader, 'read_inbox', side_effect=effect, return_value={'rows': []}):
+                self.assertEqual(w.wake_uia_page(Path(directory)), want)
+                self.assertEqual(json.loads((Path(directory)/'uia-wake.json').read_text())['outcome'], want)
+
+
+class UiaZoomFitTest(unittest.TestCase):
+    """Live 2026-11-29: at the calibrated 75% zoom rows 4-5 of 5 were offscreen, so no cycle could
+    click them. The connected wake reads zoom the browser out until every row centre hits."""
+
+    def inbox(self, clickable):
+        from cs_uia_reader_test import ROW
+        import copy
+        rows = []
+        for i in range(5):
+            row = copy.deepcopy(ROW)
+            row.update(buyer=f'Buyer {i}', active=(i == 0))
+            hit = i < clickable or i == 0
+            row['rect'].update(offscreen=not hit, centerHitsRow=hit)
+            rows.append(row)
+        return {'rows': rows}
+
+    def run_wake(self, inboxes, in_front=True):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        import cs_uia_reader as reader
+        with tempfile.TemporaryDirectory() as directory, patch.object(w, 'ZOOM_CHANGED', False), \
+             patch.object(reader, 'read_inbox', side_effect=inboxes) as read, \
+             patch.object(w, 'hands') as hands, patch.object(w.time, 'sleep'), \
+             patch.object(w, 'activate_own_window', side_effect=lambda f, label: (f/label) if in_front else None):
+            import json
+            outcome = w.wake_uia_page(Path(directory))
+            record = json.loads((Path(directory)/'uia-wake.json').read_text())
+            return outcome, record, [c.args for c in hands.call_args_list if c.args[0] == 'key'], \
+                read.call_count, w.ZOOM_CHANGED
+
+    def test_zooms_out_one_step_at_a_time_until_every_row_is_clickable(self):
+        outcome, record, keys, reads, changed = self.run_wake([self.inbox(3), self.inbox(4), self.inbox(5)])
+        self.assertEqual((outcome, reads, changed), ('read', 3, True))
+        self.assertEqual(keys, [('key', 'ctrl+minus')] * 2)
+        self.assertEqual([a['clickable'] for a in record['attempts']], [False, False, True])
+        self.assertNotIn('Buyer', json_dump(record))
+
+    def test_no_zoom_when_rows_already_fit_or_read_refused(self):
+        outcome, _, keys, reads, changed = self.run_wake([self.inbox(5)])
+        self.assertEqual((outcome, keys, reads, changed), ('read', [], 1, False))
+        outcome, _, keys, reads, changed = self.run_wake([ValueError('UIA refused: counters')] * 2)
+        self.assertEqual((outcome, keys, reads, changed), ('UIA refused: counters', [], 2, False))
+
+    def test_zoom_is_bounded_and_needs_our_tab_in_front(self):
+        import cs_screen_worker as w
+        _, _, keys, reads, _ = self.run_wake([self.inbox(1)] * 10)
+        self.assertEqual((len(keys), reads), (w.UIA_ZOOM_OUT_MAX, w.UIA_ZOOM_OUT_MAX + 1))
+        _, _, keys, reads, changed = self.run_wake([self.inbox(1)], in_front=False)
+        self.assertEqual((keys, reads, changed), ([], 1, False))
+
+    def test_close_restores_calibrated_zoom_before_closing_only_our_tab(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        for in_front, want in ((True, [('key', 'ctrl+0')] + [('key', 'ctrl+minus')] * 3 + [('key', 'ctrl+w')]),
+                               (False, [])):
+            with self.subTest(in_front=in_front), patch.object(w, 'TAB_OPENED', True), \
+                 patch.object(w, 'ZOOM_CHANGED', True), patch.object(w, 'hands') as hands, \
+                 patch.object(w.time, 'sleep'), patch.object(w, 'own_tab_in_front', return_value=in_front), \
+                 patch.object(w, 'activate_own_window', return_value=Path('/x.png') if in_front else None):
+                self.assertEqual(w.close_own_tab(folder=Path('/nonexistent')), in_front)
+                self.assertEqual([c.args for c in hands.call_args_list if c.args[0] == 'key'], want)
+                self.assertEqual(w.ZOOM_CHANGED, not in_front)
+
+    def test_collector_takes_a_new_screen_baseline_after_zooming(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        import cs_uia_reader as reader
+
+        def wake(folder):
+            w.ZOOM_CHANGED = True
+            return 'read'
+        seen = []
+        tests = UiaCollectorTest()
+        inboxes = [tests.fixture(count=2)[0], tests.fixture(count=2)[0],
+                   tests.fixture(count=2, active=1)[0], tests.fixture(count=2, active=1)[0]]
+        with tempfile.TemporaryDirectory() as directory, patch.object(w, 'ZOOM_CHANGED', False), \
+             patch.object(w, 'TAB_OPENED', False), \
+             patch.object(w, 'focus_default_profile', side_effect=lambda f, **k: (setattr(w, 'TAB_OPENED', True), f/'focus.png')[1]), \
+             patch.object(w, 'hands'), patch.object(w, 'close_own_tab', return_value=True), \
+             patch.object(w, 'activate_own_window', side_effect=lambda f, label: f/(label+'-active.png')), \
+             patch.object(w, 'start_uia_rdp'), patch.object(w, 'stop_uia_rdp'), patch.object(w, 'transport_owner', return_value=None), \
+             patch.object(w, 'verify_uia_screen', side_effect=lambda before, now: seen.append(before.name)), \
+             patch.object(w, 'wake_uia_page', side_effect=wake), patch.object(reader, 'read_inbox', side_effect=inboxes), \
+             patch.object(reader, 'read_thread', side_effect=tests.fixture(count=2)[1]), patch.object(w.time, 'sleep'):
+            w.collect_uia(Path(directory))
+        self.assertEqual(seen, ['uia-zoomed-active.png'])
+
+
+class UiaActivateTest(unittest.TestCase):
+    """Live 2026-11-29: after a connected read the reader task's console had taken the foreground."""
+
+    def run_activate(self, shots, gap_empty=True, url='sellercentral.amazon.com/messaging/inbox?fi=x', frame='unknown'):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        with tempfile.TemporaryDirectory() as directory, patch.object(w, 'hands') as hands, \
+             patch.object(w.time, 'sleep'), patch.object(w, 'own_tab_in_front', side_effect=shots), \
+             patch.object(w, 'tab_strip_gap_empty', return_value=gap_empty), \
+             patch.object(w, 'frame_profile', return_value=frame), patch.object(w, 'ocr', return_value=url):
+            result = w.activate_own_window(Path(directory), 'probe')
+            return None if result is None else result.name, [c.args for c in hands.call_args_list if c.args[0] == 'click']
+
+    def test_active_window_needs_no_click(self):
+        self.assertEqual(self.run_activate([True]), ('probe.png', []))
+
+    def test_inactive_window_is_activated_on_the_empty_tab_strip_only(self):
+        self.assertEqual(self.run_activate([False, True]), ('probe-active.png', [('click', '1210', '20')]))
+        self.assertEqual(self.run_activate([False, False]), (None, [('click', '1210', '20')]))
+        for kwargs in (dict(gap_empty=False), dict(url='sellercentral.amazon.com/home'), dict(frame='tiktok')):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.run_activate([False], **kwargs), (None, []))
+
+    def test_gap_check_rejects_a_tab_in_the_drag_area(self):
+        import tempfile
+        from pathlib import Path
+        import cs_screen_worker as w
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest('Pillow unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'s.png'
+            image = Image.new('RGB', (1366, 768), (223, 231, 245))
+            image.save(path)
+            self.assertTrue(w.tab_strip_gap_empty(path))
+            ImageDraw.Draw(image).text((1185, 12), 'Am', fill='black')
+            image.save(path)
+            self.assertFalse(w.tab_strip_gap_empty(path))
+
+
+def json_dump(value):
+    import json
+    return json.dumps(value)
+
+
+class ReviewCardTest(unittest.TestCase):
+    def test_cards_go_to_the_hub_only_never_to_telegram_or_the_retired_receipt(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        payload = {'observedAt': 'now', 'evidenceRef': 'ref', 'threads': [
+            {'order': '000-0000000-0000001', 'buyer': 'A', 'overSla': True},
+            {'order': '000-0000000-0000002', 'buyer': 'B', 'overSla': None}]}
+        keys = {'000-0000000-0000001': 'arrival:1', '000-0000000-0000002': 'arrival:2:2'}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(w, 'post', side_effect=lambda body, endpoint: {'cardId': body['requestId']}) as post, \
+             patch.object(w, 'notify_once') as notify, patch.object(w, 'run') as run:
+            w.post_review_cards(payload, keys, Path(directory))
+            self.assertEqual(len(list(Path(directory).glob('card-*.json'))), 2)
+        self.assertEqual([(c.args[0]['requestId'], c.args[1]) for c in post.call_args_list],
+                         [('arrival:1', 'screen-review'), ('arrival:2:2', 'screen-review')])
+        self.assertEqual(post.call_args_list[1].args[0]['facts'][1]['value'], 'Не проверено')
+        notify.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(hasattr(w, 'mark_published'))
+
+
+class UiaScreenCompareTest(unittest.TestCase):
+    def shots(self, directory, *changes):
+        from PIL import Image, ImageDraw
+        before, after = directory/'before.png', directory/'after.png'
+        Image.new('RGB', (1366, 768), 'white').save(before)
+        image = Image.new('RGB', (1366, 768), 'white')
+        for change in changes:
+            ImageDraw.Draw(image).rectangle(change, fill='black')
+        image.save(after)
+        return before, after
+
+    def test_taskbar_clock_change_is_ignored_page_change_is_not(self):
+        import tempfile
+        from pathlib import Path
+        import cs_screen_worker as w
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest('Pillow unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            w.verify_uia_screen(*self.shots(Path(directory), (1280, 735, 1330, 760)))  # tray clock
+            with self.assertRaisesRegex(ValueError, 'screen changed'):
+                w.verify_uia_screen(*self.shots(Path(directory), (200, 700, 220, 727)))  # page bottom edge
+            w.verify_uia_screen(*self.shots(Path(directory), (1189, 185, 1198, 194)))  # animated indicator dot
+            # Live pair 2026-11-29: the dot plus two 2-pixel flickers far apart.
+            w.verify_uia_screen(*self.shots(Path(directory), (1189, 185, 1198, 194), (1325, 355, 1326, 355),
+                                            (1325, 415, 1326, 415)))
+            for changes in (((140, 340, 240, 420),), ((1189, 185, 1189, 215),), ((10, 10, 40, 20),),
+                            ((100, 100, 110, 110), (112, 100, 122, 110), (124, 100, 134, 110)),  # one wide spot
+                            tuple((30 * i, 300, 30 * i + 9, 309) for i in range(10))):  # too many pixels
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'screen changed'):
+                    w.verify_uia_screen(*self.shots(Path(directory), *changes))
+        self.assertEqual(sorted(w.screen_change_clusters([(0, 0), (3, 3), (20, 20)])), [(0, 0, 4, 4), (20, 20, 21, 21)])
 
     def test_wake_read_is_refused_without_the_collectors_own_transport(self):
         from unittest.mock import patch

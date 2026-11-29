@@ -34,6 +34,8 @@ PAGE_ZOOM_STEPS_DOWN = 3  # Chrome zoom steps below the default: 100% -> 90% -> 
 URL_BAR_BOX = (150,48,830,78)
 TAB_OPENED = False  # this process opened a Seller Central tab through the Run dialog
 RUN_DIALOG_BOX = (0,380,700,728)
+ZOOM_CHANGED = False  # this process zoomed the Seller Central site out (UIA row fit); restore before closing
+UIA_ZOOM_OUT_MAX = 4  # Chrome zoom steps below the calibrated 75%: 67 -> 50 -> 33 -> 25
 
 
 def run(args, **kw):
@@ -139,16 +141,61 @@ def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3, *, normali
     raise ValueError('Default Chrome profile not focused: '+last)
 
 
+def own_tab_in_front(shot):
+    """The front window is the Default profile and its address bar shows the messaging inbox."""
+    return frame_profile(shot)=='default' and re.search(r'messaging/inbox',ocr(shot,URL_BAR_BOX,7).replace(' ','')) is not None
+
+
+TAB_STRIP_GAP = (1180,6,1240,34)  # empty drag area of Chrome's tab strip, between '+' and the window buttons
+
+
+def tab_strip_gap_empty(path):
+    """No tab reaches into the drag area: every pixel there is the plain frame colour."""
+    from PIL import Image
+    with Image.open(path) as image:
+        lo,hi=zip(*image.convert('RGB').crop(TAB_STRIP_GAP).getextrema())
+    return max(h-l for l,h in zip(lo,hi))<=12
+
+
+def activate_own_window(folder, label):
+    """Return a screenshot proving our tab is in front of an ACTIVE Default window, or None.
+    A connected UIA read starts the reader task, whose hidden console takes the foreground:
+    Chrome is left inactive (live 2026-11-29, frame colour 'unknown'), and keys would go nowhere.
+    Re-activate it with one click on the empty drag area of its own tab strip — browser frame,
+    not the page — only while that area is provably empty and the address bar still shows the
+    inbox; then prove our tab is in front again."""
+    shot=folder/f'{label}.png';hands('shot',shot)
+    if own_tab_in_front(shot): return shot
+    if frame_profile(shot)=='tiktok' or not tab_strip_gap_empty(shot): return None
+    if not re.search(r'messaging/inbox',ocr(shot,URL_BAR_BOX,7).replace(' ','')): return None
+    gx0,gy0,gx1,gy1=TAB_STRIP_GAP
+    hands('click',str((gx0+gx1)//2),str((gy0+gy1)//2));time.sleep(1)
+    shot=folder/f'{label}-active.png';hands('shot',shot)
+    return shot if own_tab_in_front(shot) else None
+
+
+def restore_page_zoom():
+    """Put Seller Central back at the zoom every OCR box is calibrated for (75%), the same keys
+    focus_default_profile(normalize_zoom=True) sends. Chrome keeps zoom per site, so the level
+    holds for the operator's other Seller Central tabs after our tab closes."""
+    global ZOOM_CHANGED
+    hands('key','ctrl+0');time.sleep(1)
+    for _ in range(PAGE_ZOOM_STEPS_DOWN): hands('key','ctrl+minus');time.sleep(1)
+    ZOOM_CHANGED=False
+
+
 def close_own_tab(shot=None, folder=None):
     """Close the Seller Central tab this process opened — only when it is provably the tab
     in front (Default profile frame, messaging inbox in the address bar). A failed cycle
-    used to leave its tab behind: twelve had piled up by 29.11."""
+    used to leave its tab behind: twelve had piled up by 29.11. A zoom this process changed
+    is restored first, while the tab is still proven ours."""
     global TAB_OPENED
     if not TAB_OPENED: return False
     try:
         if shot is None:
-            shot=folder/'tab-close.png';hands('shot',shot)
-        if frame_profile(shot)=='default' and re.search(r'messaging/inbox',ocr(shot,URL_BAR_BOX,7).replace(' ','')):
+            shot=activate_own_window(folder,'tab-close')
+        if shot is not None and own_tab_in_front(shot):
+            if ZOOM_CHANGED: restore_page_zoom()
             hands('key','ctrl+w');TAB_OPENED=False;return True
     except (ValueError,subprocess.SubprocessError,OSError):
         pass
@@ -277,13 +324,51 @@ def stop_uia_rdp():
         raise ValueError('UIA could not disconnect its RDP transport')
 
 
+UIA_TASKBAR_TOP = 728  # Windows taskbar (clock, tray badges) occupies y 728-767 of the 1366x768 desktop
+UIA_SCREEN_JITTER = 24  # px: largest isolated animated spot tolerated on reconnect
+UIA_SCREEN_MAX_CHANGED = 600  # px: total changed pixels tolerated on reconnect
+
+
+def screen_change_clusters(points, gap=4):
+    """Group changed pixels that lie within `gap` px of each other; return each group's bbox."""
+    remaining = set(points)
+    boxes = []
+    while remaining:
+        stack = [remaining.pop()]
+        x0 = x1 = stack[0][0]; y0 = y1 = stack[0][1]
+        while stack:
+            x, y = stack.pop()
+            x0, x1, y0, y1 = min(x0, x), max(x1, x), min(y0, y), max(y1, y)
+            near = [q for q in remaining if abs(q[0] - x) <= gap and abs(q[1] - y) <= gap]
+            for q in near:
+                remaining.discard(q)
+            stack.extend(near)
+        boxes.append((x0, y0, x1 + 1, y1 + 1))
+    return boxes
+
+
 def verify_uia_screen(before, current):
     from PIL import Image, ImageChops
     with Image.open(before) as previous, Image.open(current) as now:
         if previous.size != (1366, 768) or now.size != previous.size:
             raise ValueError('UIA RDP screen dimensions changed')
-        if ImageChops.difference(previous.convert('RGB'), now.convert('RGB')).getbbox():
-            raise ValueError('UIA screen changed during RDP reconnect')
+        # The taskbar clock changes every minute, and a row cycle (reads + reconnect) takes
+        # about 25 s: compare everything above the taskbar, which holds the whole Chrome window.
+        box = (0, 0, 1366, UIA_TASKBAR_TOP)
+        mask = ImageChops.difference(previous.convert('RGB').crop(box), now.convert('RGB').crop(box)).convert('L')
+    changed = sum(mask.histogram()[1:])
+    if not changed:
+        return
+    # Seller Central animates an indicator dot (next to 'Manage automated responses'; live
+    # 2026-11-29 a 10x10 box at 1189,185, ~70 px) and a few edge pixels flicker. Tolerate small,
+    # isolated spots only: a row swap, scroll, dialog or navigation changes far more, and the
+    # disconnected read after every click proves the row identities and the active row anyway.
+    if changed > UIA_SCREEN_MAX_CHANGED:
+        raise ValueError('UIA screen changed during RDP reconnect')
+    width = mask.size[0]
+    points = [(i % width, i // width) for i, v in enumerate(mask.tobytes()) if v]
+    if any(x1 - x0 > UIA_SCREEN_JITTER or y1 - y0 > UIA_SCREEN_JITTER for x0, y0, x1, y1 in screen_change_clusters(points)):
+        raise ValueError('UIA screen changed during RDP reconnect')
 
 
 def uia_row_identity(row):
@@ -314,16 +399,49 @@ def verify_uia_inbox(inbox):
     return inbox['counters'], identities
 
 
-def wake_uia_page():
-    """Chrome builds a page's accessibility tree on first request, and only while the desktop
-    is rendered: on a fresh tab a disconnected read finds the browser shell alone (two live
-    runs on 2026-11-29 refused 'seller_document'). Ask once under our own RDP connection; the
-    answer is discarded — the reads that count happen after the disconnect."""
+def uia_rows_clickable(inbox):
+    """Every row the collector must click has its centre on its own visible hit target."""
+    return all(row['active'] or (not row['rect']['offscreen'] and row['rect']['centerHitsRow']) for row in inbox['rows'])
+
+
+def wake_uia_page(folder=None):
+    """Chrome builds a page's accessibility tree on first request. Ask under our own RDP
+    connection; the reads that count happen after the disconnect.
+
+    The same connected reads measure the row geometry. At the calibrated 75% zoom the case list
+    shows about two and a half rows (live 2026-11-29: rows 4-5 of 5 offscreen, row 3 clipped), and
+    a row that is not on screen cannot be clicked. So zoom the browser out one step at a time
+    (Chrome's own Ctrl+minus accelerator: no page control, nothing on Amazon changes) until every
+    row's centre hits it, at most UIA_ZOOM_OUT_MAX steps. close_own_tab restores 75%.
+    Only outcome classes and counts are kept (no page text)."""
     from cs_uia_reader import read_inbox
-    try:
-        read_inbox(own_rdp=True)
-    except ValueError:
-        pass
+    global ZOOM_CHANGED
+    attempts = []
+    retried = False
+    while True:
+        try:
+            inbox = read_inbox(own_rdp=True)
+            outcome = 'read'
+        except ValueError as error:
+            inbox = None
+            outcome = str(error) if str(error).startswith('UIA refused: ') else 'failed'
+        fits = inbox is not None and uia_rows_clickable(inbox)
+        steps = sum(a['zoomOut'] for a in attempts)
+        attempts.append({'outcome': outcome, 'zoomOut': 0, 'zoomOutTotal': steps,
+                         'rows': None if inbox is None else len(inbox['rows']), 'clickable': fits})
+        if inbox is None:
+            if retried: break
+            retried = True  # The first request may only have built the tree: ask once more.
+            continue
+        if fits or steps >= UIA_ZOOM_OUT_MAX: break
+        # Keys go only to our proven, active tab.
+        if folder is None or activate_own_window(folder, f'uia-zoom-{steps}') is None: break
+        ZOOM_CHANGED = True
+        hands('key', 'ctrl+minus'); time.sleep(2)
+        attempts[-1]['zoomOut'] = 1
+    if folder is not None:
+        (folder/'uia-wake.json').write_text(json.dumps({'outcome': attempts[-1]['outcome'], 'attempts': attempts, 'at': stamp()}))
+    return attempts[-1]['outcome']
 
 
 def collect_uia(folder):
@@ -335,7 +453,13 @@ def collect_uia(folder):
         before = focus_default_profile(folder, normalize_zoom=False)
         if not TAB_OPENED:
             raise ValueError('UIA inbox tab was not opened by this run')
-        wake_uia_page()
+        wake_uia_page(folder)
+        if ZOOM_CHANGED:
+            # New baseline for the reconnect screen comparison, taken with Chrome active again:
+            # a reconnected desktop shows it active (live 2026-11-29).
+            before = activate_own_window(folder, 'uia-zoomed')
+            if before is None:
+                raise ValueError('UIA could not re-activate its own tab after zooming')
         stop_uia_rdp()
         connected = False
         inbox = read_inbox()
@@ -424,13 +548,10 @@ def notify_once(key,text,seconds=None):
 
 
 def notify_failure(reason,folder):
-    key='failure:'+hashlib.sha256(reason.encode()).hexdigest()
-    try:
-        message_id=notify_once(key,'Проверка не выполнилась: '+reason,7200)
-        result={'state':'sent' if message_id else 'throttled_or_pending','messageId':message_id,'reason':reason}
-    except Exception as error:
-        result={'state':'unconfirmed','reason':reason,'error':type(error).__name__}
-        print(json.dumps({'notification':result}),flush=True)
+    """A failed screen read is recorded, not announced. Since 2026-11-29 the screen is only a
+    cross-check of the mail-driven queue: the hub already shows 'screen not checked', and a
+    Telegram note about it every two hours was noise in the owner's topic."""
+    result={'state':'recorded','reason':reason}
     (folder/'notification.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
 
 
@@ -446,19 +567,29 @@ def arrival_keys(orders, previous):
     return keys,result
 
 
-def mark_published(card_id,message_id):
-    import requests
-    e=env_file(ROOT/'.secrets/cs_scan.env');token=e.get('JACKIE_API_TOKEN') or e['SSCC_API_TOKEN']
-    r=requests.post('https://salutemsolutions.info/api/mcp',headers={'Authorization':'Bearer '+token},json={'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'cs_card_published','arguments':{'card_id':card_id,'telegram_message_id':str(message_id)}}},timeout=60)
-    if r.status_code!=200:raise ValueError('Card publication receipt could not be saved')
-    x=r.json()
-    if x.get('error') or x.get('result',{}).get('isError'):raise ValueError('Card publication receipt rejected')
+def post_review_cards(payload, keys, folder):
+    """Hand every visible thread to the command center as a screen-review card.
+    The hub stores it idempotently by requestId and announces ready cards to the owner itself
+    (owner, 2026-11-29: Jackie and the collectors are out of the card chain; the hub's
+    cs_card_published tool now refuses every call). So nothing is sent to Telegram from here:
+    the old collector-side note + receipt failed the first full UIA cycle after a successful
+    snapshot (live 2026-11-29) and would have announced each card twice."""
+    for t in payload['threads']:
+        key=keys[t['order']]
+        card=post({'requestId':key,'order':t['order'],'buyer':t['buyer'],
+            'observedAt':payload['observedAt'],'evidenceRef':payload['evidenceRef'],
+            'clientText':'Новое обращение в Response needed; текст требует полного чтения.',
+            'facts':[{'what':'Покупатель','value':t['buyer']},{'what':'Over SLA','value':'Не проверено' if t['overSla'] is None else 'Да' if t['overSla'] else 'Нет'}],
+            'decisionRu':'Прочитать полную ветку и подготовить ответ для одобрения.',
+            'missing':['Текст обращения, факты заказа и доставки ещё не разобраны.']},'screen-review')
+        (folder/('card-'+t['order']+'.json')).write_text(json.dumps(card,ensure_ascii=False))
+
 
 def main():
     os.umask(0o077);STATE.mkdir(parents=True,exist_ok=True)
     folder=STATE/dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ');folder.mkdir()
     acquired=False; started=False; uia=False; phase='lease'
-    globals()['TAB_OPENED']=False
+    globals()['TAB_OPENED']=False; globals()['ZOOM_CHANGED']=False
     try:
         run(['python3',SCRIPTS/'ss_screen_lease.py','acquire','--owner',OWNER,'--mode','worker','--seconds','900']);acquired=True
         phase='direct preflight'
@@ -494,20 +625,7 @@ def main():
         if any(e['field']=='identity' for e in payload.get('threadErrors',[])): visible+= [k for k,v in previous.items() if v.get('active') and k not in visible]
         keys,updated=arrival_keys(visible,previous)
         tmp=episodes.with_suffix('.tmp');tmp.write_text(json.dumps(updated));tmp.replace(episodes)
-        for t in payload['threads']:
-            key=keys[t['order']]
-            ledger=STATE/'notifications.json'
-            known=json.loads(ledger.read_text()) if ledger.exists() else {}
-            if key not in known:
-                card=post({'requestId':key,'order':t['order'],'buyer':t['buyer'],
-                    'observedAt':payload['observedAt'],'evidenceRef':payload['evidenceRef'],
-                    'clientText':'Новое обращение в Response needed; текст требует полного чтения.',
-                    'facts':[{'what':'Покупатель','value':t['buyer']},{'what':'Over SLA','value':'Не проверено' if t['overSla'] is None else 'Да' if t['overSla'] else 'Нет'}],
-                    'decisionRu':'Прочитать полную ветку и подготовить ответ для одобрения.',
-                    'missing':['Текст обращения, факты заказа и доставки ещё не разобраны.']},'screen-review')
-                (folder/('card-'+t['order']+'.json')).write_text(json.dumps(card,ensure_ascii=False))
-                message_id=notify_once(key,card['textRu'])
-                if message_id: mark_published(card['cardId'],message_id)
+        post_review_cards(payload,keys,folder)
         state='partial' if payload.get('threadErrors') else 'ok'
         (folder/'result.json').write_text(json.dumps({'state':state,'at':stamp(),'observedAt':payload['observedAt']}))
         print(json.dumps({'state':state,'evidence':str(folder),'observedAt':payload['observedAt']}))

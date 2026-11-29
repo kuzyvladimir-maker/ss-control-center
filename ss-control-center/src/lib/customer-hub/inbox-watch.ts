@@ -90,6 +90,7 @@ const MESSAGE_SELECT = {
   amazonOrderId: true,
   gmailThreadId: true,
   gmailMessageId: true,
+  source: true,
   receivedAt: true,
   createdAt: true,
   status: true,
@@ -133,7 +134,10 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
     const at = (m: (typeof msgs)[number]) => (m.receivedAt || m.createdAt).getTime();
     list.sort((a, b) => at(a) - at(b));
     const oldest = list[0];
-    const newest = list[list.length - 1];
+    // A row created from the Seller Central screen is only a cross-check: it
+    // never outranks the buyer's own email as the message the card is for.
+    const fromMail = list.filter((m) => m.source !== "screenshot");
+    const newest = (fromMail.length ? fromMail : list)[(fromMail.length ? fromMail : list).length - 1];
     // Coverage is judged on the NEWEST message: a card built before the
     // buyer's follow-up does not answer the follow-up.
     const card = cards.find((c) => c.buyerMessageId === newest.id) || null;

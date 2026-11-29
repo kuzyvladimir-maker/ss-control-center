@@ -16,9 +16,20 @@ export function validateReview(x:ScreenReview, now=Date.now()) {
  if(x.draftEn)assertSendPolicy(x.draftEn,null,false);
  return x;
 }
-/** Stores a draft for owner review only. Never calls a buyer transport or learns approval. */
+/**
+ * Stores a draft for owner review only. Never calls a buyer transport or learns approval.
+ *
+ * Since 2026-11-29 the queue is mail-driven and the screen is a cross-check. A thread the
+ * screen shows is turned into a card ONLY when the hub holds no open case for that order from
+ * the buyer's own email — otherwise the screen row would become the "newest message" of the
+ * case and hide the real card with the facts and the reply (it did, on the first UI Automation
+ * run: five empty review cards replaced five prepared ones in the queue).
+ */
 export async function screenReview(input:ScreenReview) {
- const x=validateReview(input); const queue=await assertQueueMembership(1,x.order);
+ const x=validateReview(input);
+ const mailCase=await prisma.buyerMessage.findFirst({where:{storeIndex:1,amazonOrderId:x.order,direction:'incoming',source:{not:'screenshot'},status:{in:['NEW','ANALYZED']},responseSentAt:null},select:{id:true}});
+ if(mailCase)return {skipped:true,reason:'An open case from the buyer\'s email already exists for this order',messageId:mailCase.id};
+ const queue=await assertQueueMembership(1,x.order);
  const id='scr-'+createHash('sha256').update(x.requestId).digest('hex').slice(0,20);
  const existing=await prisma.csCard.findUnique({where:{id}});
  if(existing)return JSON.parse(existing.cardJson);

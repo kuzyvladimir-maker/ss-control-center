@@ -66,27 +66,65 @@ function CenterHitsRow($row) {
     } catch { return $false }
     $false
 }
+function SelectPage($docs) {
+    # Exactly one Document of the bound window may hold the inbox page. Two are ambiguous.
+    $pages = @(
+        foreach ($doc in $docs) {
+            $nodes.Clear()
+            Walk $doc -1 0
+            if (@(ScopedClass $nodes[0] 'cases-inbox').Count) { $doc }
+        }
+    )
+    $nodes.Clear()
+    if ($pages.Count -gt 1) { Refuse 'page_layout' }
+    if ($pages.Count -eq 1) { return $pages[0] }
+    $null
+}
+function AccountIdentity($root) {
+    # The Seller Central header sits INSIDE the 'cases-inbox' container, and the open thread
+    # repeats the buyer's country ('buyer-lop-text' -> 'United States'), so counting labels
+    # outside the page matched nothing (live 2026-11-29). Read the account switcher itself.
+    $switcher = One @(Inside $root | Where-Object {
+        $_.Type -ceq 'Button' -and (HasClass $_ 'dropdown-account-switcher-header')
+    }) 'account_identity'
+    $labels = @(TextNodes @(Inside $switcher))
+    if (@($labels | Where-Object Name -CEQ 'Salutem Solutions').Count -ne 1 -or
+        @($labels | Where-Object Name -CEQ 'United States').Count -ne 1) { Refuse 'account_identity' }
+}
+function InboxFilter([string]$url) {
+    # Amazon adds the selected case ('cc=...') ahead of the filter on load and on row clicks:
+    # '?cc=<case>&fi=responseNeeded'. The filter must appear exactly once and be Response needed.
+    if ($url -cmatch '\A(?:https://)?sellercentral\.amazon\.com/messaging/inbox\?([^#]*)(?:#.*)?\z') {
+        $filters = @($Matches[1] -split '&' | Where-Object { $_ -clike 'fi=*' })
+        if ($filters.Count -eq 1 -and $filters[0] -ceq 'fi=responseNeeded') { return $true }
+    }
+    $false
+}
 function ReadInbox($page, [string]$url) {
-    if ($url -cnotmatch '\A(?:https://)?sellercentral\.amazon\.com/messaging/inbox\?fi=responseNeeded(?:[&#]|\z)') {
+    if (-not (InboxFilter $url)) {
         Refuse 'unexpected_filter'
     }
     $list = @(ScopedClass $page 'case-list-item')
-    $textNodes = @(TextNodes @(Inside $page | Where-Object { $list.Count -eq 0 -or $_.Index -lt $list[0].Index }))
+    $cards = @(ScopedClass $page 'kpi-card')
     $metrics = [ordered]@{}
     $labels = [ordered]@{
         attention = 'Cases requiring attention'; responseNeeded = 'Response needed'
         reportedUnresolved = 'Reported unresolved'; resolved = 'Cases resolved'; resolvedToday = 'Cases resolved today'
     }
     foreach ($key in $labels.Keys) {
-        # Keep the number in the label's own container. A duplicate folder label without a number is harmless.
+        # Live layout (2026-11-29): each metric card holds a title and its number in the card body,
+        # then footer pairs 'Response needed', <separator>, '5', 'Reported unresolved', <separator>, '0'.
+        # The value is the first number after the label inside the same card, with nothing but a
+        # short punctuation separator between them. Folder names ('Response Needed') sit outside.
         $readings = @(
-            foreach ($label in $textNodes | Where-Object Name -CEQ $labels[$key]) {
-                for ($parent = $label.Parent; $parent -gt $page.Index; $parent = $nodes[$parent].Parent) {
-                    $items = @(TextNodes @(Inside $nodes[$parent]))
-                    if ($items.Count -le 1) { continue }
-                    $numbers = @($items | Where-Object Name -CMatch '\A[0-9]{1,8}\z')
-                    if ($items.Count -eq 2 -and $numbers.Count -eq 1) { [int]$numbers[0].Name }
-                    break
+            foreach ($card in $cards) {
+                $texts = @(TextNodes @(Inside $card))
+                for ($i = 0; $i -lt $texts.Count; $i++) {
+                    if ($texts[$i].Name -cne $labels[$key]) { continue }
+                    for ($j = $i + 1; $j -lt $texts.Count; $j++) {
+                        if ($texts[$j].Name -cmatch '\A[0-9]{1,8}\z') { [int]$texts[$j].Name; break }
+                        if ($texts[$j].Name -cnotmatch '\A[^\p{L}\p{N}]{1,3}\z') { break }
+                    }
                 }
             }
         )
@@ -164,7 +202,8 @@ function ReadThread($page, [string]$documentText) {
         $_.Index -gt $label.Index -and $_.Type -ceq 'Hyperlink' -and $_.Name -cmatch '\A[0-9]{3}-[0-9]{7}-[0-9]{7}\z'
     }) 'order_id'
 
-    $history = One @(ScopedClass $page 'case-messages') 'thread_history'
+    # Live class (2026-11-29) is 'case-message-view-messages'; the older 'case-messages' stays accepted.
+    $history = One @(@(ScopedClass $page 'case-message-view-messages') + @(ScopedClass $page 'case-messages')) 'thread_history'
     $components = @(ScopedClass $history 'message-component')
     $bodies = @(ScopedClass $history 'message-body-text')
     if ($components.Count -eq 0 -or $components.Count -ne $bodies.Count) { Refuse 'message_layout' }
@@ -216,7 +255,6 @@ try {
     $condition = [System.Windows.Automation.PropertyCondition]
     $chrome = $condition::new($ae::ClassNameProperty, 'Chrome_WidgetWin_1')
     $address = $condition::new($ae::NameProperty, 'Address and search bar')
-    $renderer = $condition::new($ae::ClassNameProperty, 'Chrome_RenderWidgetHostHWND')
     $document = $condition::new($ae::ControlTypeProperty, $type::Document)
     $windowMatches = @(
         foreach ($window in $ae::RootElement.FindAll($scope::Children, $chrome)) {
@@ -235,41 +273,31 @@ try {
                            $ae::IsOffscreenProperty, $ae::BoundingRectangleProperty)) { $cache.Add($property) }
     $nodes = [Collections.Generic.List[object]]::new()
     $page = $null
-    for ($attempt = 0; $attempt -lt 30 -and $null -eq $page; $attempt++) {
-        $renderers = @($target.FindAll($scope::Descendants, $renderer) | Where-Object {
-            -not $_.Current.IsOffscreen -and $_.Current.NativeWindowHandle -ne 0
-        })
-        foreach ($hostWindow in $renderers) {
-            $root = $ae::FromHandle([IntPtr]$hostWindow.Current.NativeWindowHandle)
-            if ($null -eq $root) { continue }
-            $cacheContext = $cache.Activate()
-            try { $docs = $root.FindAll($scope::Children, $document) }
-            finally { $cacheContext.Dispose() }
-            foreach ($doc in $docs) {
-                $nodes.Clear()
-                Walk $doc -1 0
-                $inboxes = @(ScopedClass $nodes[0] 'cases-inbox')
-                if ($inboxes.Count -eq 0) { continue }
-                $page = One $inboxes 'page_layout'
-                $documentElement = $doc
-                break
-            }
-            if ($null -ne $page) { break }
-        }
-        if ($null -eq $page) {
-            # Chrome builds a page's accessibility tree on demand: a freshly opened tab exposes only
-            # the browser shell until a client asks about the web content. A hit-test into the
-            # renderer is such a request (trial 2026-11-29; first live run refused 'seller_document'
-            # on a new tab). Read-only: nothing is focused, invoked or changed.
-            foreach ($hostWindow in $renderers) {
-                try {
-                    $r = $hostWindow.Current.BoundingRectangle
-                    if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
-                        [void]$ae::FromPoint([System.Windows.Point]::new(
-                            [Math]::Floor($r.X + $r.Width / 2), [Math]::Floor($r.Y + $r.Height / 2)))
-                    }
-                } catch { }
-            }
+    $windowRect = $target.Current.BoundingRectangle
+    for ($attempt = 0; $attempt -lt 20 -and $null -eq $page; $attempt++) {
+        # Search every Document of the bound window in the RAW view (the active cache request
+        # sets the view). Chrome 157 hangs the page Document under its Chrome_RenderWidgetHostHWND
+        # pane, but that pane is not a control element: a default (control view) FindAll by its
+        # class returns nothing, which made the earlier host-by-host search a no-op (probe
+        # 2026-11-29: 0 hosts in every state, while this search found the 360-node page at once,
+        # with RDP connected and disconnected, on a tab opened seconds before).
+        $cacheContext = $cache.Activate()
+        try { $docs = @($target.FindAll($scope::Descendants, $document)) }
+        finally { $cacheContext.Dispose() }
+        $documentElement = SelectPage $docs
+        if ($null -ne $documentElement) {
+            $nodes.Clear()
+            Walk $documentElement -1 0
+            $page = One @(ScopedClass $nodes[0] 'cases-inbox') 'page_layout'
+        } else {
+            # Chrome builds the web-content tree on demand. A read-only hit-test inside the
+            # window's content area asks for it (trial 2026-11-29). Nothing is focused or invoked.
+            try {
+                if (-not $windowRect.IsEmpty -and $windowRect.Width -gt 0 -and $windowRect.Height -gt 0) {
+                    [void]$ae::FromPoint([System.Windows.Point]::new(
+                        [Math]::Floor($windowRect.X + $windowRect.Width / 2), [Math]::Floor($windowRect.Y + $windowRect.Height * 0.6)))
+                }
+            } catch { }
             Start-Sleep -Milliseconds 400
         }
     }
@@ -278,9 +306,7 @@ try {
     if ($documentRect.IsEmpty -or $documentRect.Width -lt 1000 -or @(ScopedClass $page 'case-folders-mobile').Count) {
         Refuse 'mobile_layout'
     }
-    $branding = @(TextNodes @($nodes | Where-Object { $_.Index -lt $page.Index -or $_.Index -ge $page.End }))
-    if (@($branding | Where-Object Name -CEQ 'Salutem Solutions').Count -ne 1 -or
-        @($branding | Where-Object Name -CEQ 'United States').Count -ne 1) { Refuse 'account_identity' }
+    AccountIdentity $nodes[0]
 
     if ($Mode -ceq 'inbox') {
         $result.data = ReadInbox $page $match.url

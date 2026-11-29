@@ -106,6 +106,33 @@ class WinRmReaderTest(unittest.TestCase):
                 uia.validate(dict(id='test', mode=mode, data=data), 'test', mode)
 
 
+class ReaderPageLookupTest(unittest.TestCase):
+    """Live 2026-11-29: Chrome 157's Chrome_RenderWidgetHostHWND pane is not a control element,
+    so a default (control-view) search for it returned 0 hosts and every read refused
+    'seller_document'. The page must be found among the window's documents in the raw view."""
+    SOURCE = (Path(__file__).with_name('uia')/'sc_reader.ps1').read_text()
+
+    def test_page_documents_are_searched_in_the_raw_view_of_the_bound_window(self):
+        self.assertIn('$cache.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition', self.SOURCE)
+        self.assertRegex(self.SOURCE, r"\$cacheContext = \$cache\.Activate\(\)\s+"
+                                      r"try \{ \$docs = @\(\$target\.FindAll\(\$scope::Descendants, \$document\)\) \}")
+        self.assertIn('$documentElement = SelectPage $docs', self.SOURCE)
+
+    def test_no_control_view_renderer_host_search(self):
+        self.assertNotIn("ClassNameProperty, 'Chrome_RenderWidgetHostHWND'", self.SOURCE, 'control-view host search')
+        self.assertNotIn('FromHandle', self.SOURCE, 'host-handle lookup')
+
+    def test_account_is_read_from_the_header_switcher_not_from_labels_outside_the_page(self):
+        self.assertIn("HasClass $_ 'dropdown-account-switcher-header'", self.SOURCE)
+        self.assertIn('AccountIdentity $nodes[0]', self.SOURCE)
+        self.assertNotIn('$branding', self.SOURCE)
+
+    def test_reader_uses_no_state_changing_pattern(self):
+        for forbidden in ('InvokePattern', 'SetValue', 'TogglePattern', 'ExpandCollapsePattern',
+                          'SetFocus', 'SelectionItemPattern', 'ScrollPattern', 'LegacyIAccessible'):
+            self.assertNotIn(forbidden, self.SOURCE)
+
+
 PWSH = os.environ.get('CS_TEST_PWSH') or shutil.which('pwsh')
 
 
@@ -132,12 +159,19 @@ function Node([int]$parent,[string]$type,[string]$name='', [string]$class='') {
   $index
 }
 $page=Node -1 Group '' 'cases-inbox'
-foreach ($pair in @(@('Cases requiring attention','1'),@('Response needed','1'),
-  @('Reported unresolved','0'),@('Cases resolved','5'),@('Cases resolved today','0'))) {
-  $card=Node $page Group
-  $null=Node $card Text $pair[0]
-  $null=Node $card Text $pair[1]
+# Metric cards as measured live on 2026-11-29: title + body number, footer label/separator/number pairs.
+foreach ($card in @(@('Cases requiring attention','1','Response needed','1','Reported unresolved','0'),
+                    @('Cases resolved','5','Cases resolved today','0'))) {
+  $kpi=Node $page Group '' 'kpi-card'
+  $title=Node $kpi Group '' 'kpi-card-title'; $null=Node $title Text $card[0]
+  $body=Node $kpi Group '' 'kpi-card-body'; $null=Node $body Text $card[1]
+  $footer=Node $kpi Group '' 'kpi-card-footer'
+  for ($k=2; $k -lt $card.Count; $k+=2) {
+    $null=Node $footer Text $card[$k]; $null=Node $footer Text '|'; $null=Node $footer Text $card[$k+1]
+  }
 }
+$folders=Node $page List '' 'case-folder-list'
+$null=Node $folders Text 'Response Needed'
 $null=Node $page Text 'Response needed'
 $row=Node $page Hyperlink '' 'case-list-item link-action active'
 $null=Node $row Text 'Fixture buyer'
@@ -153,7 +187,7 @@ $null=Node $header Text 'Fixture buyer'
 $panel=Node $page Group '' 'case-panel case-context'
 $null=Node $panel Text 'Order ID'
 $null=Node $panel Hyperlink '000-1234567-1234567'
-$history=Node $page Group '' 'case-messages'
+$history=Node $page Group '' 'case-message-view-messages'
 $bodyText=' A'+[char]10+'B '
 foreach ($role in @('received','sent')) {
   $message=Node $history Group '' ("message-component $role-message-component")
@@ -169,6 +203,50 @@ try { $null=ReadThread $nodes[$page] 'Different text'; throw 'Accepted mismatchi
 catch { if ($_.Exception.Message -cne 'SCUIA:message_text') { throw } }
 try { $null=ReadInbox $nodes[$page] ($url -replace 'responseNeeded','other'); throw 'Accepted other filter' }
 catch { if ($_.Exception.Message -cne 'SCUIA:unexpected_filter') { throw } }
+# Amazon puts the selected case ahead of the filter on load and after a row click.
+foreach ($u in @($url, 'sellercentral.amazon.com/messaging/inbox?cc=24b68df4-45f8-422e&fi=responseNeeded',
+                 'sellercentral.amazon.com/messaging/inbox?cc=1&fi=responseNeeded#top')) {
+  if (-not (InboxFilter $u)) { throw ('Refused ' + $u) }
+}
+foreach ($u in @('sellercentral.amazon.com/messaging/inbox?cc=1&fi=all',
+                 'sellercentral.amazon.com/messaging/inbox?fi=responseNeeded&fi=all',
+                 'sellercentral.amazon.com/messaging/inbox?fi=responseNeededX',
+                 'sellercentral.amazon.com/messaging/inbox',
+                 'sellercentral.amazon.com.example/messaging/inbox?fi=responseNeeded')) {
+  if (InboxFilter $u) { throw ('Accepted ' + $u) }
+}
+$inboxOnCase=ReadInbox $nodes[$page] 'sellercentral.amazon.com/messaging/inbox?cc=1&fi=responseNeeded'
+# Page lookup over the window's documents: Chrome shell documents are skipped, one page is required.
+function FakeEl([string]$type, [string]$class, $kids=@()) {
+  [pscustomobject]@{ CachedChildren=@($kids); Cached=[pscustomobject]@{
+    ControlType=[pscustomobject]@{ProgrammaticName='ControlType.'+$type}; Name=''; ClassName=$class
+    IsOffscreen=$false; BoundingRectangle=$null } }
+}
+$shell=FakeEl Document WebView @(FakeEl Pane NativeViewHost)
+$pageDoc=FakeEl Document '' @(FakeEl Group 'bsm-inbox-styles cases-inbox' @(FakeEl Text ''))
+$selected=SelectPage @($shell, $pageDoc, (FakeEl Document NewTabFooterWebView))
+if ($null -eq $selected -or $selected.CachedChildren[0].Cached.ClassName -cne 'bsm-inbox-styles cases-inbox') { throw 'Page not selected' }
+if ($null -ne (SelectPage @($shell))) { throw 'Shell accepted as page' }
+try { $null=SelectPage @($pageDoc, $pageDoc); throw 'Accepted two pages' }
+catch { if ($_.Exception.Message -cne 'SCUIA:page_layout') { throw } }
+# Account identity comes from the header's account switcher; the thread's buyer country does not count.
+$nodes.Clear()
+$root=Node -1 Document
+$inboxGroup=Node $root Group '' 'bsm-inbox-styles cases-inbox'
+$nav=Node $inboxGroup Group '' 'dropdown-account-switcher account-switcher-root'
+$switch=Node $nav Button 'Salutem Solutions United States' 'dropdown-account-switcher-header'
+$store=Node $switch Text 'Salutem Solutions'
+$null=Node $switch Text 'United States'
+$lop=Node $inboxGroup Group '' 'buyer-lop-text'
+$null=Node $lop Text 'United States'
+AccountIdentity $nodes[$root]
+$nodes[$store].Name='Other Store'
+try { AccountIdentity $nodes[$root]; throw 'Accepted another account' }
+catch { if ($_.Exception.Message -cne 'SCUIA:account_identity') { throw } }
+$nodes[$store].Name='Salutem Solutions'
+$nodes[$switch].Class='dropdown-account-switcher-header-x'
+try { AccountIdentity $nodes[$root]; throw 'Accepted missing switcher' }
+catch { if ($_.Exception.Message -cne 'SCUIA:account_identity') { throw } }
 ConvertTo-Json -InputObject $result -Depth 9 -Compress
 """
         command = base64.b64encode(code.encode('utf-16le')).decode()
