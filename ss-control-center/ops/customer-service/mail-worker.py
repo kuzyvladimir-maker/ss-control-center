@@ -48,7 +48,7 @@ def main():
         current = requests.get(base+'mail-inbox', headers=headers, timeout=60)
         current.raise_for_status()
         checked = current.json().get('checkedAt')
-        if checked and (datetime.now(timezone.utc) - datetime.fromisoformat(checked.replace('Z','+00:00'))).total_seconds() < 29*60:
+        if checked and (datetime.now(timezone.utc) - datetime.fromisoformat(checked.replace('Z','+00:00'))).total_seconds() < 9*60:  # owner 2026-11-29: mail is the queue signal, refresh every 10 min
             print(json.dumps({'state':'not_due'})); return
     def job_status(status, error=None):
         if pending:

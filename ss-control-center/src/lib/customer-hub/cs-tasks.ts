@@ -1,4 +1,4 @@
-import { SEND_TRANSPORT_ENABLED, verifySentEvidence } from "./send-verification";
+import { SEND_APPROVAL_TTL_H, sendTransportEnabled, verifySentEvidence } from "./send-verification";
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
@@ -57,19 +57,28 @@ export async function enqueueSendTask(
   return task;
 }
 
-export async function listTasks(storeIndex: number, kind?: string) {
-  if (!SEND_TRANSPORT_ENABLED || kind === "INBOX_SCAN") return [];
+/** Tried and refused before anything was typed: allowed this many times, then BLOCKED. */
+const MAX_NOT_ATTEMPTED = 6;
+const SAFE_PHASES = ["preflight", "focus", "locate", "precheck"];
+const approvalFresh = (t: { kind: string; approvedAt: Date | null }, now = Date.now()) =>
+  t.kind !== "SEND" || Boolean(t.approvedAt && now - t.approvedAt.getTime() < SEND_APPROVAL_TTL_H * 3600_000);
+
+export async function listTasks(storeIndex: number, kind?: string, db = prisma) {
+  if (kind === "INBOX_SCAN" || !(await sendTransportEnabled(db))) return [];
   assertActiveCsStore(storeIndex);
-  return prisma.csTask.findMany({
-    where: { storeIndex, status: "QUEUED", ...(kind ? { kind } : { kind: { notIn: ["INBOX_SCAN", ...(!SEND_TRANSPORT_ENABLED?["SEND"]:[])] } }) },
+  const rows = await db.csTask.findMany({
+    where: { storeIndex, status: "QUEUED", kind: kind ? kind : { not: "INBOX_SCAN" } },
     orderBy: { createdAt: "asc" },
     take: 20,
   });
+  // A stale approval is never executed: the owner approves again.
+  return rows.filter((t) => approvalFresh(t));
 }
 
 export async function claimTask(taskId: string, vps: string, db=prisma) {
   const target=await db.csTask.findUniqueOrThrow({where:{id:taskId}});
-  if(!SEND_TRANSPORT_ENABLED)throw Error("Execution blocked: no verified screen-only executor; work retained, no automatic retry");
+  if(!(await sendTransportEnabled(db)))throw Error("Execution blocked: send transport is switched off; work retained, no automatic retry");
+  if(!approvalFresh(target))throw Error(`Execution blocked: approval is older than ${SEND_APPROVAL_TTL_H} h; the owner must approve again`);
   if(target.kind==="INBOX_SCAN")throw Error("Legacy inbox scanning is permanently disabled");
   const res = await db.csTask.updateMany({
     where: { id: taskId, kind: { not: "INBOX_SCAN" }, status: "QUEUED", storeIndex: { in: ACTIVE_CS_STORES } },
@@ -81,7 +90,7 @@ export async function claimTask(taskId: string, vps: string, db=prisma) {
 
 export async function completeTask(
   taskId: string,
-  outcome: "DONE" | "FAILED" | "UNKNOWN",
+  outcome: "DONE" | "FAILED" | "UNKNOWN" | "NOT_ATTEMPTED",
   opts: { result?: Record<string, unknown>; screenshotUrl?: string; error?: string; vps?: string },
   db=prisma
 ) {
@@ -92,6 +101,32 @@ export async function completeTask(
   assertActiveCsStore(task.storeIndex);
   const now = new Date();
   if (task.kind === "INBOX_SCAN") throw new Error("Chrome inbox scanning permanently disabled; await verified screen evidence");
+  if (outcome === "NOT_ATTEMPTED") {
+    // The executor backed off before touching the reply field (screen busy,
+    // wrong window, thread not found). Nothing was typed or sent, so the
+    // approved task simply returns to the queue — a few times, then it is
+    // BLOCKED for the owner to see.
+    const phase = String(opts.result?.phase || "");
+    if (task.kind !== "SEND" || !SAFE_PHASES.includes(phase))
+      throw new Error(`NOT_ATTEMPTED is valid only for SEND before anything was typed (phase ${SAFE_PHASES.join("|")})`);
+    let prior: { notAttempted?: number } = {};
+    try { prior = task.resultJson ? JSON.parse(task.resultJson) : {}; } catch { prior = {}; }
+    const count = (prior.notAttempted ?? 0) + 1;
+    const blocked = count >= MAX_NOT_ATTEMPTED;
+    const changed = await db.csTask.updateMany({
+      where: { id: taskId, status: "CLAIMED" },
+      data: {
+        status: blocked ? "BLOCKED" : "QUEUED",
+        claimedBy: null,
+        claimedAt: null,
+        resultJson: JSON.stringify({ notAttempted: count, lastPhase: phase, at: now.toISOString() }),
+        error: opts.error ?? null,
+      },
+    });
+    if (changed.count !== 1) throw new Error("Completion already recorded; no duplicate action");
+    if (blocked) await db.buyerMessage.updateMany({ where: { id: task.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
+    return { ok: true, stage: blocked ? "blocked" : "requeued", notAttempted: count };
+  }
   if(task.kind === "SEND") {
     if(outcome === "DONE")verifySentEvidence(task,opts.result,now);
     return db.$transaction(async tx=>{

@@ -8,6 +8,7 @@
  * agent on the Amazon account's own VPS — Seller Central is never opened
  * anywhere else.
  */
+import { createHash } from "node:crypto";
 import { after } from "next/server";
 import { cardAction, markPublished, pendingCards } from "@/lib/customer-hub/cs-cards";
 import { claimTask, completeTask, listTasks } from "@/lib/customer-hub/cs-tasks";
@@ -104,7 +105,7 @@ const cardActionTool: JackieTool = {
 const tasksList: JackieTool = {
   name: "cs_tasks_list",
   description:
-    "QUEUED Customer Service tasks for one Amazon account. SEND requires explicit owner authorization. LOOKUP is a data search. INBOX_SCAN is permanently disabled and returns no tasks; never use Chrome/CDP for inbox monitoring.",
+    "QUEUED Customer Service tasks for one Amazon account, for the VPS queue bridge. Empty while the send switch is off. SEND = an owner-approved reply (payload.body is the exact text, bodySha256 its hash, deadline = Amazon's 24-hour limit); approvals older than 24 h are not listed. LOOKUP is a data search. INBOX_SCAN is permanently disabled; never use Chrome/CDP.",
   write: false,
   input_schema: {
     type: "object",
@@ -116,7 +117,21 @@ const tasksList: JackieTool = {
     const store = Number(args.store_index);
     if (!Number.isInteger(store)) throw new Error("store_index must be an integer");
     const rows = await listTasks(store, optionalString(args, "kind"));
-    return rows.map((t) => ({ ...t, payload: JSON.parse(t.payloadJson) }));
+    const messages = rows.length
+      ? await prisma.buyerMessage.findMany({ where: { id: { in: rows.map((t) => t.buyerMessageId) } }, select: { id: true, receivedAt: true, createdAt: true } })
+      : [];
+    return rows.map((t) => {
+      const payload = JSON.parse(t.payloadJson);
+      const m = messages.find((x) => x.id === t.buyerMessageId);
+      return {
+        ...t,
+        payload,
+        // The executor compares this with its own hash of payload.body.
+        bodySha256: typeof payload.body === "string" ? createHash("sha256").update(payload.body).digest("hex") : null,
+        // Amazon's reply deadline: buyer message + 24 h.
+        deadline: m ? new Date((m.receivedAt || m.createdAt).getTime() + 24 * 3600_000).toISOString() : null,
+      };
+    });
   },
 };
 
@@ -136,13 +151,13 @@ const taskClaim: JackieTool = {
 const taskComplete: JackieTool = {
   name: "cs_task_complete",
   description:
-    "Report a claimed SEND or LOOKUP task: DONE / FAILED / UNKNOWN. Unknown sends are never retried. INBOX_SCAN completions are rejected; DONE requires result.sentVerification with account/order/exact body hash and fresh in-thread screen evidence.",
+    "Report a claimed SEND or LOOKUP task: DONE / FAILED / UNKNOWN / NOT_ATTEMPTED. Unknown sends are never retried. NOT_ATTEMPTED (SEND only, result.phase = preflight|focus|locate|precheck, nothing typed) returns the task to the queue. DONE requires result.sentVerification: account, order, exact body hash, re-read after reload (method screen_read or clipboard_read).",
   write: true,
   input_schema: {
     type: "object",
     properties: {
       task_id: { type: "string" },
-      outcome: { type: "string", enum: ["DONE", "FAILED", "UNKNOWN"] },
+      outcome: { type: "string", enum: ["DONE", "FAILED", "UNKNOWN", "NOT_ATTEMPTED"] },
       result: { type: "object" },
       screenshot_url: { type: "string" },
       error: { type: "string" },
@@ -152,8 +167,8 @@ const taskComplete: JackieTool = {
   },
   handler: async (args) => {
     const outcome = requireString(args, "outcome");
-    if (!["DONE", "FAILED", "UNKNOWN"].includes(outcome)) throw new Error("outcome must be DONE|FAILED|UNKNOWN");
-    const res = await completeTask(requireString(args, "task_id"), outcome as "DONE" | "FAILED" | "UNKNOWN", {
+    if (!["DONE", "FAILED", "UNKNOWN", "NOT_ATTEMPTED"].includes(outcome)) throw new Error("outcome must be DONE|FAILED|UNKNOWN|NOT_ATTEMPTED");
+    const res = await completeTask(requireString(args, "task_id"), outcome as "DONE" | "FAILED" | "UNKNOWN" | "NOT_ATTEMPTED", {
       result: (args.result as Record<string, unknown>) || undefined,
       screenshotUrl: optionalString(args, "screenshot_url"),
       error: optionalString(args, "error"),

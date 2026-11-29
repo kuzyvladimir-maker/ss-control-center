@@ -9,6 +9,7 @@ import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
  */
 import { prisma } from "@/lib/prisma";
 import { enqueueSendTask } from "./cs-tasks";
+import { sendTransportEnabled } from "./send-verification";
 import { learnOwnerReply, ownerRuleId } from "./owner-learning";
 import { ALERT_CARD_MESSAGE_ID, urgencyOf } from "./inbox-watch";
 
@@ -87,6 +88,8 @@ export interface CardActionResult {
   ok: boolean;
   /** approve → the queued SEND task. */
   taskId?: string;
+  /** approve → what happens next, for the owner (auto-send or by hand). */
+  noteRu?: string;
   replacementCardId?: string;
   /** wrong/rework without a comment → ask the owner this, then call again with the comment. */
   askOwnerRu?: string;
@@ -138,7 +141,14 @@ export async function cardAction(
       where: { id: cardId },
       data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
     });
-    return { ok: true, taskId: task.id };
+    const auto = await sendTransportEnabled(prisma);
+    return {
+      ok: true,
+      taskId: task.id,
+      noteRu: auto
+        ? "Ответ утверждён и поставлен в очередь VPS: агент отправит его в Seller Central и подтвердит, что текст виден в переписке."
+        : "Ответ утверждён. Автоотправка выключена: отправьте этот текст вручную в Seller Central — хаб закроет обращение сам, когда придёт письмо-подтверждение Amazon.",
+    };
   }
 
   const text = (comment || "").trim();
