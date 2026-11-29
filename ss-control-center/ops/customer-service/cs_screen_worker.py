@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only SS screen collector. No DOM/CDP, buyer text entry, or send controls.
-A bounded visible list is supported; overflow/uncertainty fails closed.
+Defaults to the existing OCR reader. CS_SCREEN_READER=uia enables Windows UI Automation.
 
 Transport ownership (2026-11-29): the RDP unit carries SS_SCREEN_OWNER of whoever ran
 `ss_hands.sh up`. Holding the exclusive lease, the worker stops its own leftover or an
@@ -12,10 +12,12 @@ and proven by the frame colour plus the account switcher OCR. Credentials are ne
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from zoneinfo import ZoneInfo
 
@@ -51,12 +53,15 @@ def env_file(path):
             if '=' in line and not line.lstrip().startswith('#') for k,v in [line.split('=',1)]}
 
 
-def session_free():
+def winrm_session():
     import winrm
     e=env_file(ROOT/'.secrets/ss_vps.env')
-    s=winrm.Session('http://'+e['SS_VPS_TAILSCALE_IP']+':5985/wsman',
+    return winrm.Session('http://'+e['SS_VPS_TAILSCALE_IP']+':5985/wsman',
                     auth=(e['SS_VPS_USER'],e['SS_VPS_PASS']),transport='ntlm', message_encryption='always', operation_timeout_sec=15,read_timeout_sec=20)
-    r=s.run_cmd('quser')
+
+
+def session_free(session=None):
+    r=(session if session is not None else winrm_session()).run_cmd('quser')
     text=r.std_out.decode(errors='replace')
     if r.status_code or 'USERNAME' not in text or re.search(r'\bActive\b',text,re.I):
         raise ValueError('Windows session active or quser unavailable; no takeover')
@@ -100,7 +105,7 @@ def frame_profile(path):
     return 'default' if b-r>=20 else 'tiktok' if r-b>=10 else 'unknown'
 
 
-def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3):
+def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3, *, normalize_zoom=True):
     """Bring the Default (Amazon) Chrome window to the front on `url`; never types credentials."""
     hands_fn=hands_fn or hands; last='no attempt'; frame='unknown'
     for i in range(attempts):
@@ -121,9 +126,10 @@ def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3):
         # was back at Chrome's default 100% and no cycle could read it. Set the zoom
         # explicitly each time instead of trusting it: reset to the default, then three
         # steps down (100 -> 90 -> 80 -> 75).
-        hands_fn('key','ctrl+0');time.sleep(1)
-        for _ in range(PAGE_ZOOM_STEPS_DOWN): hands_fn('key','ctrl+minus');time.sleep(1)
-        time.sleep(1)
+        if normalize_zoom:
+            hands_fn('key','ctrl+0');time.sleep(1)
+            for _ in range(PAGE_ZOOM_STEPS_DOWN): hands_fn('key','ctrl+minus');time.sleep(1)
+            time.sleep(1)
         shot=folder/f'focus-{i}.png';hands_fn('shot',shot)
         frame=frame_profile(shot);account=ocr(shot,FOCUS_ACCOUNT_BOX)
         if frame=='default' and 'Salutem Solutions' in account and 'United States' in account: return shot
@@ -193,6 +199,11 @@ def aggregate_sla(threads, expected):
 
 
 def collect(folder):
+    reader = os.environ.get('CS_SCREEN_READER', 'ocr')
+    if reader == 'uia':
+        return collect_uia(folder)
+    if reader != 'ocr':
+        raise ValueError('Invalid CS_SCREEN_READER')
     # Navigation only. A fixed browser address cannot execute a buyer action.
     focus_default_profile(folder)
     hands('click','1020','265');hands('key','ctrl+Home');time.sleep(2)
@@ -238,10 +249,132 @@ def collect(folder):
     if again!=(count,unresolved): raise ValueError('Queue changed during read; retry next cycle')
     # Close only the tab this cycle opened, and only while it is proven to be ours.
     close_own_tab(final)
+    return save_snapshot(folder, count, unresolved, threads, errors)
+
+
+def save_snapshot(folder, count, unresolved, threads, errors):
     payload={'source':'seller_central_screen','method':'screen_read','storeIndex':1,'account':'Salutem Solutions',
              'observedAt':stamp(),'evidenceRef':str(folder),'collector':'cs-screen-worker',
              'metrics':{'unread':None,'responseNeeded':count,'overSla':aggregate_sla(threads,count),'reportedUnresolved':unresolved},'threads':threads,'threadErrors':errors}
     (folder/'snapshot.json').write_text(json.dumps(payload,indent=2));return payload
+
+
+def start_uia_rdp():
+    from cs_uia_reader import require_live_hours
+    require_live_hours()
+    session_free()
+    hands('up')
+    time.sleep(5)
+    if transport_owner() != OWNER:
+        raise ValueError('UIA RDP transport unavailable')
+
+
+def stop_uia_rdp():
+    if transport_owner() != OWNER:
+        raise ValueError('UIA lost its RDP transport')
+    hands('down')
+    if transport_owner() is not None:
+        raise ValueError('UIA could not disconnect its RDP transport')
+
+
+def verify_uia_screen(before, current):
+    from PIL import Image, ImageChops
+    with Image.open(before) as previous, Image.open(current) as now:
+        if previous.size != (1366, 768) or now.size != previous.size:
+            raise ValueError('UIA RDP screen dimensions changed')
+        if ImageChops.difference(previous.convert('RGB'), now.convert('RGB')).getbbox():
+            raise ValueError('UIA screen changed during RDP reconnect')
+
+
+def uia_row_identity(row):
+    return tuple(row[key] for key in ('buyer', 'date', 'preview', 'overSla'))
+
+
+def uia_click_point(row):
+    rect = row['rect']
+    if rect['offscreen'] or not rect['centerHitsRow']:
+        raise ValueError('UIA row center is outside its visible hit target')
+    x = math.floor(rect['x'] + rect['width'] / 2)
+    y = math.floor(rect['y'] + rect['height'] / 2)
+    if not (0 <= x < 1366 and 0 <= y < 768):
+        raise ValueError('UIA row center is outside the RDP screen')
+    return str(x), str(y)
+
+
+def verify_uia_inbox(inbox):
+    page = inbox['pagination']
+    if page['page'] != 1 or page['hasPrevious'] or page['hasNext']:
+        raise ValueError('UIA pagination requires navigation beyond allowed row clicks')
+    rows = inbox['rows']
+    if len(rows) != inbox['counters']['responseNeeded']:
+        raise ValueError('UIA row count does not match Response needed')
+    identities = [uia_row_identity(row) for row in rows]
+    if len(set(identities)) != len(rows) or sum(row['active'] for row in rows) > 1:
+        raise ValueError('UIA inbox row identity is ambiguous')
+    return inbox['counters'], identities
+
+
+def collect_uia(folder):
+    from cs_uia_reader import read_inbox, read_thread
+    thread_orders = set()
+    threads = []
+    connected = True
+    try:
+        before = focus_default_profile(folder, normalize_zoom=False)
+        if not TAB_OPENED:
+            raise ValueError('UIA inbox tab was not opened by this run')
+        stop_uia_rdp()
+        connected = False
+        inbox = read_inbox()
+        counters, identities = verify_uia_inbox(inbox)
+        for row in inbox['rows']:
+            if not row['active']:
+                uia_click_point(row)  # Prove initial coverage before clicking any row.
+        for i, identity in enumerate(identities):
+            row = inbox['rows'][i]
+            if not row['active']:
+                x, y = uia_click_point(row)
+                start_uia_rdp()
+                connected = True
+                current = folder/f'uia-reconnected-{i}.png'
+                hands('shot', current)
+                verify_uia_screen(before, current)
+                hands('click', x, y)
+                time.sleep(3)
+                before = folder/f'uia-after-row-{i}.png'
+                hands('shot', before)
+                stop_uia_rdp()
+                connected = False
+                inbox = read_inbox()
+                if verify_uia_inbox(inbox) != (counters, identities):
+                    raise ValueError('UIA queue changed during traversal')
+            if not inbox['rows'][i]['active']:
+                raise ValueError('UIA clicked row did not become active')
+            thread = read_thread()
+            if thread['buyer'] != identity[0]:
+                raise ValueError('UIA thread buyer does not match the inbox row')
+            if thread['order'] in thread_orders:
+                raise ValueError('Duplicate UIA order')
+            inbox = read_inbox()
+            if verify_uia_inbox(inbox) != (counters, identities) or not inbox['rows'][i]['active']:
+                raise ValueError('UIA queue or active row changed during thread read')
+            thread_orders.add(thread['order'])
+            threads.append({'order':thread['order'], 'buyer':thread['buyer'], 'deadline':None, 'overSla':row['overSla']})
+    finally:
+        read_failed = sys.exc_info()[0] is not None
+        try:
+            if TAB_OPENED and not connected:
+                if transport_owner() is not None:
+                    raise ValueError('UIA transport changed before tab close')
+                start_uia_rdp()  # Recheck quser before reconnecting to close our tab.
+            if TAB_OPENED and not close_own_tab(folder=folder):
+                raise ValueError('UIA could not verify and close its own tab')
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if not read_failed:
+                raise
+            (folder/'uia-cleanup.json').write_text(json.dumps({'state':'unconfirmed', 'error':type(error).__name__}))
+    return save_snapshot(folder, counters['responseNeeded'], counters['reportedUnresolved'], threads, [])
+
 
 
 def post(payload, endpoint="screen-inbox"):
@@ -311,13 +444,18 @@ def mark_published(card_id,message_id):
 def main():
     os.umask(0o077);STATE.mkdir(parents=True,exist_ok=True)
     folder=STATE/dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ');folder.mkdir()
-    acquired=False; started=False; phase='lease'
+    acquired=False; started=False; uia=False; phase='lease'
     globals()['TAB_OPENED']=False
     try:
         run(['python3',SCRIPTS/'ss_screen_lease.py','acquire','--owner',OWNER,'--mode','worker','--seconds','900']);acquired=True
         phase='direct preflight'
         preflight=run(['python3',SCRIPTS/'ss_direct_preflight.py']);(folder/'preflight.json').write_text(preflight)
         phase='transport ownership'
+        uia = os.environ.get('CS_SCREEN_READER') == 'uia'
+        if uia:
+            from cs_uia_reader import require_live_hours
+            require_live_hours()
+            session_free()  # Also check before taking down a leftover transport.
         found=transport_owner();decision=transport_decision(found)
         if decision!='none': (folder/'transport.json').write_text(json.dumps({'owner':found,'decision':decision,'at':stamp()}))
         if decision=='refuse':
@@ -328,7 +466,11 @@ def main():
         phase='Windows session ownership'
         (folder/'quser.txt').write_text(session_free())
         phase='RDP startup'
-        hands('up');started=True;time.sleep(5)
+        if uia:
+            started=True
+            start_uia_rdp()
+        else:
+            hands('up');started=True;time.sleep(5)
         phase='screen read'
         payload=collect(folder);phase='snapshot publication';api=post(payload);(folder/'api.json').write_text(json.dumps(api,indent=2))
         phase='owner card publication'
@@ -368,7 +510,7 @@ def main():
     finally:
         if acquired:
             try:
-                if started:
+                if started and (not uia or transport_owner()==OWNER):
                     close_own_tab(folder=folder)  # no-op unless our tab is still open and in front
                     hands('down')
             except Exception as error: print(json.dumps({'transportDown':type(error).__name__}),flush=True)

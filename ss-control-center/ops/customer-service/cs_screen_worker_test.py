@@ -180,3 +180,121 @@ class ProfileFocusTest(unittest.TestCase):
    pil=MagicMock();pil.Image.open.return_value=img(rgb)
    with patch.dict('sys.modules',{'PIL':pil,'PIL.Image':pil.Image}):self.assertEqual(w.frame_profile('x.png'),want)
 if __name__=='__main__':unittest.main()
+
+
+class UiaCollectorTest(unittest.TestCase):
+    def collect(self, folder, inboxes, thread_results):
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        import cs_uia_reader as reader
+
+        def focus(folder, *, normalize_zoom):
+            self.assertFalse(normalize_zoom)
+            w.TAB_OPENED = True
+            return folder/'focus.png'
+
+        def close_tab(**kwargs):
+            w.TAB_OPENED = False
+            return True
+
+        with patch.dict(w.os.environ, CS_SCREEN_READER='uia'), patch.object(w, 'TAB_OPENED', False), \
+             patch.object(w, 'focus_default_profile', side_effect=focus), \
+             patch.object(w, 'hands') as self.hands, patch.object(w, 'close_own_tab', side_effect=close_tab) as self.close_tab, \
+             patch.object(w, 'start_uia_rdp') as self.start_rdp, patch.object(w, 'stop_uia_rdp') as self.stop_rdp, \
+             patch.object(w, 'verify_uia_screen'), patch.object(w, 'transport_owner', return_value=None), \
+             patch.object(reader, 'read_inbox', side_effect=inboxes), \
+             patch.object(reader, 'read_thread', side_effect=thread_results) as self.read_thread, \
+             patch.object(w.time, 'sleep'):
+            return w.collect(folder)
+
+    def fixture(self, count=5, active=0):
+        import copy
+        from cs_uia_reader_test import INBOX, ROW, THREAD
+        inbox = copy.deepcopy(INBOX)
+        inbox['counters'].update(attention=count, responseNeeded=count)
+        inbox['rows'] = []
+        threads = []
+        for i in range(count):
+            row = copy.deepcopy(ROW)
+            row.update(buyer=f'Buyer {i}', active=(i == active), overSla=(i % 2 == 0))
+            row['rect'].update(y=400+50*i)
+            inbox['rows'].append(row)
+            threads.append(dict(THREAD, buyer=row['buyer'], order=f'000-0000000-{i:07}'))
+        return inbox, threads
+
+    def test_all_five_rows_and_existing_snapshot_contract(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import call
+
+        inboxes = [self.fixture()[0]]
+        for i in range(5):
+            if i:
+                inboxes.append(self.fixture(active=i)[0])  # Active selection after row click.
+            inboxes.append(self.fixture(active=i)[0])  # Stability confirmation after reading.
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            result = self.collect(folder, inboxes, self.fixture()[1])
+            self.assertEqual(result, json.loads((folder/'snapshot.json').read_text()))
+        self.assertEqual(result['metrics'], dict(unread=None, responseNeeded=5, overSla=3, reportedUnresolved=0))
+        self.assertEqual(len(result['threads']), 5)
+        self.assertEqual(result['threadErrors'], [])
+        clicks = [invocation for invocation in self.hands.call_args_list if invocation.args[0] == 'click']
+        self.assertEqual(clicks, [call('click', '250', str(y)) for y in (470, 520, 570, 620)])
+        self.close_tab.assert_called_once()
+
+    def test_zero_is_a_complete_snapshot_with_no_thread_clicks(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.collect(Path(directory), [self.fixture(count=0)[0]], [])
+        self.assertEqual(result['metrics']['responseNeeded'], 0)
+        self.assertEqual(result['threads'], [])
+        self.read_thread.assert_not_called()
+        self.hands.assert_not_called()
+
+    def test_no_snapshot_if_row_coverage_unproven(self):
+        import tempfile
+        from pathlib import Path
+
+        for message, change in (
+            ('count', lambda inbox: inbox['rows'].pop()),
+            ('pagination', lambda inbox: inbox['pagination'].update(hasNext=True)),
+            ('visible hit target', lambda inbox: inbox['rows'][-1]['rect'].update(offscreen=True, centerHitsRow=False)),
+            ('ambiguous', lambda inbox: inbox['rows'][1].update(inbox['rows'][0])),
+        ):
+            inbox, threads = self.fixture()
+            change(inbox)
+            with self.subTest(reason=message), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.collect(folder, [inbox], threads)
+                self.assertFalse((folder/'snapshot.json').exists())
+                self.read_thread.assert_not_called()
+                self.hands.assert_not_called()
+                self.close_tab.assert_called_once()
+
+    def test_no_snapshot_on_wrong_buyer_duplicate_order_or_stale_selection(self):
+        import tempfile
+        from pathlib import Path
+
+        for message in ('buyer does not match', 'Duplicate UIA order', 'did not become active', 'row changed'):
+            inbox, threads = self.fixture(count=2)
+            selected, _ = self.fixture(count=2, active=1)
+            inboxes = [inbox, inbox, selected, selected]
+            if message == 'buyer does not match':
+                threads[0]['buyer'] = 'Other buyer'
+            elif message == 'Duplicate UIA order':
+                threads[1]['order'] = threads[0]['order']
+            elif message == 'did not become active':
+                inboxes[2] = inbox
+            else:
+                inboxes[1] = selected
+            with self.subTest(reason=message), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.collect(folder, inboxes, threads)
+                self.assertFalse((folder/'snapshot.json').exists())
+                self.close_tab.assert_called_once()
