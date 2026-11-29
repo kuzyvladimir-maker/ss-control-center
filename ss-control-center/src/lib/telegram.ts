@@ -44,7 +44,12 @@ export async function sendTelegramMessageTo(
     console.error("[Telegram] Error:", err);
     return { sent: false, reason: "send-failed" as const, error: err };
   }
-  return { sent: true } as const;
+  // The id lets a caller link to the message it just posted.
+  const messageId = await res
+    .json()
+    .then((j: { result?: { message_id?: number } }) => j?.result?.message_id ?? null)
+    .catch(() => null);
+  return { sent: true, messageId } as const;
 }
 
 /**

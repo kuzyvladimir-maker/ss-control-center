@@ -10,7 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { after } from "next/server";
-import { cardAction, markPublished, pendingCards } from "@/lib/customer-hub/cs-cards";
+import { cardAction } from "@/lib/customer-hub/cs-cards";
 import { claimTask, completeTask, listTasks } from "@/lib/customer-hub/cs-tasks";
 import { infoCard, processCase, setApprovedReply } from "@/lib/customer-hub/cs-pipeline";
 import { listCancelRequests, syncCancelNotices } from "@/lib/customer-hub/cancel-requests";
@@ -31,6 +31,10 @@ function reconcileLater() {
   });
 }
 
+/** Owner, 2026-11-29: Jackie is out of the Customer Service decision chain. */
+const OUT_OF_CHAIN =
+  "Customer Service cards are announced and decided in the command center itself (owner, 2026-11-29). Do not post cards or relay decisions; point the owner to https://salutemsolutions.info/customer-hub";
+
 function reprocessLater(messageId: string, ownerInstruction?: string) {
   after(async () => {
     try {
@@ -49,7 +53,9 @@ const cardsPending: JackieTool = {
     "Customer Service cards waiting to be posted to Telegram topic 42. Each has textRu (ready Russian message) and buttons[] with callbackData 'cs:<cardId>:<approve|wrong|rework>'. Reply cards carry urgency (overdue | due_soon | no_card | send_stuck | card_stale | ok), deadline and hoursLeft. Alert cards are disabled; reminders are handled by the owner cron through cs_open_threads. After posting ANY card call cs_card_published.",
   write: false,
   input_schema: { type: "object", properties: { limit: { type: "number" } }, additionalProperties: false },
-  handler: async (args) => pendingCards(typeof args.limit === "number" ? args.limit : 10),
+  // Owner, 2026-11-29: the command center announces cards to him itself
+  // (owner-notify.ts); nothing is handed to an agent to post.
+  handler: async () => [],
 };
 
 const cardPublished: JackieTool = {
@@ -62,7 +68,9 @@ const cardPublished: JackieTool = {
     required: ["card_id", "telegram_message_id"],
     additionalProperties: false,
   },
-  handler: async (args) => markPublished(requireString(args, "card_id"), requireString(args, "telegram_message_id")),
+  handler: async () => {
+    throw new Error(OUT_OF_CHAIN);
+  },
 };
 
 const cardActionTool: JackieTool = {
@@ -88,6 +96,9 @@ const cardActionTool: JackieTool = {
     additionalProperties: false,
   },
   handler: async (args, ctx) => {
+    // Owner, 2026-11-29: decisions are made by him in the command center
+    // (POST /api/customer-hub/cards/[id]/action, browser session only).
+    if (OUT_OF_CHAIN) throw new Error(OUT_OF_CHAIN);
     const action = requireString(args, "action");
     if (!["approve", "wrong", "rework"].includes(action)) throw new Error("action must be approve|wrong|rework");
     const ownerMessageId = optionalString(args, "owner_message_id");

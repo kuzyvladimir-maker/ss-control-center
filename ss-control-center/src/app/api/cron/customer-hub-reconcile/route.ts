@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { inboxStatus, reconcileInbox } from "@/lib/customer-hub/inbox-watch";
+import { notifyPendingCards } from "@/lib/customer-hub/owner-notify";
 
 export const maxDuration = 800;
 
@@ -13,6 +14,8 @@ export async function GET(request: NextRequest) {
   const dryRun = request.nextUrl.searchParams.get("dry") === "1";
   const startedAt = new Date();
   const result = await reconcileInbox({ budgetMs: 120_000, dryRun });
+  // The command center announces ready cards itself (owner 2026-11-29: no agent in between).
+  const notify = dryRun ? { notified: [], errors: [] } : await notifyPendingCards().catch((e) => ({ notified: [], errors: [String(e)] }));
   const status = await inboxStatus();
 
   if (!dryRun) {
@@ -30,5 +33,5 @@ export async function GET(request: NextRequest) {
       .catch(() => undefined);
   }
 
-  return NextResponse.json({ ok: true, dryRun, ...result, totals: status.totals, stores: status.stores });
+  return NextResponse.json({ ok: true, dryRun, ...result, notified: notify.notified, notifyErrors: notify.errors, totals: status.totals, stores: status.stores });
 }

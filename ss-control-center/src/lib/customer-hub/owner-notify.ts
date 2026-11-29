@@ -1,0 +1,113 @@
+/**
+ * The command center talks to the owner itself (owner, 2026-11-29: Jackie is
+ * out of the Customer Service chain). Hard-coded, no model in between:
+ *   - a short Telegram note in the Customer Hub topic when a case needs his
+ *     decision, with a link to the case in the command center;
+ *   - the reminder digest four times a day (inbox-watch.ts builds the text).
+ * The decision itself is made in the command center
+ * (/api/customer-hub/cards/[id]/action), never in Telegram.
+ */
+import { prisma } from "@/lib/prisma";
+import { sendTelegramMessageTo } from "@/lib/telegram";
+import { markPublished, pendingCards } from "./cs-cards";
+import { openThreads } from "./inbox-watch";
+
+/** Project group «GitHub · ss-control-center», topic 42 (Customer Hub). Not secrets. */
+const CS_CHAT_ID = process.env.TELEGRAM_CS_CHAT_ID || "-1003924739153";
+const CS_THREAD_ID = Number(process.env.TELEGRAM_CS_THREAD_ID || 42);
+const HUB_URL = (process.env.NEXT_PUBLIC_APP_URL || "https://salutemsolutions.info").replace(/\/$/, "");
+/** Reminder hours, America/New_York (owner, 2026-11-06: four times a day). */
+export const DIGEST_HOURS_ET = [9, 13, 17, 21];
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+export const caseUrl = (messageId: string) => `${HUB_URL}/customer-hub?message=${encodeURIComponent(messageId)}`;
+
+interface PendingCard {
+  cardId: string;
+  kind?: string;
+  buyerMessageId: string;
+  orderId: string | null;
+  deadline?: string;
+  hoursLeft?: number;
+  alertRu?: string | null;
+  missingRu?: string | null;
+}
+
+/** The note the owner gets: who, what order, how much time is left, where to decide. Pure. */
+export function cardNoteHtml(card: PendingCard, buyer: string | null, now = new Date()): string {
+  const lines = [`<b>Customer Service: ${card.kind === "info" ? "информация по обращению" : "нужно ваше решение"}</b>`];
+  lines.push(esc(`${buyer || "Покупатель"} · ${card.orderId || "без номера заказа"}`));
+  if (card.deadline) {
+    const due = new Date(card.deadline);
+    const when = due.toLocaleString("ru-RU", { timeZone: "America/New_York", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    const h = (due.getTime() - now.getTime()) / 3600_000;
+    lines.push(h <= 0 ? `Срок ответа прошёл ${when} ET (просрочено на ${Math.max(1, Math.round(-h))} ч)` : `Ответить до ${when} ET (осталось ${Math.max(1, Math.round(h))} ч)`);
+  }
+  if (card.alertRu) lines.push(esc(card.alertRu));
+  if (card.missingRu) lines.push("Не хватает данных для решения — посмотрите, чего именно.");
+  lines.push(`<a href="${caseUrl(card.buyerMessageId)}">Открыть в командном центре</a>`);
+  return lines.join("\n");
+}
+
+/**
+ * Tell the owner about every card that is ready and not yet announced, then
+ * mark it published. Called by the sync and reconcile crons. A card whose
+ * note could not be sent stays PENDING and is retried on the next run.
+ */
+export async function notifyPendingCards(limit = 10): Promise<{ notified: string[]; errors: string[] }> {
+  const cards = (await pendingCards(limit)) as PendingCard[];
+  const notified: string[] = [];
+  const errors: string[] = [];
+  if (!cards.length) return { notified, errors };
+  const messages = await prisma.buyerMessage.findMany({
+    where: { id: { in: cards.map((c) => c.buyerMessageId) } },
+    select: { id: true, customerName: true },
+  });
+  for (const card of cards) {
+    const buyer = messages.find((m) => m.id === card.buyerMessageId)?.customerName ?? null;
+    const res = await sendTelegramMessageTo(CS_CHAT_ID, cardNoteHtml(card, buyer), { messageThreadId: CS_THREAD_ID });
+    if (!res.sent) {
+      errors.push(`${card.cardId}: ${"error" in res && res.error ? String(res.error).slice(0, 160) : res.reason}`);
+      continue;
+    }
+    try {
+      await markPublished(card.cardId, String(res.messageId ?? "sent"));
+      notified.push(card.cardId);
+    } catch (e) {
+      errors.push(`${card.cardId}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { notified, errors };
+}
+
+/** Hour of day in America/New_York, DST-proof. */
+export function etHour(now = new Date()): number {
+  return Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false }).format(now)) % 24;
+}
+
+/** The reminder: who is still waiting. Silent when nobody is. */
+export async function sendDigest(): Promise<{ sent: boolean; reason?: string }> {
+  const view = await openThreads();
+  if (view.digestRu === "NO_REPLY") return { sent: false, reason: "nobody waiting" };
+  const text = `${esc(view.digestRu)}\n\n<a href="${HUB_URL}/customer-hub">Открыть командный центр</a>`;
+  const res = await sendTelegramMessageTo(CS_CHAT_ID, text, { messageThreadId: CS_THREAD_ID });
+  return res.sent ? { sent: true } : { sent: false, reason: "error" in res && res.error ? String(res.error).slice(0, 200) : res.reason };
+}
+
+/** Can the hub's bot post into the Customer Hub topic? For the cron's ?probe=1. No secrets returned. */
+export async function probeBot(): Promise<Record<string, unknown>> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return { configured: false };
+  const call = async (method: string, query = "") =>
+    fetch(`https://api.telegram.org/bot${token}/${method}${query}`).then((r) => r.json()).catch((e) => ({ ok: false, description: String(e) }));
+  const me = await call("getMe");
+  const chat = await call("getChat", `?chat_id=${CS_CHAT_ID}`);
+  const member = me.ok ? await call("getChatMember", `?chat_id=${CS_CHAT_ID}&user_id=${me.result.id}`) : null;
+  return {
+    configured: true,
+    bot: me.ok ? me.result.username : me.description,
+    chat: chat.ok ? { title: chat.result.title, isForum: chat.result.is_forum } : chat.description,
+    membership: member ? (member.ok ? member.result.status : member.description) : null,
+    thread: CS_THREAD_ID,
+  };
+}

@@ -16,6 +16,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { syncBuyerMessagesFromGmail } from "@/lib/customer-hub/sync-messages";
+import { notifyPendingCards } from "@/lib/customer-hub/owner-notify";
 import { WATCHED_STORES } from "@/lib/customer-hub/inbox-watch";
 
 export const maxDuration = 800;
@@ -64,5 +65,7 @@ export async function GET(request: NextRequest) {
     })
     .catch(() => undefined);
 
-  return NextResponse.json({ ok: true, window, storeIndexes, ...result });
+  // New cards are announced right away, not at the next reconcile.
+  const notify = await notifyPendingCards().catch((e) => ({ notified: [] as string[], errors: [String(e)] }));
+  return NextResponse.json({ ok: true, window, storeIndexes, ...result, notified: notify.notified, notifyErrors: notify.errors });
 }

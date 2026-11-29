@@ -3,6 +3,7 @@
 import { useRef } from "react";
 import ExecutionPanel from "./ExecutionPanel";
 import MailInboxPanel from "./MailInboxPanel";
+import DecisionCard from "./DecisionCard";
 import MessageDetail from "./MessageDetail";
 import OpenCasesPanel, { type QueueFilter } from "./OpenCasesPanel";
 import ScreenQueuePanel from "./ScreenQueuePanel";
@@ -40,7 +41,9 @@ export default function MessagesTab({
   return (
     <div className="space-y-4">
       {caseId && (
-        <div ref={detailRef} id="active-case-detail">
+        <div ref={detailRef} id="active-case-detail" className="space-y-4">
+          {/* The owner's decision comes first; the full case detail follows. */}
+          <DecisionCard messageId={caseId} />
           <MessageDetail messageId={caseId} onClose={handleCloseCase} />
         </div>
       )}
