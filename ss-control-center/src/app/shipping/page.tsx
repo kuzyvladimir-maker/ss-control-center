@@ -66,6 +66,7 @@ import {
   normOrderNumber,
   snapshotAge,
 } from "@/lib/shipping/nan-rates";
+import { compareOrdersByProduct } from "@/lib/shipping/product-sort";
 import {
   formatEngineLine,
   tempTone,
@@ -611,6 +612,18 @@ function openPdfInTab(bytes: Uint8Array<ArrayBuffer>): void {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+}
+
+// Which saved box/weight profile a NAN quote or buy belongs to: the packing
+// signature when the order has one, otherwise the SKU of a one-line order.
+function nanProfileKeys(o: DashboardOrder) {
+  return {
+    packingSignature: o.packingSignature ?? undefined,
+    sku:
+      !o.packingSignature && o.items.length === 1
+        ? o.items[0]?.sku || undefined
+        : undefined,
+  };
 }
 
 // Each paid order keeps its own receipt even when a large print packet fails.
@@ -1165,13 +1178,20 @@ export default function ShippingLabelsPage() {
   // bridge (answers in ~1.5–3 s) and returns the fresh snapshot right away;
   // if the bridge is down it queues a collector refresh instead and we
   // re-read ~2.5 min later. Resolves true when fresh rates were applied.
+  // Only the latest re-quote of an order is applied: a slow background one
+  // must not overwrite the box/date the operator has just changed.
+  const nanQuoteSeqRef = useRef<Record<string, number>>({});
   const requestNanRefresh = useCallback(
     async (
       o: DashboardOrder,
       pkg?: { l: number; w: number; h: number; weight_lb: number },
       shipDate?: string,
+      silent = false,
     ): Promise<boolean> => {
       const num = normOrderNumber(o.orderNumber);
+      const seq = (nanQuoteSeqRef.current[num] ?? 0) + 1;
+      nanQuoteSeqRef.current[num] = seq;
+      const superseded = () => nanQuoteSeqRef.current[num] !== seq;
       setRequoting((p) => ({ ...p, [o.orderId]: true }));
       try {
         const res = await fetch("/api/shipping/nan-rates/refresh", {
@@ -1182,13 +1202,17 @@ export default function ShippingLabelsPage() {
             shopifyOrderId: rateSnapshots[num]?.shopifyOrderId ?? undefined,
             package: pkg,
             shipDate,
+            ...nanProfileKeys(o),
           }),
         }).catch(() => null);
         const j = res ? await res.json().catch(() => null) : null;
+        if (superseded()) return false;
         if (!res || !res.ok || !j?.ok) {
-          toast.error(
-            `${o.orderNumber}: Shopify re-quote failed — ${j?.error ?? (res ? `HTTP ${res.status}` : "network error")}`,
-          );
+          if (!silent) {
+            toast.error(
+              `${o.orderNumber}: Shopify re-quote failed — ${j?.error ?? (res ? `HTTP ${res.status}` : "network error")}`,
+            );
+          }
           return false;
         }
         // Live bridge answered synchronously → apply the fresh rates now.
@@ -1207,7 +1231,7 @@ export default function ShippingLabelsPage() {
         }
         if (!j.refreshRequestedAt) return false;
         // Fallback: the collector picks the request up within ~2 min.
-        if (j.bridgeError) {
+        if (j.bridgeError && !silent) {
           toast.info(
             `${o.orderNumber}: live Shopify quote unavailable — queued a refresh (~2 min). ${String(j.bridgeError).slice(0, 140)}`,
           );
@@ -1237,13 +1261,53 @@ export default function ShippingLabelsPage() {
         }, 150_000);
         return false;
       } catch (e) {
-        toast.error(`${o.orderNumber}: Shopify re-quote failed — ${errMsg(e)}`);
+        if (!silent) {
+          toast.error(`${o.orderNumber}: Shopify re-quote failed — ${errMsg(e)}`);
+        }
         return false;
       } finally {
-        setRequoting((p) => ({ ...p, [o.orderId]: false }));
+        if (!superseded()) {
+          setRequoting((p) => ({ ...p, [o.orderId]: false }));
+        }
       }
     },
     [rateSnapshots],
+  );
+  // load() has to reach the current re-quote function without depending on it
+  // (it changes with every snapshot, which would re-run the dashboard load).
+  const requestNanRefreshRef = useRef(requestNanRefresh);
+  useEffect(() => {
+    requestNanRefreshRef.current = requestNanRefresh;
+  }, [requestNanRefresh]);
+  // One background auto re-quote pass per load(): a newer load() makes the
+  // older pass stop, and an order already being quoted is not asked twice.
+  const nanAutoRefreshRunRef = useRef(0);
+  const nanAutoRefreshInFlightRef = useRef(new Set<string>());
+  const autoRefreshNanRates = useCallback(
+    async (orders: DashboardOrder[], run: number) => {
+      const queue = [...orders];
+      const inFlight = nanAutoRefreshInFlightRef.current;
+      const worker = async () => {
+        while (nanAutoRefreshRunRef.current === run) {
+          const o = queue.shift();
+          if (!o) return;
+          if (inFlight.has(o.orderId)) continue;
+          inFlight.add(o.orderId);
+          try {
+            await requestNanRefreshRef.current(
+              o,
+              undefined,
+              shipDateGlobalRef.current,
+              true,
+            );
+          } finally {
+            inFlight.delete(o.orderId);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: 4 }, worker));
+    },
+    [],
   );
 
   // Rate-shop ONE Walmart order through Walmart's API at a given ship date and
@@ -1550,6 +1614,7 @@ export default function ShippingLabelsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    const nanRun = ++nanAutoRefreshRunRef.current;
     // A deliberate refresh is when just-bought rows are allowed to settle into
     // their real state (bought / awaiting ship-confirm) and move. Merged
     // groups settle the same way: once bought, Refresh takes them out of the
@@ -1603,7 +1668,8 @@ export default function ShippingLabelsPage() {
       setLoading(false);
       // NAN Health (Shopify) rates snapshots — Shopify's API won't list rates,
       // so a browser session posts what the admin "Buy label" page shows.
-      // Read-only reference; best-effort, never blocks the page.
+      // Best-effort, never blocks the page. In Shopify mode, ready orders with
+      // a missing or stale snapshot are then re-quoted live in the background.
       const nanNums = dashJson.orders
         .filter((o) => /nan/i.test(`${o.channel ?? ""} ${o.storeName ?? ""}`))
         .map((o) => normOrderNumber(o.orderNumber));
@@ -1612,8 +1678,18 @@ export default function ShippingLabelsPage() {
           `/api/shipping/nan-rates?orders=${encodeURIComponent(nanNums.join(","))}`,
         )
           .then((r) => (r.ok ? r.json() : null))
-          .then((j) => {
-            if (j?.snapshots) setRateSnapshots(j.snapshots);
+          .then(async (j) => {
+            if (!j?.snapshots) return;
+            const snaps = j.snapshots as Record<string, RateSnapshotView>;
+            setRateSnapshots(snaps);
+            // Same condition as nanShopifyMode, with the setting awaited.
+            if (await nanViaVeeqoSetting()) return;
+            const outdated = dashJson.orders.filter((o) => {
+              if (!isNanOrder(o) || o.state !== "ready_to_buy") return false;
+              const snap = snaps[normOrderNumber(o.orderNumber)];
+              return !snap?.capturedAt || snapshotAge(snap.capturedAt).stale;
+            });
+            await autoRefreshNanRates(outdated, nanRun);
           })
           .catch(() => {});
       }
@@ -1687,7 +1763,13 @@ export default function ShippingLabelsPage() {
     } finally {
       setPlanLoading(false);
     }
-  }, [quoteWalmartOrder, probeWalmartLabel, nanViaVeeqoSetting, isNanOrder]);
+  }, [
+    quoteWalmartOrder,
+    probeWalmartLabel,
+    nanViaVeeqoSetting,
+    isNanOrder,
+    autoRefreshNanRates,
+  ]);
 
   useEffect(() => {
     load();
@@ -2667,12 +2749,9 @@ export default function ShippingLabelsPage() {
         );
       }
       if (sortBy === "product") {
-        // Alphabetical by the first line item's product title — groups
-        // identical products together so the operator can multi-select and
-        // bulk-buy a run of the same item in one pass.
-        const at = a.items[0]?.productTitle ?? "";
-        const bt = b.items[0]?.productTitle ?? "";
-        return at.localeCompare(bt);
+        // By the whole order's contents, whatever the cart order — identical
+        // orders sit together for multi-select and bulk buy.
+        return compareOrdersByProduct(a, b);
       }
       // deadline
       return time(a.deliverBy) - time(b.deliverBy);
@@ -3193,6 +3272,7 @@ export default function ShippingLabelsPage() {
                 quantity: it.quantity || 1,
               })),
               etaText: rate.eta || undefined,
+              ...nanProfileKeys(o),
             }),
           });
           const j = await res.json().catch(() => ({}));
@@ -3630,6 +3710,7 @@ export default function ShippingLabelsPage() {
               quantity: i.quantity || 1,
             })),
             etaText: rate.eta || undefined,
+            ...nanProfileKeys(o),
           }),
         });
         const j = await res.json().catch(() => ({}));
@@ -8785,8 +8866,8 @@ function BuyReportDialog({
         if (!open) onClose();
       }}
     >
-      <DialogContent className="shipping-scale sm:max-w-[620px]">
-        <DialogHeader>
+      <DialogContent className="shipping-scale sm:max-w-[620px] max-h-[85vh] flex flex-col overflow-hidden">
+        <DialogHeader className="shrink-0">
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>
             {allOk
@@ -8795,8 +8876,8 @@ function BuyReportDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-3 text-[12.5px]">
-          <div className="grid grid-cols-3 gap-2 text-center">
+        <div className="flex min-h-0 flex-1 flex-col gap-3 text-[12.5px]">
+          <div className="grid shrink-0 grid-cols-3 gap-2 text-center">
             <div className="rounded border border-rule bg-surface-tint p-2">
               <div className="text-[11px] text-ink-3">Bought</div>
               <div className="text-base font-semibold text-green-ink">
@@ -8832,7 +8913,7 @@ function BuyReportDialog({
           </div>
 
           {proxyOrDiskCount > 0 && (
-            <div className="rounded border border-warn-strong bg-warn-tint p-2 text-[12px]">
+            <div className="shrink-0 rounded border border-warn-strong bg-warn-tint p-2 text-[12px]">
               <div className="flex items-start gap-2">
                 <AlertTriangle
                   size={14}
@@ -8871,242 +8952,244 @@ function BuyReportDialog({
             </div>
           )}
 
-          {report.bought.length > 0 && (
-            <div className="space-y-2">
-              <div className="font-medium text-ink">Printed</div>
-              {report.bought.map((b) => {
-                // Everything the operator wants to confirm at a glance: what
-                // was printed, how big it is, who it goes to, by whom, and
-                // when it lands — without leaving this window (item 3).
-                const order = orderById.get(b.orderId) ?? null;
-                const items = itemsByOrder.get(b.orderId) ?? [];
-                const plan = plans.get(b.orderId) ?? null;
-                const hero = items.find((i) => i.imageUrl) ?? items[0] ?? null;
-                const destination = [order?.customerName, order?.shipToState]
-                  .filter(Boolean)
-                  .join(" · ");
-                // A Shopify buy used the Shopify parcel and rate, so its own
-                // receipt wins over any Veeqo plan row for the same order.
-                const shopifyBuy = b.sourceChannel === "shopify";
-                const planParcel = [
-                  plan?.boxSize,
-                  plan?.weight != null ? `${plan.weight} lb` : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                const parcel =
-                  !shopifyBuy && plan?.boxSize
-                    ? planParcel
-                    : (b.pkgLabel ?? planParcel);
-                const arrives =
-                  !shopifyBuy && plan?.edd
-                    ? fmtDate(plan.edd)
-                    : (b.etaLabel ?? "—");
-                const labelSource =
-                  b.sourceChannel === "shopify"
-                    ? "Shopify"
-                    : b.sourceChannel === "walmart"
-                      ? "Walmart"
-                      : "Veeqo";
-                return (
-                  <div
-                    key={b.itemId}
-                    className="rounded border border-green/50 bg-green-soft/25 p-3"
-                  >
-                    <div className="flex items-start gap-3">
-                      {hero?.imageUrl ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={hero.imageUrl}
-                          alt=""
-                          className="h-20 w-20 shrink-0 rounded border border-rule bg-surface object-contain"
-                        />
-                      ) : (
-                        <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded border border-rule bg-surface-tint">
-                          <Package size={22} className="text-ink-3" />
-                        </div>
-                      )}
-
-                      <div className="min-w-0 flex-1">
-                        {/* Product name is the biggest thing on the card —
-                            it's the one field that answers "what did I just
-                            print". */}
-                        <div className="text-[length:var(--ship-product)] font-bold leading-snug text-ink break-words">
-                          {items.length > 1 && (
-                            <span className="text-ink-2">
-                              {items.length} items ·{" "}
-                            </span>
-                          )}
-                          {hero?.productTitle ?? b.orderNumber}
-                        </div>
-                        {items.length > 1 && (
-                          <ul className="mt-1 space-y-px border-l-2 border-rule pl-2">
-                            {items.map((it, idx) => (
-                              <li
-                                key={idx}
-                                className="text-[length:var(--ship-meta)] text-ink-2 break-words"
-                              >
-                                <span className="font-medium text-ink">
-                                  {it.quantity}×
-                                </span>{" "}
-                                {it.productTitle}
-                              </li>
-                            ))}
-                          </ul>
+          <div className="min-h-0 flex-1 overflow-y-auto space-y-3 pr-1">
+            {report.bought.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-medium text-ink">Printed</div>
+                {report.bought.map((b) => {
+                  // Everything the operator wants to confirm at a glance: what
+                  // was printed, how big it is, who it goes to, by whom, and
+                  // when it lands — without leaving this window (item 3).
+                  const order = orderById.get(b.orderId) ?? null;
+                  const items = itemsByOrder.get(b.orderId) ?? [];
+                  const plan = plans.get(b.orderId) ?? null;
+                  const hero = items.find((i) => i.imageUrl) ?? items[0] ?? null;
+                  const destination = [order?.customerName, order?.shipToState]
+                    .filter(Boolean)
+                    .join(" · ");
+                  // A Shopify buy used the Shopify parcel and rate, so its own
+                  // receipt wins over any Veeqo plan row for the same order.
+                  const shopifyBuy = b.sourceChannel === "shopify";
+                  const planParcel = [
+                    plan?.boxSize,
+                    plan?.weight != null ? `${plan.weight} lb` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const parcel =
+                    !shopifyBuy && plan?.boxSize
+                      ? planParcel
+                      : (b.pkgLabel ?? planParcel);
+                  const arrives =
+                    !shopifyBuy && plan?.edd
+                      ? fmtDate(plan.edd)
+                      : (b.etaLabel ?? "—");
+                  const labelSource =
+                    b.sourceChannel === "shopify"
+                      ? "Shopify"
+                      : b.sourceChannel === "walmart"
+                        ? "Walmart"
+                        : "Veeqo";
+                  return (
+                    <div
+                      key={b.itemId}
+                      className="rounded border border-green/50 bg-green-soft/25 p-3"
+                    >
+                      <div className="flex items-start gap-3">
+                        {hero?.imageUrl ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={hero.imageUrl}
+                            alt=""
+                            className="h-20 w-20 shrink-0 rounded border border-rule bg-surface object-contain"
+                          />
+                        ) : (
+                          <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded border border-rule bg-surface-tint">
+                            <Package size={22} className="text-ink-3" />
+                          </div>
                         )}
 
-                        <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5">
-                          <ReceiptField
-                            label="Package"
-                            value={parcel || "—"}
-                          />
-                          <ReceiptField
-                            label="Ship to"
-                            value={destination || "—"}
-                          />
-                          <ReceiptField
-                            label="Carrier"
-                            value={b.service ?? b.carrier ?? "—"}
-                            sub={
-                              b.price != null
-                                ? `$${b.price.toFixed(2)}`
-                                : undefined
-                            }
-                          />
-                          <ReceiptField
-                            label="Arrives (EDD)"
-                            value={arrives}
-                            big
-                          />
+                        <div className="min-w-0 flex-1">
+                          {/* Product name is the biggest thing on the card —
+                              it's the one field that answers "what did I just
+                              print". */}
+                          <div className="text-[length:var(--ship-product)] font-bold leading-snug text-ink break-words">
+                            {items.length > 1 && (
+                              <span className="text-ink-2">
+                                {items.length} items ·{" "}
+                              </span>
+                            )}
+                            {hero?.productTitle ?? b.orderNumber}
+                          </div>
+                          {items.length > 1 && (
+                            <ul className="mt-1 space-y-px border-l-2 border-rule pl-2">
+                              {items.map((it, idx) => (
+                                <li
+                                  key={idx}
+                                  className="text-[length:var(--ship-meta)] text-ink-2 break-words"
+                                >
+                                  <span className="font-medium text-ink">
+                                    {it.quantity}×
+                                  </span>{" "}
+                                  {it.productTitle}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+
+                          <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5">
+                            <ReceiptField
+                              label="Package"
+                              value={parcel || "—"}
+                            />
+                            <ReceiptField
+                              label="Ship to"
+                              value={destination || "—"}
+                            />
+                            <ReceiptField
+                              label="Carrier"
+                              value={b.service ?? b.carrier ?? "—"}
+                              sub={
+                                b.price != null
+                                  ? `$${b.price.toFixed(2)}`
+                                  : undefined
+                              }
+                            />
+                            <ReceiptField
+                              label="Arrives (EDD)"
+                              value={arrives}
+                              big
+                            />
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    {/* Everything below is the operational trail — order
-                        number, tracking, and where the PDF actually landed.
-                        Kept intact: a silent Drive failure once looked like a
-                        success here and the labels existed only on Veeqo. */}
-                    <div className="mt-2 border-t border-rule pt-2 text-[length:var(--ship-meta)]">
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                        <span className="font-mono text-ink-2">
-                          {b.orderNumber}
-                        </span>
-                        <span className="text-ink-3">
-                          Tracking:{" "}
+                      {/* Everything below is the operational trail — order
+                          number, tracking, and where the PDF actually landed.
+                          Kept intact: a silent Drive failure once looked like a
+                          success here and the labels existed only on Veeqo. */}
+                      <div className="mt-2 border-t border-rule pt-2 text-[length:var(--ship-meta)]">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                           <span className="font-mono text-ink-2">
-                            {b.tracking}
+                            {b.orderNumber}
                           </span>
-                        </span>
-                        {b.giftOrderId && (
-                          <>
-                            <GiftLabelLink orderId={b.giftOrderId} packet tracking={b.tracking} />
-                            <GiftLabelLink orderId={b.giftOrderId} />
-                          </>
-                        )}
-                        {b.pdfSaved && b.labelPath ? (
-                          <a
-                            href={b.labelPath}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-info underline"
-                          >
-                            {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
-                          </a>
-                        ) : (
-                          <>
-                            <span className="text-warn-strong">
-                              ⚠ PDF not saved locally — re-download from{" "}
-                              {labelSource}
+                          <span className="text-ink-3">
+                            Tracking:{" "}
+                            <span className="font-mono text-ink-2">
+                              {b.tracking}
                             </span>
-                            {!b.pdfSaved &&
-                              !b.pdfBase64 &&
-                              b.sourceChannel === "shopify" && (
-                                <a
-                                  href={`/api/shipping/nan-label-pdf?order=${encodeURIComponent(normOrderNumber(b.orderNumber))}`}
-                                  target="_blank"
-                                  rel="noreferrer"
+                          </span>
+                          {b.giftOrderId && (
+                            <>
+                              <GiftLabelLink orderId={b.giftOrderId} packet tracking={b.tracking} />
+                              <GiftLabelLink orderId={b.giftOrderId} />
+                            </>
+                          )}
+                          {b.pdfSaved && b.labelPath ? (
+                            <a
+                              href={b.labelPath}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-info underline"
+                            >
+                              {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
+                            </a>
+                          ) : (
+                            <>
+                              <span className="text-warn-strong">
+                                ⚠ PDF not saved locally — re-download from{" "}
+                                {labelSource}
+                              </span>
+                              {!b.pdfSaved &&
+                                !b.pdfBase64 &&
+                                b.sourceChannel === "shopify" && (
+                                  <a
+                                    href={`/api/shipping/nan-label-pdf?order=${encodeURIComponent(normOrderNumber(b.orderNumber))}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="text-info underline"
+                                  >
+                                    Open / Save PDF
+                                  </a>
+                                )}
+                              {/* The Drive upload can fail while the PDF bytes
+                                  still came back — print from those right away. */}
+                              {b.pdfBase64 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openPdfInTab(base64ToBytes(b.pdfBase64!))
+                                  }
                                   className="text-info underline"
                                 >
-                                  Open / Save PDF
-                                </a>
+                                  {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
+                                </button>
                               )}
-                            {/* The Drive upload can fail while the PDF bytes
-                                still came back — print from those right away. */}
-                            {b.pdfBase64 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openPdfInTab(base64ToBytes(b.pdfBase64!))
-                                }
-                                className="text-info underline"
-                              >
-                                {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
-                              </button>
-                            )}
-                          </>
-                        )}
-                        <span>
-                          PDF:{" "}
-                          <span
-                            className={cn(
-                              "font-medium",
-                              b.pdfSource === "drive"
-                                ? "text-green-ink"
+                            </>
+                          )}
+                          <span>
+                            PDF:{" "}
+                            <span
+                              className={cn(
+                                "font-medium",
+                                b.pdfSource === "drive"
+                                  ? "text-green-ink"
+                                  : b.pdfSource === "proxy"
+                                    ? "text-warn-strong"
+                                    : b.pdfSource === "disk"
+                                      ? "text-info"
+                                      : "text-danger",
+                              )}
+                            >
+                              {b.pdfSource === "drive"
+                                ? "✓ on Drive"
                                 : b.pdfSource === "proxy"
-                                  ? "text-warn-strong"
+                                  ? "via Veeqo proxy (not on Drive)"
                                   : b.pdfSource === "disk"
-                                    ? "text-info"
-                                    : "text-danger",
-                            )}
-                          >
-                            {b.pdfSource === "drive"
-                              ? "✓ on Drive"
-                              : b.pdfSource === "proxy"
-                                ? "via Veeqo proxy (not on Drive)"
-                                : b.pdfSource === "disk"
-                                  ? "local disk only"
-                                  : "missing"}
+                                    ? "local disk only"
+                                    : "missing"}
+                            </span>
                           </span>
-                        </span>
-                      </div>
-                      {b.driveError && (
-                        <div className="mt-0.5 font-mono text-[length:var(--ship-sub)] text-ink-3">
-                          {b.driveError}
                         </div>
-                      )}
+                        {b.driveError && (
+                          <div className="mt-0.5 font-mono text-[length:var(--ship-sub)] text-ink-3">
+                            {b.driveError}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                  );
+                })}
+              </div>
+            )}
 
-          {report.errors.length > 0 && (
-            <div>
-              <div className="font-medium text-ink mb-1">Failed</div>
-              <ul className="rounded border border-danger bg-danger-tint p-2 space-y-1 max-h-[180px] overflow-y-auto">
-                {report.errors.map((e) => (
-                  <li key={e.itemId} className="flex items-start gap-2">
-                    <AlertTriangle
-                      size={13}
-                      className="mt-0.5 shrink-0 text-danger"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="font-mono text-[12px]">
-                        {e.orderNumber}
+            {report.errors.length > 0 && (
+              <div>
+                <div className="font-medium text-ink mb-1">Failed</div>
+                <ul className="rounded border border-danger bg-danger-tint p-2 space-y-1 max-h-[180px] overflow-y-auto">
+                  {report.errors.map((e) => (
+                    <li key={e.itemId} className="flex items-start gap-2">
+                      <AlertTriangle
+                        size={13}
+                        className="mt-0.5 shrink-0 text-danger"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-mono text-[12px]">
+                          {e.orderNumber}
+                        </div>
+                        <div className="text-[11px] text-danger break-words">
+                          {e.error}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-danger break-words">
-                        {e.error}
-                      </div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button onClick={onClose}>Close</Button>
         </DialogFooter>
       </DialogContent>

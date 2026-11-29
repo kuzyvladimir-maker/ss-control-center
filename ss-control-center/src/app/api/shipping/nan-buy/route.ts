@@ -3,7 +3,7 @@
  *
  *   POST /api/shipping/nan-buy  {orderNumber, carrierCode, serviceCode,
  *        carrier, service, price, pkg:{l,w,h,weight_lb}, product?, qty?,
- *        items?, shipDate?, etaText?, edd?, shopifyOrderId?, destCountry?}
+ *        items?, shipDate?, etaText?, edd?, shopifyOrderId?, destCountry?, packingSignature?, sku?}
  *   GET  /api/shipping/nan-buy?order=1379   state of the last purchase
  *        (settles a purchase Shopify was still processing)
  *   GET  /api/shipping/nan-buy?config=1     purchase capabilities
@@ -17,7 +17,7 @@
  *      never re-sent; only a synchronous refusal or PURCHASE_FAILED (nothing
  *      bought) frees the order for another try.
  */
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { prisma, prismaBulk } from "@/lib/prisma";
 import { uploadLabelPdf } from "@/lib/google-drive";
 import { buildFolderPath, buildPdfFilename } from "@/lib/shipping-label-files";
@@ -28,6 +28,7 @@ import {
   summarizeNanOrderItems,
   type NanOrderLineInput,
 } from "@/lib/shipping/nan-product-summary";
+import { rememberNanPackage } from "@/lib/shipping/nan-saved-package";
 import {
   buyNanViaAdmin,
   isNanShipDate,
@@ -57,6 +58,7 @@ interface Lock {
   rate: { carrier: string; service: string; price: number | null; carrierCode: string; serviceCode: string };
   product?: string;
   qty?: number;
+  packageToRemember?: Parameters<typeof rememberNanPackage>[0];
   tracking?: string | null;
   labelUrl?: string | null;
   errors?: string[];
@@ -83,11 +85,20 @@ async function writeLock(order: string, lock: Lock): Promise<void> {
 
 /** Lock updates after the purchase are bookkeeping: a failure is logged,
  *  never turned into an error for a label that may already be bought. */
-async function writeLockQuietly(order: string, lock: Lock): Promise<void> {
+async function writeLockQuietly(order: string, lock: Lock, expected?: Lock[]): Promise<boolean> {
   try {
+    if (expected) {
+      const updated = await prisma.setting.updateMany({
+        where: { key: lockKey(order), value: { in: expected.map((previous) => JSON.stringify(previous)) } },
+        data: { value: JSON.stringify(lock) },
+      });
+      return updated.count === 1;
+    }
     await writeLock(order, lock);
+    return true;
   } catch (e) {
     console.error(`[nan-buy] lock update failed for #${order} (${lock.state}):`, e instanceof Error ? e.message : e);
+    return false;
   }
 }
 
@@ -107,6 +118,7 @@ async function finalizeBought(
   },
   shipDate: string,
   notes: string,
+  sendingLock?: Lock,
 ) {
   const { tracking, trackingUrl, carrier, service, price, pdf } = label;
   let labelUrl = label.labelUrl;
@@ -178,8 +190,12 @@ async function finalizeBought(
     console.error(`[nan-buy] #${order} bought (${tracking}) but the plan row failed:`, e instanceof Error ? e.message : e);
   }
 
-  await writeLockQuietly(order, {
-    ...lock,
+  const { packageToRemember, ...purchaseLock } = lock;
+  // POST and a status read can both confirm the same pending purchase.
+  // Only the request that records the transition also counts the package.
+  const expected = packageToRemember ? (sendingLock ? [lock, sendingLock] : [lock]) : undefined;
+  const recorded = await writeLockQuietly(order, {
+    ...purchaseLock,
     state: "bought",
     rate: { ...lock.rate, carrier, service, price },
     tracking,
@@ -188,7 +204,16 @@ async function finalizeBought(
     edd: item.edd,
     product: item.product,
     qty: item.qty,
-  });
+  }, expected);
+  if (packageToRemember && recorded) {
+    try {
+      after(async () => {
+        await rememberNanPackage(packageToRemember);
+      });
+    } catch {
+      console.warn(`[nan-buy] could not schedule package storage for #${order}`);
+    }
+  }
   return {
     ok: true,
     state: "bought" as const,
@@ -209,7 +234,7 @@ async function finalizeBought(
   };
 }
 
-async function finalize(order: string, lock: Lock, result: NanPurchaseResult, shipDate: string) {
+async function finalize(order: string, lock: Lock, result: NanPurchaseResult, shipDate: string, sendingLock?: Lock) {
   const label = result.labels.find((l) => l.trackingNumber) ?? result.labels[0] ?? null;
   const labelUrl = label?.pdfUrl ?? null;
   let pdf: Buffer | null = null;
@@ -231,7 +256,7 @@ async function finalize(order: string, lock: Lock, result: NanPurchaseResult, sh
     labelUrl,
     pdf,
     pdfError,
-  }, shipDate, "Bought via Shopify shippingLabelPurchase");
+  }, shipDate, "Bought via Shopify shippingLabelPurchase", sendingLock);
 }
 
 export async function POST(request: NextRequest) {
@@ -241,14 +266,17 @@ export async function POST(request: NextRequest) {
   const serviceCode = String(b?.serviceCode ?? "").trim();
   const carrier = String(b?.carrier ?? "").trim() || carrierCode;
   const service = String(b?.service ?? "").trim() || serviceCode;
-  const pkg = (b?.pkg ?? {}) as Record<string, unknown>;
-  const l = Number(pkg.l), w = Number(pkg.w), h = Number(pkg.h), weightLb = Number(pkg.weight_lb);
+  const rawPkg = (b?.pkg ?? {}) as Record<string, unknown>;
+  const l = Number(rawPkg.l), w = Number(rawPkg.w), h = Number(rawPkg.h), weightLb = Number(rawPkg.weight_lb);
   if (!order || !carrier || !service || ![l, w, h, weightLb].every((n) => Number.isFinite(n) && n > 0)) {
     return NextResponse.json(
       { error: "orderNumber, carrier, service and pkg {l,w,h,weight_lb} are required" },
       { status: 400 },
     );
   }
+  const pkg = { l, w, h, weight_lb: weightLb };
+  const packingSignature = typeof b?.packingSignature === "string" ? b.packingSignature.trim() : undefined;
+  const sku = typeof b?.sku === "string" ? b.sku.trim() : undefined;
   const bridgeConfigured = nanBridgeConfigured();
   const shopifyApiConfigured = nanShopifyConfigured();
   if (!bridgeConfigured && (/^fedex/i.test(carrierCode) || /^fedex/i.test(carrier))) {
@@ -264,11 +292,10 @@ export async function POST(request: NextRequest) {
     : estimateNanEdd(effectiveShipDate, typeof b?.etaText === "string" ? b.etaText : null);
   const legacyProduct = typeof b?.product === "string" ? b.product.trim() : "";
   const legacyQty = Number(b?.qty);
-  const summary = Array.isArray(b?.items) && b.items.length > 0
-    ? summarizeNanOrderItems(b.items as NanOrderLineInput[])
-    : legacyProduct
-      ? summarizeNanOrderItems([{ productTitle: legacyProduct, quantity: legacyQty || 1 }])
-      : null;
+  const items: NanOrderLineInput[] | undefined = Array.isArray(b?.items) && b.items.length > 0
+    ? b.items
+    : legacyProduct ? [{ productTitle: legacyProduct, quantity: legacyQty || 1 }] : undefined;
+  const summary = items ? summarizeNanOrderItems(items) : null;
   const expectedPrice = b?.price == null ? NaN : Number(b.price);
   const lock: Lock = {
     state: "sending",
@@ -284,6 +311,7 @@ export async function POST(request: NextRequest) {
     },
     product: summary?.label || legacyProduct || `NAN #${order}`,
     qty: summary?.totalUnits || (Number.isFinite(legacyQty) && legacyQty ? legacyQty : 1),
+    ...(packingSignature || sku ? { packageToRemember: { packingSignature, sku, pkg, items } } : {}),
   };
 
   let shopifyOrderId = String(b?.shopifyOrderId ?? "").trim() || null;
@@ -394,7 +422,7 @@ export async function POST(request: NextRequest) {
       carrierCode: carrierCode || undefined,
       serviceCode: serviceCode || undefined,
       expectedPrice: lock.rate.price,
-      pkg: { l, w, h, weight_lb: weightLb },
+      pkg,
       shipDate: effectiveShipDate,
     });
     if (result.outcome === "bought") {
@@ -448,7 +476,7 @@ export async function POST(request: NextRequest) {
   await writeLockQuietly(order, pending);
   const result = await waitNanPurchase(sent.resultId, 40_000);
   if (result.status === "PURCHASED") {
-    return NextResponse.json(await finalize(order, pending, result, effectiveShipDate));
+    return NextResponse.json(await finalize(order, pending, result, effectiveShipDate, lock));
   }
   if (result.status === "PURCHASE_FAILED") {
     await writeLockQuietly(order, { ...pending, state: "failed", errors: result.errors });

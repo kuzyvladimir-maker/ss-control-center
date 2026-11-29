@@ -1,5 +1,5 @@
 /**
- * POST /api/shipping/nan-rates/refresh {order, shopifyOrderId?, package?, shipDate?}
+ * POST /api/shipping/nan-rates/refresh {order, shopifyOrderId?, package?, shipDate?, packingSignature?, sku?}
  * Re-quote in Shopify now, or queue a refresh for the collector if unavailable.
  */
 import { NextRequest, NextResponse } from "next/server";
@@ -12,6 +12,7 @@ import {
   type NanLiveQuoteResponse,
 } from "@/lib/shipping/nan-bridge";
 import { normOrderNumber, normalizeNanRates } from "@/lib/shipping/nan-rates";
+import { lookupSavedNanPackage } from "@/lib/shipping/nan-saved-package";
 
 export const maxDuration = 60;
 
@@ -41,6 +42,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "package must have positive l, w, h and weight_lb" }, { status: 400 });
   }
   const packageOverrideJson = pkg ? JSON.stringify(pkg) : undefined;
+  const packingSignature = typeof body?.packingSignature === "string" ? body.packingSignature.trim() : undefined;
+  const sku = typeof body?.sku === "string" ? body.sku.trim() : undefined;
 
   let bridgeError: string | undefined;
   if (nanBridgeConfigured()) {
@@ -51,12 +54,25 @@ export async function POST(request: NextRequest) {
         })
       : null;
     const knownOrderId = shopifyOrderId ?? previous?.shopifyOrderId;
-    const savedPkg = previous?.packageOverrideJson
-      ? cleanPackage(JSON.parse(previous.packageOverrideJson))
-      : undefined;
+    let savedPkg: NanBridgePackage | undefined;
+    if (!pkg && previous?.packageOverrideJson) {
+      try {
+        savedPkg = cleanPackage(JSON.parse(previous.packageOverrideJson));
+      } catch {
+        console.warn(`[nan-rates/refresh] Invalid package override for #${orderNumber}`);
+      }
+    }
+    const rememberedPkg = !pkg && !savedPkg && (packingSignature || sku)
+      ? await lookupSavedNanPackage({ packingSignature, sku })
+      : null;
     let res: NanLiveQuoteResponse | undefined;
     try {
-      const quote = await quoteNanLive({ orderNumber, shopifyOrderId: knownOrderId, pkg: pkg ?? savedPkg, shipDate });
+      const quote = await quoteNanLive({
+        orderNumber,
+        shopifyOrderId: knownOrderId,
+        pkg: pkg ?? savedPkg ?? rememberedPkg ?? undefined,
+        shipDate,
+      });
       if (normOrderNumber(quote.order_name) !== orderNumber) {
         throw new Error("NAN live quote returned a different order");
       }
