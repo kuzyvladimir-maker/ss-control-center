@@ -20,6 +20,7 @@ import { closeMessageAnswered } from "./answered";
 import { screenInbox } from "./screen-inbox";
 import { caseEvidence, loadQueueSources, type CaseEvidence, type QueueSources } from "./case-queue";
 import { urgencyOf, type Urgency, type UrgencyLevel } from "./inbox-rules";
+import { sendTransportEnabled } from "./send-verification";
 
 export { closeAnsweredByReply } from "./answered";
 export * from "./inbox-rules";
@@ -47,6 +48,8 @@ export const AUTOBUILD_SINCE_KEY = "cs_autobuild_since_v1";
 /** Mailbox of store 1, the only active Customer Service store (config.ts). */
 const ACTIVE_MAIL_ACCOUNT = "amazon@salutem.solutions";
 const LIVE_TASK = ["QUEUED", "CLAIMED"];
+/** Send states the queue shows on a case: waiting, running, the owner's own, and attempts that ended badly. */
+const SHOWN_TASK = [...LIVE_TASK, "MANUAL", "FAILED", "UNKNOWN", "BLOCKED"];
 const OPEN_STATUS = ["NEW", "ANALYZED"];
 
 function etTime(d: Date): string {
@@ -117,9 +120,10 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
   const msgs = (await openMessages(now)).filter((m) => !["answered", "closed"].includes(caseEvidence(m, src).mail));
   if (msgs.length === 0) return [];
   const ids = msgs.map((m) => m.id);
-  const [cards, tasks] = await Promise.all([
+  const [cards, tasks, autoSendOn] = await Promise.all([
     prisma.csCard.findMany({ where: { buyerMessageId: { in: ids }, status: { in: LIVE_CARD } }, orderBy: { version: "desc" } }),
-    prisma.csTask.findMany({ where: { buyerMessageId: { in: ids }, status: { in: LIVE_TASK } }, orderBy: { createdAt: "desc" } }),
+    prisma.csTask.findMany({ where: { buyerMessageId: { in: ids }, status: { in: SHOWN_TASK } }, orderBy: { createdAt: "desc" } }),
+    sendTransportEnabled(prisma),
   ]);
 
   const groups = new Map<string, typeof msgs>();
@@ -142,9 +146,9 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
     // buyer's follow-up does not answer the follow-up.
     const card = cards.find((c) => c.buyerMessageId === newest.id) || null;
     const sendTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "SEND") || null;
-    const lookupTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "LOOKUP") || null;
+    const lookupTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "LOOKUP" && LIVE_TASK.includes(t.status)) || null;
     const lookupLive = Boolean(lookupTask) && now.getTime() - lookupTask!.createdAt.getTime() < LOOKUP_STALE_MIN * 60_000;
-    const covered = Boolean(card) || Boolean(sendTask) || lookupLive;
+    const covered = Boolean(card) || Boolean(sendTask && LIVE_TASK.includes(sendTask.status)) || lookupLive;
     // Amazon's clock runs from the OLDEST unanswered message.
     const receivedAt = oldest.receivedAt || oldest.createdAt;
     const evidence = caseEvidence(newest, src);
@@ -164,7 +168,9 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
       sendTask: sendTask ? { id: sendTask.id, status: sendTask.status, createdAt: sendTask.createdAt } : null,
       lookupTask: lookupTask ? { id: lookupTask.id, status: lookupTask.status, createdAt: lookupTask.createdAt } : null,
       covered,
-      urgency: urgencyOf({ receivedAt, now, card, sendTask, covered }),
+      // A queued reply is "stuck" only while something is meant to take it:
+      // with the owner's auto-send switch off it simply waits for him.
+      urgency: urgencyOf({ receivedAt, now, card, sendTask: autoSendOn ? sendTask : null, covered }),
       evidence,
       // "Old" means the buyer has been silent that long, not that the case began then.
       aged: now.getTime() - at(newest) > ACTIVE_DAYS * 86_400_000,
@@ -194,7 +200,7 @@ export async function syncMailClosures(now: Date, src: QueueSources): Promise<st
         if (await tx.csTask.findFirst({ where: { buyerMessageId: m.id, kind: "SEND", status: "CLAIMED" } })) return false;
         await tx.buyerMessage.update({ where: { id: m.id }, data: { status: "RESOLVED", caseStage: "CLOSED", resolution: note } });
         await tx.csCard.updateMany({ where: { buyerMessageId: m.id, status: { in: LIVE_CARD } }, data: { status: "SUPERSEDED", ownerComment: note } });
-        await tx.csTask.updateMany({ where: { buyerMessageId: m.id, status: { in: ["QUEUED", "UNKNOWN", "FAILED", "BLOCKED"] } }, data: { status: "CANCELLED", error: note } });
+        await tx.csTask.updateMany({ where: { buyerMessageId: m.id, status: { in: ["QUEUED", "MANUAL", "UNKNOWN", "FAILED", "BLOCKED"] } }, data: { status: "CANCELLED", error: note } });
         return true;
       });
       if (done) closed.push(m.id);
@@ -243,8 +249,17 @@ const LEVEL_RU: Record<UrgencyLevel, string> = {
   ok: "в срок",
 };
 
+const SEND_STATE_RU: Record<string, string> = {
+  QUEUED: "ждёт автоотправки",
+  CLAIMED: "агент на VPS отправляет",
+  MANUAL: "отправляете сами",
+  FAILED: "автоотправка не удалась — нужно ваше решение",
+  BLOCKED: "автоотправка не удалась — нужно ваше решение",
+  UNKNOWN: "результат автоотправки неизвестен — проверьте переписку в Seller Central",
+};
+
 function cardStateRu(c: OpenCase): string {
-  if (c.sendTask) return `ответ утверждён, отправка ${c.sendTask.status} с ${etTime(c.sendTask.createdAt)} ET`;
+  if (c.sendTask) return `ответ утверждён, ${SEND_STATE_RU[c.sendTask.status] || `отправка ${c.sendTask.status}`} (с ${etTime(c.sendTask.createdAt)} ET)`;
   if (!c.card) return c.lookupTask ? "собираю данные" : "карточки нет";
   const link = telegramLink(c.card.telegramMessageId);
   if (c.card.status === "PUBLISHED") return `карточка ждёт решения${link ? `: ${link}` : ""}`;

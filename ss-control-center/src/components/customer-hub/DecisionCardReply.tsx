@@ -9,7 +9,7 @@ import { useEffect, useRef } from "react";
 import { RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-const PROSE = "text-[15px] leading-[1.62] text-ink";
+const PROSE = "text-[14px] leading-[1.55] text-ink";
 
 export default function DecisionCardReply({
   text,
@@ -50,20 +50,20 @@ export default function DecisionCardReply({
   }, [text]);
 
   return (
-    <div className={cn("grid gap-x-6 gap-y-5", translation && "lg:grid-cols-2")}>
+    <div className={cn("grid gap-x-5 gap-y-4", translation && "lg:grid-cols-2")}>
       {translation && (
         <div className="min-w-0">
-          <div className="flex h-7 items-center justify-between gap-3">
-            <span className="text-[13px] font-semibold text-ink">In Russian</span>
+          <div className="flex h-6 items-center justify-between gap-3">
+            <span className="text-[12.5px] font-semibold text-ink">In Russian</span>
             <span className="text-[12px] text-ink-3">for you — not sent</span>
           </div>
-          <div className={cn("mt-2 whitespace-pre-wrap rounded-xl bg-surface-tint px-4 py-3.5 sm:px-5 sm:py-4", PROSE)}>{translation}</div>
+          <div className={cn("mt-1.5 whitespace-pre-wrap rounded-xl bg-surface-tint px-4 py-3", PROSE)}>{translation}</div>
           {edited && <p className="mt-2 text-[12.5px] text-warn-strong">This is the translation of the proposed draft. It does not follow your edits to the English text.</p>}
         </div>
       )}
       <div className="min-w-0">
-        <div className="flex h-7 items-center justify-between gap-3">
-          <span className="text-[13px] font-semibold text-ink">In English</span>
+        <div className="flex h-6 items-center justify-between gap-3">
+          <span className="text-[12.5px] font-semibold text-ink">In English</span>
           <span className="flex items-center gap-3 text-[12px] text-ink-3">
             {edited && !readOnly && (
               <button type="button" onClick={() => onChange(draft)} className="inline-flex items-center gap-1 font-medium text-green hover:underline">
@@ -82,7 +82,7 @@ export default function DecisionCardReply({
           spellCheck
           rows={Math.max(6, text.split("\n").length + Math.ceil(text.length / 90))}
           className={cn(
-            "mt-2 block w-full resize-none overflow-hidden rounded-xl border bg-surface px-4 py-3.5 font-sans sm:px-5 sm:py-4",
+            "mt-1.5 block w-full resize-none overflow-hidden rounded-xl border bg-surface px-4 py-3 font-sans",
             PROSE,
             readOnly ? "border-rule" : "border-rule-strong shadow-[inset_0_1px_2px_rgba(21,32,27,0.04)] focus:border-green-mid focus:outline-none focus:ring-2 focus:ring-green-soft2",
           )}

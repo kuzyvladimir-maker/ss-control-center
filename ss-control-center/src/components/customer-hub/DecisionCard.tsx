@@ -4,20 +4,23 @@
  * The owner's decision on one buyer case, made here in the command center
  * (owner, 2026-11-29: no agent in between). This card IS the case view.
  *
- * It reads in the order he works: who and how urgent → the three things he
- * used to paste as screenshots (the buyer's message, the order, the delivery)
- * → the proposed decision in one line → the reply, Russian next to English →
- * the decision buttons, always in reach. Sources, rule identifiers and raw
- * fact lines live under "Details and sources".
+ * One working screen: a compact line of who and how urgent; on the left what
+ * the buyer wrote and the proposed decision, on the right one rail with the
+ * order and the delivery; under them the reply, Russian next to English; and
+ * the decision bar, always in reach. Sources, rule identifiers and raw fact
+ * lines live under "Details and sources".
  *
- * Nothing on this card sends to a buyer: after approval the text is copied
- * into Seller Central by hand until automatic sending is switched on.
+ * The bar also says who sends an approved reply: the sender on the VPS
+ * ("Approve and send", while the owner's auto-send switch is on) or the owner
+ * himself ("I'll send it myself").
  */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Ban, Check, ChevronDown, Copy, Info, RefreshCw, TriangleAlert, X } from "lucide-react";
+import { Ban, Check, ChevronDown, Copy, Info, Loader2, RefreshCw, Send, TriangleAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CardSummary } from "@/lib/customer-hub/card-summary";
-import { BlockLabel, BuyerBlock, DeliveryBlock, OrderBlock, TypeTag } from "./DecisionCardFacts";
+import AutoSendSwitch, { useAutoSend, type AutoSendState } from "./AutoSendSwitch";
+import { BlockLabel, BuyerBlock, FactsRail, TypeTag } from "./DecisionCardFacts";
+import { openCaseInUrl } from "./case-navigation";
 import DecisionCardReply from "./DecisionCardReply";
 import { actionLabel, countdown, formatEt, formatScan, money, payerLabel } from "./decision-card-format";
 
@@ -36,6 +39,18 @@ interface CardPayload {
   draftEn?: string;
 }
 
+interface SendState {
+  id: string;
+  /** QUEUED | CLAIMED | MANUAL | SENT_VERIFIED | FAILED | UNKNOWN | BLOCKED | CANCELLED */
+  status: string;
+  /** Who sends: the VPS sender or the owner. Absent on an older server. */
+  mode?: "auto" | "manual";
+  approvedAt: string | null;
+  /** The last automatic attempt provably typed or sent nothing. */
+  nothingSent?: boolean;
+  error: string | null;
+}
+
 interface CardResponse {
   message: { id: string; amazonOrderId: string | null; customerName: string | null; status: string; responseSentAt: string | null; responseSentVia: string | null; deadline: string };
   card: { id: string; version: number; status: string; createdAt: string; decision: string | null; decidedAt: string | null; ownerComment: string | null; payload: CardPayload | null } | null;
@@ -44,24 +59,50 @@ interface CardResponse {
   summary?: CardSummary | null;
   /** False = the facts were collected again after this card was written. */
   factsMatchCard?: boolean | null;
+  /** The buyer wrote again after this message: this card and its reply are out of date. */
+  newerMessage?: { id: string; receivedAt: string; count: number } | null;
   canDecide: boolean;
   actionable: boolean;
-  send: { id: string; status: string; approvedAt: string | null; error: string | null } | null;
+  send: SendState | null;
+  autoSend?: AutoSendState | null;
   transportEnabled: boolean;
   error?: string;
 }
 
 type Mode = "idle" | "rework" | "wrong";
+type SendMode = "auto" | "manual";
 
-const PAD = "px-5 sm:px-7";
+const PAD = "px-4 sm:px-6";
+const BTN = "inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-[14px] font-semibold disabled:opacity-50";
+const BTN_PRIMARY = cn(BTN, "bg-green text-green-cream hover:bg-green-deep");
+const BTN_SECOND = cn(BTN, "border border-rule-strong bg-surface font-medium text-ink hover:bg-surface-tint");
 
 function Callout({ tone, children }: { tone: "danger" | "warn"; children: ReactNode }) {
   return (
-    <div role={tone === "danger" ? "alert" : "note"} className={cn("flex gap-3 rounded-xl px-4 py-3.5 text-[14.5px] leading-snug", tone === "danger" ? "bg-danger-tint text-destructive" : "bg-warn-tint text-warn-strong")}>
-      <TriangleAlert size={18} className="mt-px shrink-0" />
+    <div role={tone === "danger" ? "alert" : "note"} className={cn("flex gap-2.5 rounded-lg px-3.5 py-2.5 text-[13.5px] leading-snug", tone === "danger" ? "bg-danger-tint text-destructive" : "bg-warn-tint text-warn-strong")}>
+      <TriangleAlert size={16} className="mt-px shrink-0" />
       <div className="min-w-0 font-medium">{children}</div>
     </div>
   );
+}
+
+/** Where an approved reply stands, in the owner's words: `head` for the status line, `title` and `detail` for the bar. */
+function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone: "ok" | "wait" | "bad" | "plain"; head: string; title: string; detail: string } {
+  if (!send || send.mode === "manual" || send.status === "MANUAL")
+    return { tone: "plain", head: "Approved — you send it", title: "Approved — you send it", detail: "Copy the reply, paste it into the thread in Seller Central and press Send. The hub closes this case when Amazon's confirmation email arrives." };
+  if (send.status === "CLAIMED")
+    return { tone: "ok", head: "Approved — sending now", title: "The VPS agent is sending it now", detail: "It types the reply in Seller Central, presses Send once and checks that the reply stands in the thread. Do not paste it yourself meanwhile." };
+  if (send.status === "QUEUED") {
+    const head = "Approved — queued for auto-send";
+    if (!auto?.enabled) return { tone: "wait", head: "Approved — waiting, auto-send is off", title: "Approved — waiting: auto-send is off", detail: "Turn auto-send on and the VPS agent sends it, or send it yourself." };
+    if (!auto.executorLive) return { tone: "wait", head, title: head, detail: "The sender on the VPS is not on duty yet; the reply goes out as soon as it is. You can still send it yourself." };
+    return { tone: "ok", head, title: head, detail: "The VPS agent picks it up on its next round, sends it and confirms it in the thread." };
+  }
+  if (send.status === "UNKNOWN" || (send.status === "FAILED" && !send.nothingSent))
+    return { tone: "bad", head: "Approved — send result unknown", title: "Auto-send: result unknown", detail: "The agent pressed Send but could not confirm the reply in the thread. Check the thread in Seller Central first — do not send the reply again if it is already there." };
+  if (send.status === "FAILED" || send.status === "BLOCKED")
+    return { tone: "bad", head: "Approved — auto-send failed", title: "Auto-send did not go through — nothing was sent", detail: send.error ? `Reason: ${send.error}` : "Try again, or send it yourself." };
+  return { tone: "plain", head: "Approved", title: "Approved", detail: "" };
 }
 
 export default function DecisionCard({ messageId, onDecided, onClose }: { messageId: string; onDecided?: () => void; onClose?: () => void }) {
@@ -75,6 +116,7 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [allReasons, setAllReasons] = useState(false);
+  const autoSend = useAutoSend();
 
   const load = useCallback(
     async (keepText = false) => {
@@ -102,32 +144,62 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
     void load();
   }, [load]);
 
-  const act = async (action: "approve" | "wrong" | "rework") => {
+  // While a reply waits for the sender or is being sent, follow it without a manual refresh.
+  const sendLive = data?.send?.status === "QUEUED" || data?.send?.status === "CLAIMED";
+  useEffect(() => {
+    if (!sendLive) return;
+    const timer = setInterval(() => void load(true), 30_000);
+    return () => clearInterval(timer);
+  }, [sendLive, load]);
+
+  const post = async (body: Record<string, unknown>) => {
+    if (!data?.card) throw new Error("No card");
+    const res = await fetch(`/api/customer-hub/cards/${data.card.id}/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
+    return result as { askOwnerRu?: string };
+  };
+
+  const act = async (action: "approve" | "wrong" | "rework", sendMode?: SendMode) => {
     if (!data?.card) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       const draft = data.card.payload?.draftEn || "";
       const body: Record<string, unknown> = { action };
       if (action === "approve") {
         if (text.trim() && text.trim() !== draft.trim()) body.overrideText = text;
         if (refundOk) body.refundAuthorized = true;
+        if (sendMode) body.sendMode = sendMode;
       } else {
         body.comment = comment;
       }
-      const res = await fetch(`/api/customer-hub/cards/${data.card.id}/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
-      if (action === "approve") {
-        setNotice(result.noteRu || "Approved.");
-      } else if (result.askOwnerRu) {
-        setNotice(result.askOwnerRu);
-      } else {
-        setNotice("Saved. The hub is rebuilding the card with your comment — refresh in about a minute.");
-        setMode("idle");
-        setComment("");
+      const result = await post(body);
+      if (action !== "approve") {
+        if (result.askOwnerRu) setNotice("Add a comment: what is wrong and how you would answer. The hub keeps it as a rule and rebuilds the reply.");
+        else {
+          setNotice("Saved. The hub is rebuilding the card with your comment — refresh in about a minute.");
+          setMode("idle");
+          setComment("");
+        }
       }
       await load(action === "approve");
+      onDecided?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Action failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Change who sends an already approved reply. */
+  const switchSend = async (sendMode: SendMode) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await post({ action: "send_mode", sendMode });
+      await load(true);
       onDecided?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Action failed");
@@ -142,12 +214,14 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
     setTimeout(() => setCopied(false), 2000);
   };
 
-  if (!data && !error) return <section className="rounded-[14px] border border-rule bg-surface px-7 py-10 text-[15px] text-ink-3">Loading the case…</section>;
-  if (!data) return <section role="alert" className="rounded-[14px] border border-danger/30 bg-danger-tint px-7 py-5 text-[15px] text-destructive">Decision card unavailable: {error}</section>;
+  if (!data && !error) return <section className="rounded-[14px] border border-rule bg-surface px-6 py-8 text-[14.5px] text-ink-3">Loading the case…</section>;
+  if (!data) return <section role="alert" className="rounded-[14px] border border-danger/30 bg-danger-tint px-6 py-4 text-[14.5px] text-destructive">Decision card unavailable: {error}</section>;
 
   const card = data.card;
   const p = card?.payload || null;
   const s = data.summary || null;
+  const auto = autoSend.state ?? data.autoSend ?? null;
+  const autoOn = Boolean(auto?.enabled);
   const due = countdown(data.message.deadline);
   const answered = Boolean(data.message.responseSentAt) || ["SENT", "RESOLVED", "CLOSED"].includes(data.message.status);
   const approved = card?.status === "APPROVED";
@@ -155,9 +229,12 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const needsRefundOk = Boolean(error && /refund/i.test(error));
   const draft = p?.draftEn || "";
   const edited = text.trim() !== draft.trim();
+  const sending = sendStatus(data.send, auto);
+  const sendMode: SendMode = data.send?.mode === "manual" || data.send?.status === "MANUAL" || !data.send ? "manual" : "auto";
+  const outdated = !answered ? (data.newerMessage ?? null) : null;
 
-  const state = answered ? "Answered" : approved ? "Approved — send this reply" : info ? "Information" : card ? "Your decision is needed" : "No card yet";
-  const waiting = !answered && !approved && !info && Boolean(card);
+  const state = answered ? "Answered" : outdated ? "Out of date — the buyer wrote again" : approved ? sending.head : info ? "Information" : card ? "Your decision is needed" : "No card yet";
+  const waiting = !answered && !approved && !info && !outdated && Boolean(card);
   const buyerName = s?.buyer.name || data.message.customerName || "Buyer";
   const orderId = s?.order.orderId || data.message.amazonOrderId;
   const product = s?.order.lines.length ? s.order.lines.map((l) => (s.order.lines.length > 1 || (l.qty ?? 1) > 1 ? `${l.qty ?? "?"} × ${l.title}` : l.title)).join(" · ") : null;
@@ -177,178 +254,189 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const showDecision = Boolean(p && (brief || missing.length || callouts.length));
   const showReply = Boolean(p && !info && (draft || text));
   const hasFacts = Boolean(s && (s.order.orderId || s.order.lines.length || s.delivery.state !== "unknown"));
+  const dueTone = due.overdue ? "bg-danger-tint text-destructive" : due.soon ? "bg-warn-tint text-warn-strong" : "bg-surface-tint text-ink";
+  const stateDot = outdated ? "bg-danger" : waiting ? (due.overdue ? "bg-danger" : "bg-green") : approved && sending.tone === "bad" ? "bg-danger" : approved && sending.tone === "wait" ? "bg-warn" : answered || approved ? "bg-green" : "bg-ink-4";
 
   return (
     <section aria-label="Decision card" className="overflow-clip rounded-[14px] border border-rule bg-surface shadow-[0_1px_2px_rgba(21,32,27,0.04)]">
-      {/* ── Who, what, how urgent ─────────────────────────────────── */}
-      <header className={cn(PAD, "pb-5 pt-4")}>
+      {/* ── Who, what, how urgent — one compact band ─────────────── */}
+      <header className={cn(PAD, "pb-3.5 pt-3")}>
         <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-2 font-mono text-[11px] uppercase tracking-[0.14em] text-ink-3">
-            <span className={cn("size-[7px] shrink-0 rounded-full", waiting ? (due.overdue ? "bg-danger" : "bg-green") : answered || approved ? "bg-green" : "bg-ink-4")} />
+          <div className="flex min-w-0 items-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.14em] text-ink-3">
+            <span className={cn("size-[7px] shrink-0 rounded-full", stateDot)} />
             <h2 className={cn("truncate", waiting ? "text-ink" : "text-ink-2")}>{state}</h2>
             {card && <span className="hidden shrink-0 text-ink-4 sm:inline">· card v{card.version}</span>}
           </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <button type="button" onClick={() => void load(true)} aria-label="Refresh the card" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-ink-2 hover:bg-bg-elev hover:text-ink">
-              <RefreshCw size={14} /> <span className="hidden sm:inline">Refresh</span>
+          <div className="-mr-2 flex shrink-0 items-center">
+            <button type="button" onClick={() => void load(true)} aria-label="Refresh the card" className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium text-ink-2 hover:bg-bg-elev hover:text-ink">
+              <RefreshCw size={13} /> <span className="hidden sm:inline">Refresh</span>
             </button>
             {onClose && (
-              <button type="button" onClick={onClose} aria-label="Close the case" className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-ink-2 hover:bg-bg-elev hover:text-ink">
-                <X size={15} /> <span className="hidden sm:inline">Close</span>
+              <button type="button" onClick={onClose} aria-label="Close the case" className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium text-ink-2 hover:bg-bg-elev hover:text-ink">
+                <X size={14} /> <span className="hidden sm:inline">Close</span>
               </button>
             )}
           </div>
         </div>
 
-        <div className="mt-2.5 flex flex-col gap-4 md:flex-row md:items-start md:justify-between md:gap-8">
+        <div className="mt-1.5 flex flex-col gap-2.5 md:flex-row md:items-center md:justify-between md:gap-6">
           <div className="min-w-0">
-            <div className="text-[26px] font-semibold leading-[1.1] tracking-tight text-ink">{buyerName}</div>
-            {product && <p className="mt-2 line-clamp-2 max-w-[64ch] text-[15px] leading-snug text-ink-2">{product}</p>}
-            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-[14px]">
-              <span className="font-mono text-[13px] text-ink">{orderId || "no order ID"}</span>
-              {total && <span className="tabular font-semibold text-ink">{total}</span>}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="text-[21px] font-semibold leading-tight tracking-tight text-ink">{buyerName}</span>
+              <span className="font-mono text-[12.5px] text-ink-2">{orderId || "no order ID"}</span>
+              {total && <span className="tabular text-[14px] font-semibold text-ink">{total}</span>}
               <TypeTag type={s?.order.productType ?? null} />
-              {s?.buyer.viaAmazonSupport && <span className="inline-flex h-[22px] items-center rounded bg-warn-tint px-2 text-[12px] font-semibold text-warn-strong">Amazon Customer Service request</span>}
+              {s?.buyer.viaAmazonSupport && <span className="inline-flex h-[20px] items-center rounded bg-warn-tint px-1.5 text-[11.5px] font-semibold text-warn-strong">Amazon Customer Service request</span>}
             </div>
+            {product && <p className="mt-1 line-clamp-1 text-[13.5px] leading-snug text-ink-2">{product}</p>}
           </div>
 
           {!answered ? (
-            <div className={cn("shrink-0 rounded-xl px-4 py-3 md:min-w-[212px] md:text-right", due.overdue ? "bg-danger-tint" : due.soon ? "bg-warn-tint" : "bg-surface-tint")}>
-              <div className={cn("font-mono text-[10.5px] uppercase tracking-[0.14em]", due.overdue ? "text-destructive/80" : due.soon ? "text-warn-strong/80" : "text-ink-3")}>Reply deadline</div>
-              <div className={cn("tabular mt-1 text-[22px] font-semibold leading-none tracking-tight", due.overdue ? "text-destructive" : due.soon ? "text-warn-strong" : "text-ink")}>{due.label}</div>
-              <div className={cn("tabular mt-1.5 text-[12.5px]", due.overdue ? "text-destructive/80" : due.soon ? "text-warn-strong/80" : "text-ink-3")}>
-                {due.overdue ? "was due" : "due"} {formatEt(data.message.deadline, { weekday: true })} ET
-              </div>
+            <div className={cn("flex shrink-0 items-baseline gap-x-2.5 gap-y-0.5 rounded-lg px-3 py-2 max-md:flex-wrap md:flex-col md:items-end md:gap-0", dueTone)}>
+              <span className="tabular text-[17px] font-semibold leading-tight tracking-tight">{due.label}</span>
+              <span className="tabular text-[12px] opacity-80">
+                {due.overdue ? "reply was due" : "reply due"} {formatEt(data.message.deadline, { weekday: true })} ET
+              </span>
             </div>
           ) : (
             data.message.responseSentAt && (
-              <div className="shrink-0 rounded-xl bg-green-soft px-4 py-3 md:text-right">
-                <div className="font-mono text-[10.5px] uppercase tracking-[0.14em] text-green-ink/70">Reply sent</div>
-                <div className="tabular mt-1 text-[15px] font-semibold text-green-ink">{formatEt(data.message.responseSentAt, { weekday: true })} ET</div>
+              <div className="flex shrink-0 items-baseline gap-x-2.5 rounded-lg bg-green-soft px-3 py-2 text-green-ink max-md:flex-wrap md:flex-col md:items-end md:gap-0">
+                <span className="text-[15px] font-semibold leading-tight">Reply sent</span>
+                <span className="tabular text-[12px] opacity-80">{formatEt(data.message.responseSentAt, { weekday: true })} ET</span>
               </div>
             )
           )}
         </div>
       </header>
 
-      {!card && <p className={cn(PAD, "border-t border-rule py-5 text-[15px] leading-relaxed text-ink-2")}>The hub is still collecting the facts for this case. A card appears here within about 15 minutes of the buyer&apos;s email.</p>}
-
-      {/* ── The three screenshots: message, order, delivery ───────── */}
-      {(p || hasFacts) && (
-        <div className={cn("grid border-t border-rule bg-surface", s && hasFacts ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,0.82fr)_minmax(0,1.3fr)] lg:divide-x lg:divide-rule" : "")}>
-          {p && (
-            <div className={cn(PAD, "py-6 lg:pr-6")}>
-              <BuyerBlock summary={s} gist={p.clientRu || null} original={p.clientOriginal || null} history={p.historyRu || null} />
+      {outdated && (
+        <div className={cn(PAD, "border-t border-rule py-3")}>
+          <Callout tone="danger">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+              <div>
+                <div className="font-semibold">The buyer wrote again on {formatEt(outdated.receivedAt, { weekday: true })} ET — after this card was written.</div>
+                <div className="mt-0.5 font-normal">Do not send this reply. The hub prepares a new card for the new message; decide on that one.</div>
+              </div>
+              <button type="button" onClick={() => openCaseInUrl(outdated.id)} className="inline-flex h-9 shrink-0 items-center justify-center rounded-lg bg-destructive px-3.5 text-[13.5px] font-semibold text-white hover:opacity-90">
+                Open the new message
+              </button>
             </div>
-          )}
-          {s && hasFacts && (
-            <>
-              <div className="border-t border-rule px-5 py-6 sm:px-7 lg:border-t-0 lg:px-6">
-                <OrderBlock summary={s} />
-              </div>
-              <div className="border-t border-rule px-5 py-6 sm:px-7 lg:border-t-0 lg:pl-6">
-                <DeliveryBlock summary={s} />
-              </div>
-            </>
-          )}
+          </Callout>
         </div>
       )}
 
-      {/* ── The proposed decision ─────────────────────────────────── */}
-      {showDecision && (
-        <div className={cn(PAD, "space-y-5 border-t border-rule py-6")}>
-          {missing.length > 0 && (
-            <Callout tone="warn">
-              <div className="font-semibold">Facts are missing — no reply is proposed</div>
-              <ul className="mt-1.5 space-y-1 font-normal">
-                {missing.map((line, i) => (
-                  <li key={i} className="whitespace-pre-wrap">{line}</li>
-                ))}
-              </ul>
-            </Callout>
-          )}
+      {!card && <p className={cn(PAD, "border-t border-rule py-4 text-[14.5px] leading-relaxed text-ink-2")}>The hub is still collecting the facts for this case. A card appears here within about 15 minutes of the buyer&apos;s email.</p>}
 
-          {brief && brief !== "—" && (
-            <div className={cn("rounded-2xl px-5 py-5 sm:px-6 sm:py-6", structured ? "bg-green-soft" : "bg-surface-tint")}>
-              <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-                <BlockLabel>
-                  <span className={structured ? "text-green-ink/70" : undefined}>{structured || draft ? "Proposed decision" : "No decision proposed"}</span>
-                </BlockLabel>
-                {structured && (action || payer) && (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-green-ink">
-                    {action && <span className="font-semibold">{action}</span>}
-                    {action && payer && <span className="text-green-ink/40">·</span>}
-                    {payer && <span>{payer}</span>}
-                  </div>
-                )}
-              </div>
-              {structured && decision ? (
-                <>
-                  <p className="mt-3 max-w-[44ch] text-[24px] font-semibold leading-[1.22] tracking-tight text-green-ink sm:text-[26px]">{decision.headline}</p>
-                  {decision.next.length > 0 && (
-                    <div className="mt-3 max-w-[80ch] space-y-1 text-[15.5px] leading-snug text-green-ink/85">
-                      {decision.next.map((line, i) => (
-                        <p key={i}>{line}</p>
-                      ))}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <p className="mt-3 max-w-[80ch] whitespace-pre-wrap text-[15.5px] leading-relaxed text-ink">{brief}</p>
-              )}
+      {/* ── Left: the message and the decision. Right: order and delivery ── */}
+      {(p || hasFacts) && (
+        <div className={cn("border-t border-rule", s && hasFacts && "lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,400px)] lg:grid-rows-[auto_1fr] xl:grid-cols-[minmax(0,1fr)_minmax(0,440px)]")}>
+          {p && (
+            <div className={cn(PAD, "py-4 lg:col-start-1 lg:row-start-1")}>
+              <BuyerBlock summary={s} gist={p.clientRu || null} original={p.clientOriginal || null} history={p.historyRu || null} />
             </div>
           )}
 
-          {callouts.map((w, i) => (
-            <Callout key={i} tone={w.tone === "danger" ? "danger" : "warn"}>
-              {w.text}
-            </Callout>
-          ))}
+          {s && hasFacts && (
+            <div className={cn(PAD, "border-t border-rule bg-surface-tint/50 py-4 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:border-l lg:border-t-0")}>
+              <FactsRail summary={s} />
+            </div>
+          )}
 
-          {structured && decision && (reasons.length > 0 || decision.notSaid.length > 0 || notes.length > 0) && (
-            <div className="grid gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
-              {reasons.length > 0 && (
-                <div>
-                  <BlockLabel>Why</BlockLabel>
-                  <ul className="mt-3 space-y-2.5">
-                    {shownReasons.map((reason, i) => (
-                      <li key={i} className="flex gap-3 text-[15px] leading-[1.5] text-ink">
-                        <span className="mt-[9px] size-[5px] shrink-0 rounded-full bg-green-mid" />
-                        <span className="min-w-0">{reason}</span>
-                      </li>
+          {/* ── The proposed decision ───────────────────────────── */}
+          {showDecision && (
+            <div className={cn(PAD, "space-y-3 border-t border-rule py-4 lg:col-start-1 lg:row-start-2")}>
+              {missing.length > 0 && (
+                <Callout tone="warn">
+                  <div className="font-semibold">Facts are missing — no reply is proposed</div>
+                  <ul className="mt-1 space-y-0.5 font-normal">
+                    {missing.map((line, i) => (
+                      <li key={i} className="whitespace-pre-wrap">{line}</li>
                     ))}
                   </ul>
-                  {reasons.length > 3 && (
-                    <button type="button" onClick={() => setAllReasons((v) => !v)} className="mt-2.5 pl-[17px] text-[13px] font-medium text-green underline decoration-green/30 underline-offset-4 hover:decoration-green">
-                      {allReasons ? "Show fewer" : `Show ${reasons.length - 3} more`}
-                    </button>
+                </Callout>
+              )}
+
+              {brief && brief !== "—" && (
+                <div className={cn("rounded-xl px-4 py-3.5", structured ? "bg-green-soft" : "bg-surface-tint")}>
+                  <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1">
+                    <BlockLabel className={structured ? "text-green-ink/70" : undefined}>{structured || draft ? "Proposed decision" : "No decision proposed"}</BlockLabel>
+                    {structured && (action || payer) && (
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px] text-green-ink">
+                        {action && <span className="font-semibold">{action}</span>}
+                        {action && payer && <span className="text-green-ink/40">·</span>}
+                        {payer && <span>{payer}</span>}
+                      </div>
+                    )}
+                  </div>
+                  {structured && decision ? (
+                    <>
+                      <p className="mt-1.5 text-[19px] font-semibold leading-[1.25] tracking-tight text-green-ink">{decision.headline}</p>
+                      {decision.next.length > 0 && (
+                        <div className="mt-1.5 space-y-0.5 text-[14px] leading-snug text-green-ink/85">
+                          {decision.next.map((line, i) => (
+                            <p key={i}>{line}</p>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="mt-1.5 whitespace-pre-wrap text-[14.5px] leading-relaxed text-ink">{brief}</p>
                   )}
                 </div>
               )}
-              {(decision.notSaid.length > 0 || notes.length > 0) && (
-                <div className="space-y-6">
-                  {decision.notSaid.length > 0 && (
+
+              {callouts.map((w, i) => (
+                <Callout key={i} tone={w.tone === "danger" ? "danger" : "warn"}>
+                  {w.text}
+                </Callout>
+              ))}
+
+              {structured && decision && (reasons.length > 0 || decision.notSaid.length > 0 || notes.length > 0) && (
+                <div className="grid gap-x-8 gap-y-3 pt-0.5 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
+                  {reasons.length > 0 && (
                     <div>
-                      <BlockLabel>Not in the reply</BlockLabel>
-                      <ul className="mt-3 space-y-2">
-                        {decision.notSaid.map((line, i) => (
-                          <li key={i} className="flex gap-2.5 text-[15px] leading-[1.5] text-ink">
-                            <Ban size={15} className="mt-[4px] shrink-0 text-ink-3" />
-                            <span className="min-w-0">{line}</span>
+                      <BlockLabel>Why</BlockLabel>
+                      <ul className="mt-1.5 space-y-1.5">
+                        {shownReasons.map((reason, i) => (
+                          <li key={i} className="flex gap-2.5 text-[13.5px] leading-[1.45] text-ink">
+                            <span className="mt-[8px] size-[4px] shrink-0 rounded-full bg-green-mid" />
+                            <span className="min-w-0">{reason}</span>
                           </li>
                         ))}
                       </ul>
+                      {reasons.length > 3 && (
+                        <button type="button" onClick={() => setAllReasons((v) => !v)} className="mt-1.5 pl-[14px] text-[12.5px] font-medium text-green underline decoration-green/30 underline-offset-4 hover:decoration-green">
+                          {allReasons ? "Show fewer" : `Show ${reasons.length - 3} more`}
+                        </button>
+                      )}
                     </div>
                   )}
-                  {notes.length > 0 && (
-                    <ul className="space-y-2">
-                      {notes.map((n, i) => (
-                        <li key={i} className="flex gap-2.5 text-[14px] leading-[1.5] text-ink-2">
-                          <Info size={15} className="mt-[3px] shrink-0 text-ink-3" />
-                          <span className="min-w-0">{n.text}</span>
-                        </li>
-                      ))}
-                    </ul>
+                  {(decision.notSaid.length > 0 || notes.length > 0) && (
+                    <div className="space-y-3">
+                      {decision.notSaid.length > 0 && (
+                        <div>
+                          <BlockLabel>Not in the reply</BlockLabel>
+                          <ul className="mt-1.5 space-y-1.5">
+                            {decision.notSaid.map((line, i) => (
+                              <li key={i} className="flex gap-2 text-[13.5px] leading-[1.45] text-ink">
+                                <Ban size={13} className="mt-[4px] shrink-0 text-ink-3" />
+                                <span className="min-w-0">{line}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {notes.length > 0 && (
+                        <ul className="space-y-1.5">
+                          {notes.map((n, i) => (
+                            <li key={i} className="flex gap-2 text-[13px] leading-[1.45] text-ink-2">
+                              <Info size={13} className="mt-[3px] shrink-0 text-ink-3" />
+                              <span className="min-w-0">{n.text}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -359,79 +447,109 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
 
       {/* ── The reply ─────────────────────────────────────────────── */}
       {showReply && (
-        <div className={cn(PAD, "border-t border-rule py-6")}>
-          <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
-            <BlockLabel>Reply to the buyer</BlockLabel>
-            {!approved && !answered && (
-              <p className="text-[12.5px] text-ink-3">{data.transportEnabled ? "After approval the VPS agent sends it." : "After approval you copy it into Seller Central — nothing is sent from this screen."}</p>
-            )}
-          </div>
-          <div className="mt-3">
-            <DecisionCardReply text={text} onChange={setText} draft={draft} translation={p?.draftRu || null} readOnly={approved || answered || !data.canDecide} />
+        <div className={cn(PAD, "border-t border-rule py-4")}>
+          <BlockLabel>Reply to the buyer</BlockLabel>
+          <div className="mt-2">
+            <DecisionCardReply text={text} onChange={setText} draft={draft} translation={p?.draftRu || null} readOnly={approved || answered || Boolean(outdated) || !data.canDecide} />
           </div>
         </div>
       )}
 
       {/* ── The decision, always in reach ─────────────────────────── */}
-      {(error || notice || (card && !info && !answered)) && (
-        <div className={cn(PAD, "sticky bottom-0 z-10 space-y-3 border-t border-rule bg-surface/95 py-3.5 backdrop-blur")}>
-          {error && <div role="alert" className="rounded-lg bg-danger-tint px-3.5 py-2.5 text-[14px] text-destructive">{error}</div>}
-          {notice && <div className="rounded-lg bg-green-soft px-3.5 py-2.5 text-[14px] text-green-ink">{notice}</div>}
+      {(error || notice || (card && !info && !answered && !outdated)) && (
+        <div className={cn(PAD, "sticky bottom-0 z-10 space-y-2.5 border-t border-rule bg-surface/95 py-3 backdrop-blur")}>
+          {error && <div role="alert" className="rounded-lg bg-danger-tint px-3 py-2 text-[13.5px] text-destructive">{error}</div>}
+          {autoSend.error && <div role="alert" className="rounded-lg bg-danger-tint px-3 py-2 text-[13.5px] text-destructive">Auto-send switch: {autoSend.error}</div>}
+          {notice && <div className="rounded-lg bg-green-soft px-3 py-2 text-[13.5px] text-green-ink">{notice}</div>}
 
-          {card && !info && !answered && (
+          {card && !info && !answered && !outdated && (
             <>
               {approved ? (
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
-                  <button type="button" onClick={() => void copy()} className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-green px-6 text-[15px] font-semibold text-green-cream hover:bg-green-deep">
-                    {copied ? <Check size={16} /> : <Copy size={16} />} {copied ? "Copied" : "Copy reply"}
-                  </button>
-                  <p className="text-[13.5px] leading-snug text-ink-2">
-                    {data.transportEnabled
-                      ? "Queued for the VPS agent: it sends the reply and confirms it is visible in the thread."
-                      : "Paste it into the thread in Seller Central and press Send. The hub closes this case when Amazon's confirmation email arrives."}
-                  </p>
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between lg:gap-6">
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    {data.send?.status === "CLAIMED" ? (
+                      <Loader2 size={17} className="mt-[2px] shrink-0 animate-spin text-green" />
+                    ) : sending.tone === "bad" ? (
+                      <TriangleAlert size={17} className="mt-[2px] shrink-0 text-destructive" />
+                    ) : (
+                      <Check size={17} strokeWidth={2.5} className={cn("mt-[2px] shrink-0", sending.tone === "wait" ? "text-warn-strong" : "text-green")} />
+                    )}
+                    <div className="min-w-0">
+                      <div className={cn("text-[14.5px] font-semibold leading-snug", sending.tone === "bad" ? "text-destructive" : "text-ink")}>{sending.title}</div>
+                      {sending.detail && <p className="mt-0.5 max-w-[78ch] text-[13px] leading-snug text-ink-2">{sending.detail}</p>}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    {data.canDecide && data.send && data.send.status !== "CLAIMED" && (
+                      <>
+                        {sendMode === "auto" && data.send.status === "QUEUED" && (
+                          <button type="button" disabled={busy} onClick={() => void switchSend("manual")} className={BTN_SECOND}>
+                            I&apos;ll send it myself
+                          </button>
+                        )}
+                        {autoOn && (data.send.status === "MANUAL" || (data.send.nothingSent && ["FAILED", "BLOCKED"].includes(data.send.status))) && (
+                          <button type="button" disabled={busy} onClick={() => void switchSend("auto")} className={data.send.status === "MANUAL" ? BTN_SECOND : BTN_PRIMARY}>
+                            <Send size={15} /> {data.send.status === "MANUAL" ? "Send it automatically" : "Try auto-send again"}
+                          </button>
+                        )}
+                        {data.send.nothingSent && ["FAILED", "BLOCKED"].includes(data.send.status) && (
+                          <button type="button" disabled={busy} onClick={() => void switchSend("manual")} className={BTN_SECOND}>
+                            I&apos;ll send it myself
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {data.send?.status !== "CLAIMED" && (
+                      <button type="button" onClick={() => void copy()} className={sendMode === "manual" && sending.tone !== "bad" ? BTN_PRIMARY : BTN_SECOND}>
+                        {copied ? <Check size={15} /> : <Copy size={15} />} {copied ? "Copied" : "Copy reply"}
+                      </button>
+                    )}
+                    {data.canDecide && <span className="hidden h-6 w-px bg-rule lg:block" />}
+                    {data.canDecide && <AutoSendSwitch compact state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />}
+                  </div>
                 </div>
               ) : !data.canDecide ? (
-                <p className="py-1.5 text-[13.5px] text-ink-3">Only the owner decides on replies.</p>
+                <p className="py-1 text-[13.5px] text-ink-3">Only the owner decides on replies.</p>
               ) : !data.actionable ? (
-                <p className="py-1.5 text-[13.5px] text-ink-3">This card is {card.status.toLowerCase()} — a newer version is being prepared. Refresh in a minute.</p>
+                <p className="py-1 text-[13.5px] text-ink-3">This card is {card.status.toLowerCase()} — a newer version is being prepared. Refresh in a minute.</p>
               ) : mode === "idle" ? (
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <button type="button" disabled={busy || !text.trim() || Boolean(p?.missingRu)} onClick={() => void act("approve")} className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-green px-6 text-[15px] font-semibold text-green-cream hover:bg-green-deep disabled:opacity-50 sm:w-auto">
-                    <Check size={16} /> {busy ? "Saving…" : edited ? "Approve my text" : "Approve reply"}
-                  </button>
-                  <button type="button" disabled={busy} onClick={() => setMode("rework")} className="h-11 flex-1 rounded-lg border border-rule-strong bg-surface px-4 text-[14.5px] font-medium text-ink hover:bg-surface-tint disabled:opacity-50 sm:flex-none">
-                    Rework this reply
-                  </button>
-                  <button type="button" disabled={busy} onClick={() => setMode("wrong")} className="h-11 flex-1 rounded-lg border border-rule-strong bg-surface px-4 text-[14.5px] font-medium text-ink hover:bg-surface-tint disabled:opacity-50 sm:flex-none">
-                    Wrong decision
-                  </button>
-                  {needsRefundOk && (
-                    <label className="inline-flex w-full items-center gap-2 text-[13.5px] text-ink-2 sm:ml-2 sm:w-auto">
-                      <input type="checkbox" checked={refundOk} onChange={(e) => setRefundOk(e.target.checked)} /> I authorize the refund this reply promises
-                    </label>
-                  )}
-                  {/* What "Approve" approves, in sight even before he scrolls to the decision. */}
-                  {structured && decision?.headline && (
-                    <p className="hidden min-w-0 flex-1 truncate pl-3 text-right text-[14px] text-ink-2 lg:block">
-                      <span className="text-ink-3">Proposed: </span>
-                      <span className="font-semibold text-ink">{decision.headline}</span>
-                    </p>
-                  )}
+                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between lg:gap-6">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {autoOn && (
+                      <button type="button" disabled={busy || !text.trim() || Boolean(p?.missingRu)} onClick={() => void act("approve", "auto")} className={cn(BTN_PRIMARY, "max-sm:w-full")}>
+                        <Send size={15} /> {busy ? "Saving…" : edited ? "Approve my text and send" : "Approve and send"}
+                      </button>
+                    )}
+                    <button type="button" disabled={busy || !text.trim() || Boolean(p?.missingRu)} onClick={() => void act("approve", "manual")} className={cn(autoOn ? BTN_SECOND : BTN_PRIMARY, "max-sm:w-full")}>
+                      <Check size={15} /> {autoOn ? "Approve, I’ll send it myself" : busy ? "Saving…" : edited ? "Approve my text" : "Approve reply"}
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => setMode("rework")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
+                      Rework
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => setMode("wrong")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
+                      Wrong decision
+                    </button>
+                    {needsRefundOk && (
+                      <label className="inline-flex w-full items-center gap-2 text-[13px] text-ink-2 sm:w-auto">
+                        <input type="checkbox" checked={refundOk} onChange={(e) => setRefundOk(e.target.checked)} /> I authorize the refund this reply promises
+                      </label>
+                    )}
+                  </div>
+                  <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
                 </div>
               ) : (
-                <div className="space-y-2.5">
-                  <label htmlFor="decision-comment" className="block text-[14px] font-medium leading-snug text-ink">
+                <div className="space-y-2">
+                  <label htmlFor="decision-comment" className="block text-[13.5px] font-medium leading-snug text-ink">
                     {mode === "wrong"
                       ? "What is wrong, and how should cases like this be handled? The hub keeps it as a rule for future cases."
                       : "What should change in this reply? The hub rebuilds the card with your comment."}
                   </label>
-                  <textarea id="decision-comment" value={comment} onChange={(e) => setComment(e.target.value)} rows={3} placeholder="Russian is fine" autoFocus className="block w-full rounded-lg border border-rule-strong bg-surface px-3.5 py-2.5 text-[15px] leading-relaxed text-ink focus:border-green-mid focus:outline-none focus:ring-2 focus:ring-green-soft2" />
-                  <div className="flex gap-2.5">
-                    <button type="button" disabled={busy || !comment.trim()} onClick={() => void act(mode)} className="h-11 flex-1 rounded-lg bg-green px-5 text-[15px] font-semibold text-green-cream hover:bg-green-deep disabled:opacity-50 sm:flex-none">
+                  <textarea id="decision-comment" value={comment} onChange={(e) => setComment(e.target.value)} rows={3} placeholder="Russian is fine" autoFocus className="block w-full rounded-lg border border-rule-strong bg-surface px-3 py-2 text-[14.5px] leading-relaxed text-ink focus:border-green-mid focus:outline-none focus:ring-2 focus:ring-green-soft2" />
+                  <div className="flex gap-2">
+                    <button type="button" disabled={busy || !comment.trim()} onClick={() => void act(mode)} className={cn(BTN_PRIMARY, "max-sm:flex-1")}>
                       {busy ? "Saving…" : mode === "wrong" ? "Save rule and rebuild" : "Rebuild the reply"}
                     </button>
-                    <button type="button" disabled={busy} onClick={() => setMode("idle")} className="h-11 rounded-lg border border-rule-strong bg-surface px-4 text-[14.5px] font-medium text-ink hover:bg-surface-tint">
+                    <button type="button" disabled={busy} onClick={() => setMode("idle")} className={BTN_SECOND}>
                       Cancel
                     </button>
                   </div>
@@ -474,7 +592,7 @@ function Details({
   const d = summary?.delivery;
   return (
     <details className="group border-t border-rule">
-      <summary className={cn(PAD, "flex cursor-pointer select-none list-none items-center justify-between gap-3 py-3.5 text-[13.5px] font-medium text-ink-2 hover:bg-surface-tint [&::-webkit-details-marker]:hidden")}>
+      <summary className={cn(PAD, "flex cursor-pointer select-none list-none items-center justify-between gap-3 py-2.5 text-[13px] font-medium text-ink-2 hover:bg-surface-tint [&::-webkit-details-marker]:hidden")}>
         <span>Details and sources</span>
         <ChevronDown size={16} className="shrink-0 text-ink-3 transition-transform group-open:rotate-180" />
       </summary>

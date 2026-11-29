@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { openCaseInUrl } from "./case-navigation";
+import AutoSendSwitch, { useAutoSend } from "./AutoSendSwitch";
 
 export type QueueFilter = "all" | "overdue" | "due_under_6h";
 
@@ -129,71 +130,47 @@ function formatCountdown(hoursLeft: number): {
   return { label: `${Math.round(hoursLeft)} h left`, tone: "ok" };
 }
 
-function cardBadge(item: OpenCaseItem): { label: string; className: string } {
-  const staleFlag = item.urgencyFlags?.includes("card_stale");
+const TONE = {
+  act: "bg-warn-tint text-warn-strong font-semibold",
+  ok: "bg-green-soft text-green-ink",
+  bad: "bg-danger-tint text-destructive font-semibold",
+  plain: "bg-surface-tint text-ink-2 border border-rule",
+  quiet: "bg-bg-elev text-ink-3",
+};
+
+/**
+ * Where the case stands, as one line: whose move it is. An approved reply
+ * shows who sends it (the VPS agent or the owner) and how that is going.
+ */
+function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; className: string } {
+  const stuck = item.urgencyFlags?.includes("send_stuck");
+  switch (item.sendTaskStatus) {
+    case "CLAIMED":
+      return stuck ? { label: "Auto-send stuck on the VPS", className: TONE.bad } : { label: "Sending now", className: TONE.ok };
+    case "QUEUED":
+      if (!autoSendOn) return { label: "Approved · auto-send is off", className: TONE.act };
+      return stuck ? { label: "Auto-send waiting too long", className: TONE.bad } : { label: "Queued for auto-send", className: TONE.ok };
+    case "MANUAL":
+      return { label: "Approved · you send it", className: TONE.plain };
+    case "FAILED":
+    case "BLOCKED":
+      return { label: "Auto-send failed", className: TONE.bad };
+    case "UNKNOWN":
+      return { label: "Send result unknown", className: TONE.bad };
+  }
   switch (item.cardStatus) {
     case "PUBLISHED":
-      return {
-        label: staleFlag ? "Awaiting approval (2h+)" : "Awaiting approval",
-        className: "bg-warn-tint text-warn-strong",
-      };
     case "PENDING":
-      return {
-        label: "Building card",
-        className: "bg-bg-elev text-ink-2",
-      };
+      return { label: item.urgencyFlags?.includes("card_stale") ? "Your decision needed (2h+)" : "Your decision needed", className: TONE.act };
     case "APPROVED":
-      return {
-        label: "Approved",
-        className: "bg-green-soft text-green-ink",
-      };
+      return { label: "Approved · you send it", className: TONE.plain };
     case "REWORK":
-      return {
-        label: "Needs rework",
-        className: "bg-warn-tint text-warn-strong",
-      };
     case "WRONG":
-      return {
-        label: "Marked wrong",
-        className: "bg-danger-tint text-destructive",
-      };
+      return { label: "Rebuilding with your note", className: TONE.plain };
     default:
-      if (item.cardStatus) {
-        return { label: item.cardStatus, className: "bg-bg-elev text-ink-2" };
-      }
-      return {
-        label: "No card",
-        className: item.urgencyFlags?.includes("no_card")
-          ? "bg-warn-tint text-warn-strong"
-          : "bg-bg-elev text-ink-3",
-      };
+      if (item.cardStatus) return { label: item.cardStatus, className: TONE.quiet };
+      return { label: item.urgencyFlags?.includes("no_card") ? "No card yet" : "Collecting facts", className: item.urgencyFlags?.includes("no_card") ? TONE.act : TONE.quiet };
   }
-}
-
-function sendBadge(item: OpenCaseItem): { label: string; className: string } {
-  const stuck = item.urgencyFlags?.includes("send_stuck");
-  if (item.sendTaskStatus === "CLAIMED") {
-    return {
-      label: stuck ? "Send stuck (VPS)" : "Sending on VPS",
-      className: stuck ? "bg-danger-tint text-destructive font-semibold" : "bg-green-soft text-green-ink",
-    };
-  }
-  if (item.sendTaskStatus === "QUEUED") {
-    return {
-      label: stuck ? "Send stuck (queued)" : "Queued for VPS",
-      className: stuck ? "bg-danger-tint text-destructive font-semibold" : "bg-warn-tint text-warn-strong",
-    };
-  }
-  if (item.cardStatus === "APPROVED") {
-    return {
-      label: "Send in Seller Central",
-      className: "bg-surface-tint text-ink-2 border border-rule",
-    };
-  }
-  return {
-    label: "Not queued",
-    className: "text-ink-3",
-  };
 }
 
 function mailBadge(mail: string): { label: string; className: string } {
@@ -250,6 +227,8 @@ export default function OpenCasesPanel({
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [internalFilter, setInternalFilter] = useState<QueueFilter>("all");
+  const autoSend = useAutoSend();
+  const autoSendOn = Boolean(autoSend.state?.enabled);
   const nowMs = useSyncExternalStore(
     subscribeClock,
     getClockSnapshot,
@@ -353,8 +332,7 @@ export default function OpenCasesPanel({
             <th className="px-4 py-2.5">Buyer / order</th>
             <th className="px-3 py-2.5">Buyer wrote (ET)</th>
             <th className="px-3 py-2.5">24h deadline</th>
-            <th className="px-3 py-2.5">Card</th>
-            <th className="px-3 py-2.5">Send state</th>
+            <th className="px-3 py-2.5">Status</th>
             <th className="px-3 py-2.5">Evidence</th>
             <th className="px-4 py-2.5 text-right">Case</th>
           </tr>
@@ -364,8 +342,7 @@ export default function OpenCasesPanel({
             const id = item.id || item.messageId || "";
             const hours = liveHoursLeft(item, nowMs);
             const countdown = formatCountdown(hours);
-            const card = cardBadge(item);
-            const send = sendBadge(item);
+            const status = statusBadge(item, autoSendOn);
             const mail = mailBadge(item.mail);
             const screen = screenBadge(item.screenCheck);
             const selected = Boolean(id && selectedCaseId === id);
@@ -417,39 +394,8 @@ export default function OpenCasesPanel({
                     Due {formatEt(item.deadline)}
                   </div>
                 </td>
-                <td className="px-3 py-3 align-top">
-                  <div className="flex flex-col items-start gap-1">
-                    <span
-                      className={cn(
-                        "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium",
-                        card.className
-                      )}
-                    >
-                      {card.label}
-                    </span>
-                    {item.telegramLink && (
-                      <a
-                        href={item.telegramLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => e.stopPropagation()}
-                        className="text-xs font-medium text-green underline hover:text-green-deep"
-                      >
-                        Telegram card ↗
-                      </a>
-                    )}
-                  </div>
-                </td>
                 <td className="px-3 py-3 align-top whitespace-nowrap">
-                  <span
-                    className={cn(
-                      "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium",
-                      send.className
-                    )}
-                  >
-                    {send.label}
-                  </span>
+                  <span className={cn("inline-flex items-center rounded px-2 py-0.5 text-[11.5px] font-medium", status.className)}>{status.label}</span>
                 </td>
                 <td className="px-3 py-3 align-top">
                   <div className="flex flex-wrap gap-1">
@@ -532,6 +478,11 @@ export default function OpenCasesPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {autoSend.state && (
+            <div className="mr-2 flex items-center border-r border-rule pr-3.5">
+              <AutoSendSwitch state={autoSend.state} busy={autoSend.busy} canChange={Boolean(autoSend.state.canChange)} onChange={(v) => void autoSend.set(v)} />
+            </div>
+          )}
           {(
             [
               {
@@ -584,6 +535,12 @@ export default function OpenCasesPanel({
           </button>
         </div>
       </div>
+
+      {autoSend.error && (
+        <div role="alert" className="mx-4 mt-3 rounded-md border border-danger/30 bg-danger-tint px-4 py-2 text-xs text-destructive">
+          Auto-send switch: {autoSend.error}
+        </div>
+      )}
 
       {/* Fetch error banner */}
       {error && (

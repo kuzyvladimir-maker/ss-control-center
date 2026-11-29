@@ -190,6 +190,41 @@ export async function openSiblings(m: Pick<CaseMessage, "id" | "storeIndex" | "a
 }
 
 /**
+ * Buyer messages of the same order that arrived AFTER `m` and are still
+ * unanswered, oldest first. A card or an approved reply for `m` was written
+ * before the buyer said these: it must not be approved or sent — the case is
+ * rebuilt on the newest message (owner case, 2026-11-29: a reply was approved
+ * 17 minutes after the buyer's second message, and the screen did not say so).
+ * Rows read off the Seller Central screen are a cross-check, never a message.
+ */
+export async function newerBuyerMessages(
+  m: Pick<CaseMessage, "id" | "storeIndex" | "amazonOrderId" | "receivedAt" | "createdAt">,
+  db: Pick<typeof prisma, "buyerMessage"> = prisma,
+) {
+  if (!m.amazonOrderId) return [];
+  const mine = (m.receivedAt || m.createdAt).getTime();
+  const rows = await db.buyerMessage.findMany({
+    where: { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId, direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null, id: { not: m.id }, NOT: { source: "screenshot" } },
+    select: { id: true, receivedAt: true, createdAt: true },
+  });
+  return rows
+    .map((r) => ({ id: r.id, at: r.receivedAt || r.createdAt }))
+    .filter((r) => r.at.getTime() > mine)
+    .sort((a, b) => a.at.getTime() - b.at.getTime());
+}
+
+/**
+ * A reply may be approved or sent for `m` only while the case is open AND `m`
+ * is the buyer's latest word on the order.
+ */
+export async function assertReplyCurrent(m: CaseMessage, src?: QueueSources): Promise<CaseEvidence> {
+  const ev = await assertCaseOpen(m, src);
+  const newer = await newerBuyerMessages(m);
+  if (newer.length) throw new Error(`Blocked: the buyer wrote again at ${newer[newer.length - 1].at.toISOString()}, after the message this reply answers — the card is rebuilt on the new message`);
+  return ev;
+}
+
+/**
  * Throws when the case is already closed; otherwise returns what backs it.
  * Missing or stale evidence never blocks: only a positive "already answered"
  * does.

@@ -296,3 +296,48 @@ Amazon: 24 часа. Закрывает обращение одно из чет�
 - ← [Диагностика 29.11](customer-hub-diagnosis-2026-11-29.md)
 - ↔ [Запросы отмены](customer-hub-cancel-requests.md)
 - Отменяет поведение из [customer-service-screen-authority-2026-11-18](customer-service-screen-authority-2026-11-18.md)
+
+## Auto-send: the owner's switch, his choice per reply, the send permit (2026-11-29, evening)
+
+Owner request after the first approved card: "почему автоотправка выключена? … где-то галочка должна стоять … либо автоматически отправить, либо сам отправлю". Until then the switch was a hidden Setting and every approval produced a queued send that nothing took.
+
+**The switch.** Setting `cs_send_transport_v1` = `uia_v1` means ON; anything else is OFF. The retired value `screen_clipboard_v1` (screenshots and clicks at coordinates) enables nothing. The owner flips it himself: a toggle in the queue header and in the bar of every case (`AutoSendSwitch.tsx`, `GET/POST /api/customer-hub/auto-send`, changed only from the signed-in admin's browser session — `owner-session.ts`). Each change is logged with who made it (`cs_send_transport_log_v1`, last 30). OFF is also the emergency stop, see the permit.
+
+**The sender's check-in.** `cs_tasks_list` with `kind: "SEND"` and `executor_mode` (`live` | `dry-run` | `off`) records `cs_send_executor_seen_v1`. The screen calls the sender "on duty" only if it checked in during the last 20 minutes in mode `live`. The switch can therefore be ON while nothing sends yet, and the screen says so in plain words instead of promising a send.
+
+**Who sends an approved reply** is the owner's choice on each card:
+
+| Button | Task status | What happens |
+|---|---|---|
+| Approve and send (only while the switch is on) | `QUEUED` | the VPS sender takes it |
+| Approve, I'll send it myself | `MANUAL` | never listed to or claimable by an executor; the owner pastes it |
+
+On an approved card he can change his mind: "Send it automatically" (`MANUAL` → `QUEUED`, a fresh approval of the same text), "I'll send it myself" (`QUEUED` → `MANUAL`), "Try auto-send again" after an attempt that provably sent nothing. A task an executor holds (`CLAIMED`) or one with an unknown result is not touched. `POST /api/customer-hub/cards/[id]/action` takes `sendMode` with `approve` and the new action `send_mode`.
+
+**The send permit** (`cs_send_permit`, `issueSendPermit` in `cs-tasks.ts`) is the last gate before the Send click. The sender asks for it with the approved text already in the reply field and read back. The hub answers once per claim and only while: the switch is on, the approval is younger than 24 h, the claim younger than 30 min, the order and the SHA-256 of the text are the approved ones, and the case is still open and current (below). The permit lives 120 s. A refusal means: clear the field, report `FAILED` (nothing clicked).
+
+**Proof of a send** (`verifySentEvidence`): only `method: "uia_read"` completes a send task. The report must carry the permit issued for this very claim, a Send click inside the permit's life, the seller's message standing after the buyer's, a re-read after reload and no "Processing Response". A screen or clipboard reading no longer completes a task; the execution journal keeps its own, weaker `verifyScreenObservation`, which records an observation and closes nothing. After a permit the sender cannot report `NOT_ATTEMPTED`.
+
+**Phases the hub accepts as "nothing was sent"** (`nothingSent`): `preflight | focus | locate | precheck` (nothing typed) and `compose | fill | presend | permit` (typed, cleared, never clicked), always without `sendClickedAt`.
+
+## A reply written before the buyer's latest message is never approved or sent
+
+Found on the first live case, 2026-11-29: Jason wrote a second time at 18:10 ET ("I am requesting a refund…"), the hub ingested it at 18:20, and at 18:27 the owner approved the reply to the FIRST message — the case screen showed the old card with no hint. The queue itself was right (coverage is judged on the newest message), the screen and the send path were not.
+
+Rule (`newerBuyerMessages`, `assertReplyCurrent` in `case-queue.ts`): if an unanswered buyer message of the same order arrived after the message a card was written for, then
+
+- the card API returns `newerMessage` and `actionable: false`; the screen shows a red banner with "Open the new message" and no decision or send buttons;
+- `enqueueSendTask` refuses the approval;
+- `claimTask` cancels the queued send; `issueSendPermit` refuses (the follow-up may land after the claim); "Send it automatically" refuses.
+
+Rows read off the Seller Central screen (`source: "screenshot"`) are a cross-check and never count as a buyer message here. When the card for the new message is built, `createCard` retires the earlier card and its queued or manual send, as before.
+
+## Case screen, second pass: one working screen
+
+Owner on the first redesign: "всё разрозненно… может быть, покомпактнее". The three fact columns of unequal height left a hole in the middle and pushed the decision and the reply below the fold; the card was about 2 100 px tall for one case.
+
+Now (`DecisionCard.tsx`, `DecisionCardFacts.tsx`): one compact band (buyer, order, total, type, deadline chip); under it two columns — left "Buyer wrote" and the proposed decision with its reasons, right one rail "Order and delivery" (status, the two verdicts, the three dates, service, tracking, one line per scan); then the reply, Russian next to English; then the decision bar with the auto-send switch. About 1 400 px for the same case. On a phone the order is: buyer → order and delivery → decision → reply → buttons.
+
+While a case is open the overview tiles of the hub page step aside (`page.tsx`), so the case starts right under the tabs. The queue table has one "Status" column instead of "Card" and "Send state": whose move it is, in words ("Your decision needed", "Approved · you send it", "Queued for auto-send", "Sending now", "Auto-send failed", "Send result unknown"). A queued reply counts as "stuck" only while the switch is on.
+
+Checked on real data before release: all five cases at 1440 px and 390 px, every state of the bar (switch off, switch on with and without the sender on duty, queued, sending, manual, failed, unknown, outdated). The preview harness lives in the session scratchpad and is not part of the repository.

@@ -11,6 +11,7 @@ import LossesDashboard from "@/components/customer-hub/LossesDashboard";
 import CustomerHubTabs from "@/components/customer-hub/CustomerHubTabs";
 import MessagesTab from "@/components/customer-hub/MessagesTab";
 import type { QueueFilter } from "@/components/customer-hub/OpenCasesPanel";
+import { useSelectedCaseId } from "@/components/customer-hub/case-navigation";
 import AtozTab from "@/components/customer-hub/AtozTab";
 import ChargebacksTab from "@/components/customer-hub/ChargebacksTab";
 import FeedbackTab from "@/components/customer-hub/FeedbackTab";
@@ -41,6 +42,8 @@ export default function CustomerHubPage() {
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  // An open case takes the screen: the overview tiles step aside until it is closed.
+  const openCaseId = useSelectedCaseId();
 
   useEffect(() => {
     let active = true;
@@ -179,6 +182,7 @@ export default function CustomerHubPage() {
       )}
 
       {/* KPI tiles: 3 live queue drill-down tiles + 3 plain no-source tiles */}
+      {!openCaseId && (
       <HubStatsCards
         period={period}
         store={storeFilter}
@@ -191,6 +195,7 @@ export default function CustomerHubPage() {
           if (history) setPeriod(365);
         }}
       />
+      )}
 
       {/* Tabs — Messages opens with OpenCasesPanel as primary block */}
       <CustomerHubTabs

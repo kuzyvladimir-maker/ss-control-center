@@ -3,13 +3,15 @@
  * the command center screen: facts, Russian translation, the proposed reply,
  * its state and the state of sending. `summary` is the same case as structured
  * data (card-summary.ts) so the screen does not have to parse prose.
+ * `autoSend` is the owner's switch and whether the VPS sender is on duty.
  */
 import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth-server";
-import { sendTransportEnabled } from "@/lib/customer-hub/send-verification";
-import { caseEvidence, loadQueueSources, openSiblings } from "@/lib/customer-hub/case-queue";
+import { SEND_APPROVAL_TTL_H, autoSendState } from "@/lib/customer-hub/send-verification";
+import { nothingSent, sendModeOf } from "@/lib/customer-hub/cs-tasks";
+import { caseEvidence, loadQueueSources, newerBuyerMessages, openSiblings } from "@/lib/customer-hub/case-queue";
 import { buildCardSummary } from "@/lib/customer-hub/card-summary";
 
 export async function GET(request: NextRequest) {
@@ -21,12 +23,15 @@ export async function GET(request: NextRequest) {
   if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
   // The relay email often hides the buyer's name; the mail history has it.
   const buyerName = message.customerName || caseEvidence(message, await loadQueueSources()).buyer;
-  const [cards, task, transportEnabled, siblings] = await Promise.all([
+  const [cards, task, autoSend, siblings, newer] = await Promise.all([
     prisma.csCard.findMany({ where: { buyerMessageId: messageId }, orderBy: { version: "desc" }, take: 5 }),
     prisma.csTask.findFirst({ where: { buyerMessageId: messageId, kind: "SEND" }, orderBy: { createdAt: "desc" } }),
-    sendTransportEnabled(prisma),
+    autoSendState(prisma),
     openSiblings(message),
+    newerBuyerMessages(message),
   ]);
+  // The buyer wrote again after this message: its card and reply are out of date.
+  const newerMessage = newer.length ? { id: newer[newer.length - 1].id, receivedAt: newer[newer.length - 1].at.toISOString(), count: newer.length } : null;
   const latest = cards[0] ?? null;
   let payload: Record<string, unknown> | null = null;
   try {
@@ -40,7 +45,7 @@ export async function GET(request: NextRequest) {
     typeof payload?.evidenceHash === "string" && message.caseDataJson
       ? createHash("sha256").update(message.caseDataJson).digest("hex") === payload.evidenceHash
       : null;
-  const actionable = Boolean(latest && ["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(latest.status) && payload && payload.kind !== "info" && payload.kind !== "alert");
+  const actionable = Boolean(!newerMessage && latest && ["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(latest.status) && payload && payload.kind !== "info" && payload.kind !== "alert");
   return NextResponse.json(
     {
       message: { id: message.id, amazonOrderId: message.amazonOrderId, customerName: buyerName, status: message.status, responseSentAt: message.responseSentAt, responseSentVia: message.responseSentVia, caseStage: message.caseStage, deadline: new Date(siblings[0].at.getTime() + 24 * 3600_000).toISOString() },
@@ -51,12 +56,29 @@ export async function GET(request: NextRequest) {
         : null,
       summary: buildCardSummary(message, { buyerName, payload }),
       factsMatchCard,
+      newerMessage,
       // Only the signed-in owner (admin) decides; token clients never do.
       canDecide: user.role === "admin" && !request.headers.get("authorization"),
       actionable,
       versions: cards.map((c) => ({ id: c.id, version: c.version, status: c.status, createdAt: c.createdAt })),
-      send: task ? { id: task.id, status: task.status, approvedAt: task.approvedAt, approvedBy: task.approvedBy, error: task.error } : null,
-      transportEnabled,
+      // Who sends the approved reply and where that stands. `nothingSent` =
+      // the last automatic attempt provably typed or sent nothing.
+      send: task
+        ? {
+            id: task.id,
+            status: task.status,
+            mode: sendModeOf(task),
+            approvedAt: task.approvedAt,
+            approvedBy: task.approvedBy,
+            approvalExpiresAt: task.approvedAt ? new Date(task.approvedAt.getTime() + SEND_APPROVAL_TTL_H * 3600_000).toISOString() : null,
+            claimedAt: task.claimedAt,
+            completedAt: task.completedAt,
+            nothingSent: nothingSent(task),
+            error: task.error,
+          }
+        : null,
+      autoSend,
+      transportEnabled: autoSend.enabled,
     },
     { headers: { "Cache-Control": "no-store" } }
   );

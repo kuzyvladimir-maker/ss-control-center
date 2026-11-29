@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { verifySentEvidence } from './send-verification';
+import { verifyScreenObservation } from './send-verification';
 export interface ExecutionRecord {
   storeIndex: number; order: string; buyer: string; approvalSource: string;
   status: 'approved' | 'pending' | 'blocked' | 'sent_verified';
@@ -23,7 +23,7 @@ export function advanceExecution(previous: ExecutionRecord | null, next: Executi
   if (next.status === 'blocked' && !next.blocker?.trim()) throw Error('Concrete blocker required');
   if (next.status === 'sent_verified') {
     if (next.verification?.processingResponse !== false || next.verification?.afterReload !== true) throw Error('Wait for processing and re-read the branch');
-    verifySentEvidence({storeIndex:1,amazonOrderId:next.order,payloadJson:JSON.stringify({body:next.body}),claimedAt:new Date(next.startedAt!)},{sentVerification:next.verification},now);
+    verifyScreenObservation({storeIndex:1,amazonOrderId:next.order,payloadJson:JSON.stringify({body:next.body}),claimedAt:new Date(next.startedAt!)},{sentVerification:next.verification},now);
     if (next.verification.bodySha256 !== createHash('sha256').update(next.body!).digest('hex')) throw Error('Body mismatch');
   }
   const history = previous ? [...(previous.history || []), Object.fromEntries(Object.entries(previous).filter(([key])=>key !== 'history')) as ExecutionRecord] : [];

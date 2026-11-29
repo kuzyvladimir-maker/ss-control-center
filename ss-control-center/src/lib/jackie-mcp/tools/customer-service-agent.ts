@@ -11,7 +11,8 @@
 import { createHash } from "node:crypto";
 import { after } from "next/server";
 import { cardAction } from "@/lib/customer-hub/cs-cards";
-import { claimTask, completeTask, listTasks } from "@/lib/customer-hub/cs-tasks";
+import { claimTask, completeTask, issueSendPermit, listTasks } from "@/lib/customer-hub/cs-tasks";
+import { noteExecutorSeen } from "@/lib/customer-hub/send-verification";
 import { infoCard, processCase, setApprovedReply } from "@/lib/customer-hub/cs-pipeline";
 import { listCancelRequests, syncCancelNotices } from "@/lib/customer-hub/cancel-requests";
 import { getConnectedGmailAccounts } from "@/lib/gmail-api";
@@ -120,17 +121,24 @@ const cardActionTool: JackieTool = {
 const tasksList: JackieTool = {
   name: "cs_tasks_list",
   description:
-    "QUEUED Customer Service tasks for one Amazon account, for the VPS queue bridge. Empty while the send switch is off. SEND = an owner-approved reply (payload.body is the exact text, bodySha256 its hash, deadline = Amazon's 24-hour limit); approvals older than 24 h are not listed. LOOKUP is a data search. INBOX_SCAN is permanently disabled; never use Chrome/CDP.",
-  write: false,
+    "QUEUED Customer Service tasks for one Amazon account, for the VPS sender. Empty while the owner's auto-send switch is off; replies the owner chose to send himself are never listed. SEND = an owner-approved reply (payload.body is the exact text, bodySha256 its hash, deadline = Amazon's 24-hour limit); approvals older than 24 h are not listed. LOOKUP is a data search. INBOX_SCAN is permanently disabled; never use Chrome/CDP. executor_mode (live | dry-run | off) is the sender's own setting: passing it with kind SEND records the sender's check-in for the hub screen.",
+  // Records the sender's check-in (one small Setting row).
+  write: true,
   input_schema: {
     type: "object",
-    properties: { store_index: { type: "number" }, kind: { type: "string", enum: ["SEND", "LOOKUP", "INBOX_SCAN"] } },
+    properties: {
+      store_index: { type: "number" },
+      kind: { type: "string", enum: ["SEND", "LOOKUP", "INBOX_SCAN"] },
+      executor_mode: { type: "string", enum: ["live", "dry-run", "off"] },
+    },
     required: ["store_index"],
     additionalProperties: false,
   },
   handler: async (args) => {
     const store = Number(args.store_index);
     if (!Number.isInteger(store)) throw new Error("store_index must be an integer");
+    const executorMode = optionalString(args, "executor_mode");
+    if (executorMode && optionalString(args, "kind") === "SEND") await noteExecutorSeen(prisma, executorMode);
     const rows = await listTasks(store, optionalString(args, "kind"));
     const messages = rows.length
       ? await prisma.buyerMessage.findMany({ where: { id: { in: rows.map((t) => t.buyerMessageId) } }, select: { id: true, receivedAt: true, createdAt: true } })
@@ -163,10 +171,29 @@ const taskClaim: JackieTool = {
   handler: async (args) => claimTask(requireString(args, "task_id"), requireString(args, "vps")),
 };
 
+const sendPermit: JackieTool = {
+  name: "cs_send_permit",
+  description:
+    "The last gate before the Send click, for the VPS sender. Call it with the approved text already in the reply field and read back. Returns a one-time permit {permit, issuedAt, expiresAt}: press Send once before expiresAt and put the permit into result.sentVerification.permit. Issued once per claim and only while the owner's auto-send switch is on, the approval is fresh, order_id and body_sha256 are the approved ones and the case is still open by mail. A refusal means: clear the field and report FAILED (nothing clicked).",
+  write: true,
+  input_schema: {
+    type: "object",
+    properties: {
+      task_id: { type: "string" },
+      claim_token: { type: "string", description: "claimToken returned by cs_task_claim for this claim." },
+      order_id: { type: "string", description: "The order number read from the open thread." },
+      body_sha256: { type: "string", description: "SHA-256 of the text read back from the reply field." },
+    },
+    required: ["task_id", "claim_token", "order_id", "body_sha256"],
+    additionalProperties: false,
+  },
+  handler: async (args) => issueSendPermit(requireString(args, "task_id"), requireString(args, "claim_token"), requireString(args, "order_id"), requireString(args, "body_sha256")),
+};
+
 const taskComplete: JackieTool = {
   name: "cs_task_complete",
   description:
-    "Report a claimed SEND or LOOKUP task: DONE / FAILED / UNKNOWN / NOT_ATTEMPTED. Unknown sends are never retried. NOT_ATTEMPTED (SEND only, result.phase = preflight|focus|locate|precheck, nothing typed) returns the task to the queue. DONE requires result.sentVerification: account, order, exact body hash, re-read after reload (method screen_read or clipboard_read).",
+    "Report a claimed SEND or LOOKUP task: DONE / FAILED / UNKNOWN / NOT_ATTEMPTED. Unknown sends are never retried. NOT_ATTEMPTED (SEND only, result.phase = preflight|focus|locate|precheck, nothing typed, no permit asked) returns the task to the queue. FAILED with result.phase = compose|fill|presend|permit and no result.sendClickedAt means the text was typed, cleared and never sent. DONE requires result.sentVerification: {source:'seller_central_screen', method:'uia_read', storeIndex, orderId, bodySha256, sentAt (the Send click), observedAt, sellerMessageVisible:true, followsBuyerMessage:true, afterReload:true, processingResponse:false, evidenceRef, permit (from cs_send_permit of this claim)}.",
   write: true,
   input_schema: {
     type: "object",
@@ -369,4 +396,4 @@ const openThreadsTool: JackieTool = {
   handler: async () => openThreads(),
 };
 
-export const tools: JackieTool[] = [cardAuditTool, openThreadsTool, inboxStatusTool, cancelRequestsTool, caseInfoCard, caseProcess, cardsPending, cardPublished, cardActionTool, cardSetReply, tasksList, taskClaim, taskComplete];
+export const tools: JackieTool[] = [cardAuditTool, openThreadsTool, inboxStatusTool, cancelRequestsTool, caseInfoCard, caseProcess, cardsPending, cardPublished, cardActionTool, cardSetReply, tasksList, taskClaim, sendPermit, taskComplete];

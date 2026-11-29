@@ -88,6 +88,9 @@ test("every write tool is flagged write=true; every read tool is write=false", (
     "cs_card_set_reply",
     "cs_task_claim",
     "cs_task_complete",
+    // records the VPS sender's check-in; issues the one-time permit to press Send
+    "cs_tasks_list",
+    "cs_send_permit",
     // reconcile / backfill flags write (cards, alerts, cancel notices)
     "cs_inbox_status",
     "cs_cancel_requests",

@@ -33,7 +33,7 @@ export async function closeMessageAnswered(messageId: string, sentAt: Date, via:
     if (changed.count !== 1) return false;
     await tx.csCard.updateMany({ where: { buyerMessageId: messageId, status: { in: LIVE_CARD } }, data: { status: "SENT", ownerComment: note } });
     await tx.csTask.updateMany({
-      where: { buyerMessageId: messageId, status: { in: ["QUEUED", "UNKNOWN", "FAILED", "BLOCKED"] } },
+      where: { buyerMessageId: messageId, status: { in: ["QUEUED", "MANUAL", "UNKNOWN", "FAILED", "BLOCKED"] } },
       data: { status: "CANCELLED", error: `Already answered via ${via} at ${sentAt.toISOString()}` },
     });
     return true;

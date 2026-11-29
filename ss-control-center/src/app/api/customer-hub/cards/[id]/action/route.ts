@@ -2,39 +2,46 @@
  * POST /api/customer-hub/cards/[id]/action — the owner's decision on a card,
  * made in the command center (owner, 2026-11-29: no agent in between).
  *
- * Body: { action: "approve" | "wrong" | "rework", comment?, overrideText?, refundAuthorized? }
+ * Body: { action: "approve" | "wrong" | "rework" | "send_mode", comment?, overrideText?, refundAuthorized?, sendMode? }
+ *
+ * `sendMode` ("auto" | "manual") says who sends the approved reply: the sender
+ * on the VPS, or the owner himself. With "approve" it is his choice for this
+ * reply; "send_mode" changes it on a reply that is already approved.
  *
  * Accepted only from a signed-in browser session of an admin. API tokens
  * (Jackie, scripts) are refused: an approval must be the owner's own click,
  * verified by the server, not a claim relayed by an agent.
  */
 import { after, NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
-import { verifySession } from "@/lib/auth";
-import { cardAction } from "@/lib/customer-hub/cs-cards";
+import { cardAction, cardSendMode } from "@/lib/customer-hub/cs-cards";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
+import { ownerSession } from "@/lib/customer-hub/owner-session";
 
 export const maxDuration = 300;
 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  if (request.headers.get("authorization")) return NextResponse.json({ error: "Decisions are made in the command center by the signed-in owner; API tokens cannot decide" }, { status: 403 });
-  const token = request.cookies.get("sscc-session")?.value;
-  const session = token ? verifySession(token) : null;
-  const user = session ? await prisma.user.findUnique({ where: { id: session.userId }, select: { id: true, username: true, role: true } }) : null;
-  if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-  if (user.role !== "admin") return NextResponse.json({ error: "Only the owner (admin) can decide on a reply" }, { status: 403 });
+  const owner = await ownerSession(request);
+  if (!owner.ok) return NextResponse.json({ error: owner.error }, { status: owner.status });
+  const actor = `hub:${owner.user.username}`;
 
-  const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; overrideText?: string; refundAuthorized?: boolean };
-  if (!["approve", "wrong", "rework"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework" }, { status: 400 });
+  const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string };
+  if (!["approve", "wrong", "rework", "send_mode"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework | send_mode" }, { status: 400 });
+  const sendMode = body.sendMode === "auto" || body.sendMode === "manual" ? body.sendMode : undefined;
+  if (body.sendMode !== undefined && !sendMode) return NextResponse.json({ error: "sendMode must be auto | manual" }, { status: 400 });
   try {
+    if (body.action === "send_mode") {
+      if (!sendMode) return NextResponse.json({ error: "sendMode is required" }, { status: 400 });
+      return NextResponse.json(await cardSendMode(id, sendMode, actor));
+    }
     const result = await cardAction(
       id,
       body.action as "approve" | "wrong" | "rework",
       typeof body.comment === "string" && body.comment.trim() ? body.comment.trim() : null,
-      `hub:${user.username}`,
+      actor,
       typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null,
-      body.refundAuthorized === true
+      body.refundAuthorized === true,
+      sendMode
     );
     if (result.reprocessMessageId) {
       const messageId = result.reprocessMessageId;

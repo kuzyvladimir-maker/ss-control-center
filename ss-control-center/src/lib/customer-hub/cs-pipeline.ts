@@ -193,7 +193,7 @@ export async function createCard(
   if (!opts.infoOnly && earlier.length) {
     const note = "Покупатель написал снова; карточка пересобрана по новому сообщению";
     await prisma.csCard.updateMany({ where: { buyerMessageId: { in: earlier }, status: { in: ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED"] } }, data: { status: "SUPERSEDED", ownerComment: note } });
-    await prisma.csTask.updateMany({ where: { buyerMessageId: { in: earlier }, kind: "SEND", status: "QUEUED" }, data: { status: "CANCELLED", error: note } });
+    await prisma.csTask.updateMany({ where: { buyerMessageId: { in: earlier }, kind: "SEND", status: { in: ["QUEUED", "MANUAL"] } }, data: { status: "CANCELLED", error: note } });
   }
   const prev = await prisma.csCard.findMany({
     where: { buyerMessageId: m.id },

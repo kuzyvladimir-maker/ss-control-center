@@ -8,8 +8,8 @@ import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
  * in CsOwnerRule and injected into every later analysis.
  */
 import { prisma } from "@/lib/prisma";
-import { enqueueSendTask } from "./cs-tasks";
-import { sendTransportEnabled } from "./send-verification";
+import { enqueueSendTask, normalizeBody, setSendMode, type SendMode } from "./cs-tasks";
+import { autoSendState, sendTransportEnabled } from "./send-verification";
 import { learnOwnerReply, ownerRuleId } from "./owner-learning";
 import { ALERT_CARD_MESSAGE_ID, urgencyOf } from "./inbox-watch";
 
@@ -91,12 +91,40 @@ export interface CardActionResult {
   taskId?: string;
   /** approve → what happens next, for the owner (auto-send or by hand). */
   noteRu?: string;
+  /** approve / send_mode → who sends this reply. */
+  sendMode?: SendMode;
   replacementCardId?: string;
   /** wrong/rework without a comment → ask the owner this, then call again with the comment. */
   askOwnerRu?: string;
   /** wrong/rework with a comment → re-run processCase(messageId) in the background. */
   reprocessMessageId?: string;
   ownerInstruction?: string;
+}
+
+async function sendNoteRu(mode: SendMode): Promise<string> {
+  if (mode === "manual") return "Ответ утверждён. Отправьте этот текст сами в Seller Central — хаб закроет обращение, когда придёт письмо-подтверждение Amazon.";
+  return (await autoSendState(prisma)).executorLive
+    ? "Ответ утверждён. Агент на VPS отправит его в Seller Central в ближайшие минуты и подтвердит, что текст виден в переписке."
+    : "Ответ утверждён и стоит в очереди на автоотправку. Отправщик на VPS сейчас не на связи — ответ уйдёт, как только он заработает.";
+}
+
+/**
+ * The owner changes who sends an approved reply: "auto" hands it to the VPS
+ * sender (a fresh approval of the same text), "manual" takes it back.
+ */
+export async function cardSendMode(cardId: string, mode: SendMode, actor: string): Promise<CardActionResult> {
+  const card = await prisma.csCard.findUnique({ where: { id: cardId } });
+  if (!card) throw new Error(`Card ${cardId} not found`);
+  if (card.status !== "APPROVED") throw new Error(`Card ${cardId} is ${card.status} — only an approved reply has a send mode`);
+  const task = await prisma.csTask.findFirst({ where: { cardId, kind: "SEND" }, orderBy: { createdAt: "desc" } });
+  if (!task) throw new Error("This card has no send task — approve the reply again");
+  const m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
+  if (!m) throw new Error("Buyer message not found");
+  assertActiveCsStore(m.storeIndex);
+  // The task must still carry the text the card shows as approved.
+  if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== String(JSON.parse(task.payloadJson).body)) throw new Error("The reply text changed after the approval — approve it again");
+  const changed = await setSendMode(task.id, mode, actor);
+  return { ok: true, taskId: changed.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
 }
 
 export async function cardAction(
@@ -110,7 +138,13 @@ export async function cardAction(
    * (no regeneration/scrub). For wrong/rework it creates a corrected approval card.
    */
   overrideText?: string | null,
-  ownerRefundAuthorized = false
+  ownerRefundAuthorized = false,
+  /**
+   * Owner, 2026-11-29: who sends the approved reply — "auto" = the VPS sender,
+   * "manual" = he pastes it into Seller Central himself. Not given: automatic
+   * when his switch is on, by hand when it is off.
+   */
+  sendMode?: SendMode
 ): Promise<CardActionResult> {
   const card = await prisma.csCard.findUnique({ where: { id: cardId } });
   if (!card) throw new Error(`Card ${cardId} not found`);
@@ -125,10 +159,13 @@ export async function cardAction(
   assertActiveCsStore(m.storeIndex);
 
   if (action === "approve") {
+    const switchOn = await sendTransportEnabled(prisma);
+    const mode: SendMode = sendMode ?? (switchOn ? "auto" : "manual");
+    if (mode === "auto" && !switchOn) throw new Error("Auto-send is switched off — turn it on, or approve and send the reply yourself");
     if (overrideText && overrideText.trim()) {
       await prisma.buyerMessage.update({
         where: { id: m.id },
-        data: { editedResponse: overrideText.trim() },
+        data: { editedResponse: normalizeBody(overrideText) },
       });
       m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
       if (!m) throw new Error("Buyer message not found");
@@ -136,20 +173,13 @@ export async function cardAction(
     }
     const finalReply = m.editedResponse || m.suggestedResponse || "";
     assertSendPolicy(finalReply, m.orderTotal, ownerRefundAuthorized);
-    const task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized });
+    const task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized, sendMode: mode });
     await learnOwnerReply(m, finalReply, cardId, comment, Boolean(overrideText));
     await prisma.csCard.update({
       where: { id: cardId },
       data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
     });
-    const auto = await sendTransportEnabled(prisma);
-    return {
-      ok: true,
-      taskId: task.id,
-      noteRu: auto
-        ? "Ответ утверждён и поставлен в очередь VPS: агент отправит его в Seller Central и подтвердит, что текст виден в переписке."
-        : "Ответ утверждён. Автоотправка выключена: отправьте этот текст вручную в Seller Central — хаб закроет обращение сам, когда придёт письмо-подтверждение Amazon.",
-    };
+    return { ok: true, taskId: task.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
   }
 
   const text = (comment || "").trim();
