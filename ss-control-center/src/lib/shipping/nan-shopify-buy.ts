@@ -10,7 +10,7 @@
  * (FULFILLMENT_ORDER_INVALID), not an access error.
  *
  * Limits that shape the callers:
- *   - FedEx is NOT supported by this mutation → those stay a Shopify-admin buy.
+ *   - FedEx purchases use the Shopify Admin bridge.
  *   - The rate is chosen by carrierCode + serviceCode, which the rate collector
  *     reads from the admin's own rate list (e.g. ups_shipping/93 = UPS Ground
  *     Saver). They must match a rate Shopify quotes for this shipment, else
@@ -21,6 +21,8 @@
  * Money moves here: the mutation is sent at most once per call and never
  * retried. Pure transport — the route owns the duplicate guard.
  */
+
+import { computeShippingDatetime } from "./nan-bridge";
 
 const API_VERSION = "2026-10";
 const SHOPIFY_TIMEOUT_MS = 30_000;
@@ -85,6 +87,7 @@ async function gql<T>(query: string, variables: Record<string, unknown>): Promis
     },
     body: JSON.stringify({ query, variables }),
     signal: AbortSignal.timeout(SHOPIFY_TIMEOUT_MS),
+    redirect: "error",
   });
   if (!res.ok) throw new Error(`Shopify Admin API HTTP ${res.status}`);
   const j = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
@@ -96,6 +99,7 @@ async function gql<T>(query: string, variables: Record<string, unknown>): Promis
 
 export interface NanShopifyOrder {
   name: string;
+  shopifyOrderId?: string;
   displayFulfillmentStatus: string;
   /** The OPEN fulfillment order a label can be bought for, if any. */
   openFulfillmentOrderId: string | null;
@@ -108,6 +112,7 @@ export async function findNanOrder(orderNumber: string): Promise<NanShopifyOrder
   const data = await gql<{
     orders: {
       nodes: Array<{
+        id: string;
         name: string;
         displayFulfillmentStatus: string;
         fulfillmentOrders: { nodes: Array<{ id: string; status: string }> };
@@ -116,7 +121,7 @@ export async function findNanOrder(orderNumber: string): Promise<NanShopifyOrder
     };
   }>(
     `query($q: String!) { orders(first: 5, query: $q) { nodes {
-        name displayFulfillmentStatus
+        id name displayFulfillmentStatus
         fulfillmentOrders(first: 10) { nodes { id status } }
         fulfillments(first: 10) { trackingInfo { number } }
       } } }`,
@@ -126,6 +131,7 @@ export async function findNanOrder(orderNumber: string): Promise<NanShopifyOrder
   if (!o) return null;
   return {
     name: o.name,
+    shopifyOrderId: o.id?.split("/").pop(),
     displayFulfillmentStatus: o.displayFulfillmentStatus,
     openFulfillmentOrderId:
       o.fulfillmentOrders.nodes.find((f) => f.status === "OPEN")?.id ?? null,
@@ -139,6 +145,7 @@ export interface NanPurchaseInput {
   fulfillmentOrderId: string;
   carrierCode: string;
   serviceCode: string;
+  shipDate?: string | null;
   /** The package the rates were quoted for (inches / pounds, total weight). */
   pkg: { l: number; w: number; h: number; weightLb: number };
 }
@@ -163,7 +170,7 @@ export async function purchaseNanLabel(
       i: {
         fulfillmentOrderId: input.fulfillmentOrderId,
         // Must be in the future (SHIPPING_DATE_IN_THE_PAST otherwise).
-        shippingDatetime: new Date(Date.now() + 10 * 60_000).toISOString(),
+        shippingDatetime: computeShippingDatetime(input.shipDate),
         // The rates were quoted on the TOTAL weight in this box.
         totalWeight: { value: input.pkg.weightLb, unit: "POUNDS" },
         packageInfo: {
@@ -187,14 +194,14 @@ export async function purchaseNanLabel(
     },
   );
   const r = data.shippingLabelPurchase;
-  if (r.userErrors.length > 0 || !r.shippingLabelPurchaseResult) {
+  const resultId = r.shippingLabelPurchaseResult?.id;
+  if (resultId) return { resultId };
+  if (r.userErrors.length > 0) {
     return {
-      errors: r.userErrors.length
-        ? r.userErrors.map((e) => (e.code ? `${e.code}: ${e.message}` : e.message))
-        : ["Shopify returned no purchase result"],
+      errors: r.userErrors.map((e) => (e.code ? `${e.code}: ${e.message}` : e.message)),
     };
   }
-  return { resultId: r.shippingLabelPurchaseResult.id };
+  throw new Error("Shopify returned no purchase result");
 }
 
 export interface NanPurchaseResult {

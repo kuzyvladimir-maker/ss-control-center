@@ -147,6 +147,7 @@ Dry-пресеты: `5×5×5`, `6×6×6`, `7×7×6`, `10×8×6`, `12×12×6`, `1
 ### 5.6. NAN Health (Shopify — `nan-rates.ts`, `nan-shopify-buy.ts`)
 - Котировки приходят от серверного сборщика (`scripts/server/nan_rates_http.py`) в таблицу `NanRateSnapshot` (`/api/shipping/nan-rates`). Сортировка от дешёвого к дорогому (Media Mail в конце); снапшот старше 30 мин помечается «устарел».
 - Покупка по умолчанию в Shopify (через кнопку «Купить в Shopify» или мутацию `shippingLabelPurchase`, когда настроены env-переменные; FedEx в мутации Shopify не поддерживается — остаётся покупка в админке Shopify). Покупка через Veeqo заблокирована без `Setting.nan_buy_via_veeqo = "true"`.
+- **С 2026-11-29 (живой мост):** тарифы перекотируются синхронно за ~1–2 с через серверный мост `nan-shipping-bridge` (`https://mcp.salutem.solutions/nan-shipping/`, `:8798`) — после правки коробки/веса и смены единственной даты `Ship`; Veeqo для NAN не перекотируется. При `supportsAllCarriers` кнопка `Buy label` покупает любой тариф: США UPS/USPS/DHL — через `shippingLabelPurchase` с `shipDate`, FedEx и международные — через Shopify Admin Bridge (`/buy-admin`), с теми же блокировкой в Turso, правилом «1 POST, 0 retry» и ценовым порогом. Подробно: [NAN Health rates](shipping-nan-health-rate-snapshots.md).
 
 ### 5.7. Merged Orders (`/api/shipping/merge/rates`, `/api/shipping/merge/buy`)
 - **Котировка:** по объединённым весу и коробке группы. Дедлайн группы = **самый ранний** `due_date` среди всех участников; риск = **худший** pending `FrozenRiskAlert` среди всех участников.

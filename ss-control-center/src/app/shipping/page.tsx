@@ -1120,65 +1120,118 @@ export default function ShippingLabelsPage() {
     },
     [rateSnapshots, nanChoice],
   );
-  // A NAN rate Shopify's official label API can buy: it needs Shopify's rate
-  // codes (collector, 2026-10-26+) and can't buy FedEx. Anything else is
-  // bought in Shopify admin.
+  // A NAN rate that can be bought right here in Command Center.
+  //  · supportsAllCarriers (server bridge configured): ANY Shopify rate —
+  //    FedEx, UPS, USPS, DHL, domestic & international. US UPS/USPS/DHL go
+  //    through Shopify's official label API; FedEx & international through
+  //    the server Shopify Admin Bridge, under the same duplicate lock.
+  //  · otherwise: only rates with Shopify's codes and not FedEx (official
+  //    API limits); everything else is bought in Shopify admin.
   // Only offered once the server has the NAN app credentials.
   const [nanApiConfigured, setNanApiConfigured] = useState(false);
+  const [nanSupportsAllCarriers, setNanSupportsAllCarriers] = useState(false);
   useEffect(() => {
     fetch("/api/shipping/nan-buy?config=1")
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => setNanApiConfigured(d?.configured === true))
-      .catch(() => setNanApiConfigured(false));
+      .then((d) => {
+        setNanApiConfigured(d?.configured === true);
+        setNanSupportsAllCarriers(d?.supportsAllCarriers === true);
+      })
+      .catch(() => {
+        setNanApiConfigured(false);
+        setNanSupportsAllCarriers(false);
+      });
   }, []);
   const nanApiBuyable = (
     r: RateSnapshotView["rates"][number] | null,
-  ): r is RateSnapshotView["rates"][number] & { carrierCode: string; serviceCode: string } =>
-    nanApiConfigured &&
-    !!r?.carrierCode &&
-    !!r.serviceCode &&
-    !/^fedex/i.test(r.carrierCode);
+  ): r is RateSnapshotView["rates"][number] =>
+    nanSupportsAllCarriers
+      ? !!r && !!r.carrier && !!r.service
+      : nanApiConfigured &&
+        !!r?.carrierCode &&
+        !!r.serviceCode &&
+        !/^fedex/i.test(r.carrierCode);
+  // Re-quote Shopify for one NAN order. The server first tries the live
+  // bridge (answers in ~1.5–3 s) and returns the fresh snapshot right away;
+  // if the bridge is down it queues a collector refresh instead and we
+  // re-read ~2.5 min later. Resolves true when fresh rates were applied.
   const requestNanRefresh = useCallback(
     async (
       o: DashboardOrder,
       pkg?: { l: number; w: number; h: number; weight_lb: number },
-    ) => {
+      shipDate?: string,
+    ): Promise<boolean> => {
       const num = normOrderNumber(o.orderNumber);
-      const res = await fetch("/api/shipping/nan-rates/refresh", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          order: o.orderNumber,
-          shopifyOrderId: rateSnapshots[num]?.shopifyOrderId ?? undefined,
-          package: pkg,
-        }),
-      }).catch(() => null);
-      const j = res && res.ok ? await res.json() : null;
-      if (!j?.refreshRequestedAt) return;
-      setRateSnapshots((p) => ({
-        ...p,
-        [num]: {
-          ...(p[num] ?? {
-            orderNumber: num,
-            shopifyOrderId: null,
-            capturedAt: null,
-            dest: null,
-            pkg: null,
-            rates: [],
+      setRequoting((p) => ({ ...p, [o.orderNumber]: true }));
+      try {
+        const res = await fetch("/api/shipping/nan-rates/refresh", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            order: o.orderNumber,
+            shopifyOrderId: rateSnapshots[num]?.shopifyOrderId ?? undefined,
+            package: pkg,
+            shipDate,
           }),
-          refreshRequestedAt: j.refreshRequestedAt,
-        },
-      }));
-      // The collector picks the request up within ~2 min; re-read then.
-      setTimeout(() => {
-        void fetch(`/api/shipping/nan-rates?orders=${num}`)
-          .then((r) => (r.ok ? r.json() : null))
-          .then((d) => {
-            if (d?.snapshots?.[num])
-              setRateSnapshots((p) => ({ ...p, [num]: d.snapshots[num] }));
-          })
-          .catch(() => {});
-      }, 150_000);
+        }).catch(() => null);
+        const j = res ? await res.json().catch(() => null) : null;
+        if (!res || !res.ok || !j?.ok) {
+          toast.error(
+            `${o.orderNumber}: Shopify re-quote failed — ${j?.error ?? (res ? `HTTP ${res.status}` : "network error")}`,
+          );
+          return false;
+        }
+        // Live bridge answered synchronously → apply the fresh rates now.
+        if (j.live && j.snapshot) {
+          const snap = j.snapshot as RateSnapshotView;
+          setRateSnapshots((p) => ({ ...p, [num]: snap }));
+          // The previous pick may point past the end of the new rate list.
+          setNanChoice((p) => {
+            const i = p[num];
+            if (i == null || (snap.rates && snap.rates[i])) return p;
+            const next = { ...p };
+            delete next[num];
+            return next;
+          });
+          return true;
+        }
+        if (!j.refreshRequestedAt) return false;
+        // Fallback: the collector picks the request up within ~2 min.
+        if (j.bridgeError) {
+          toast.info(
+            `${o.orderNumber}: live Shopify quote unavailable — queued a refresh (~2 min). ${String(j.bridgeError).slice(0, 140)}`,
+          );
+        }
+        setRateSnapshots((p) => ({
+          ...p,
+          [num]: {
+            ...(p[num] ?? {
+              orderNumber: num,
+              shopifyOrderId: null,
+              capturedAt: null,
+              dest: null,
+              pkg: null,
+              rates: [],
+            }),
+            refreshRequestedAt: j.refreshRequestedAt,
+          },
+        }));
+        setTimeout(() => {
+          void fetch(`/api/shipping/nan-rates?orders=${num}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d) => {
+              if (d?.snapshots?.[num])
+                setRateSnapshots((p) => ({ ...p, [num]: d.snapshots[num] }));
+            })
+            .catch(() => {});
+        }, 150_000);
+        return false;
+      } catch (e) {
+        toast.error(`${o.orderNumber}: Shopify re-quote failed — ${errMsg(e)}`);
+        return false;
+      } finally {
+        setRequoting((p) => ({ ...p, [o.orderNumber]: false }));
+      }
     },
     [rateSnapshots],
   );
@@ -1941,6 +1994,25 @@ export default function ShippingLabelsPage() {
     if (!date) return;
     const safe = effectiveBusinessDay(date);
     setShipDateByOrder((p) => ({ ...p, [o.orderNumber]: safe }));
+    // NAN Health in Shopify mode: Shopify has ONE ship date — re-quote the
+    // Shopify rates live with the current package. Never Veeqo.
+    if (nanShopifyMode(o)) {
+      const snapPkg = rateSnapshots[normOrderNumber(o.orderNumber)]?.pkg as
+        | { l?: number; w?: number; h?: number; weight_lb?: number }
+        | null
+        | undefined;
+      const pkg =
+        snapPkg && snapPkg.l && snapPkg.w && snapPkg.h && snapPkg.weight_lb
+          ? {
+              l: Number(snapPkg.l),
+              w: Number(snapPkg.w),
+              h: Number(snapPkg.h),
+              weight_lb: Number(snapPkg.weight_lb),
+            }
+          : undefined;
+      void requestNanRefresh(o, pkg, safe);
+      return;
+    }
     if (o.isWalmart) quoteWalmartOrder(o, safe);
     else void requoteAmazonOrder(o, safe);
   }
@@ -3390,7 +3462,9 @@ export default function ShippingLabelsPage() {
     // ── NAN Health via Shopify's official label API ───────────────────────
     // (owner 2026-10-26: buy NAN here like every other order). The server
     // checks Shopify for an existing label, locks the order and sends the
-    // purchase once; FedEx never reaches this branch (onBuy opens Shopify).
+    // purchase once. With the server bridge (supportsAllCarriers) every
+    // carrier incl. FedEx & international is bought here; without it FedEx
+    // never reaches this branch (onBuy opens Shopify admin).
     if (nanShopifyMode(o)) {
       try {
         const snap = rateSnapshots[normOrderNumber(o.orderNumber)];
@@ -3403,12 +3477,17 @@ export default function ShippingLabelsPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             orderNumber: o.orderNumber,
+            shopifyOrderId: snap.shopifyOrderId ?? undefined,
             carrierCode: rate.carrierCode,
             serviceCode: rate.serviceCode,
             carrier: rate.carrier,
             service: rate.service,
             price: rate.price,
             pkg: snap.pkg,
+            // Label ship date (+ Drive folder) — the same day the rates were
+            // quoted for on the card / in the rate dialog.
+            shipDate: shipDateByOrder[o.orderNumber] ?? shipDateGlobal,
+            destCountry: snap.dest?.country ?? undefined,
             product: o.items[0]?.productTitle,
             qty: o.items.reduce((n, i) => n + (i.quantity || 0), 0) || 1,
           }),
@@ -3439,6 +3518,10 @@ export default function ShippingLabelsPage() {
         };
         setBuyReport({ scope: "single", total: 1, bought: [success], errors: [] });
         setBuyMsg(`Bought ${o.orderNumber} (Shopify)`);
+        // The manual Ship date was consumed by this purchase.
+        setShipDateByOrder((prev) =>
+          retainFailedOrderKeys(prev, new Set([o.orderNumber])),
+        );
         applyBoughtLocally([success]);
         try {
           await printAndMark(success);
@@ -3690,6 +3773,14 @@ export default function ShippingLabelsPage() {
       nanRate={nanShopifyMode(o) ? nanRateFor(o.orderNumber) : null}
       nanApi={nanShopifyMode(o) && nanApiBuyable(nanRateFor(o.orderNumber))}
       nanSnapshot={rateSnapshots[normOrderNumber(o.orderNumber)] ?? null}
+      nanShopifyUrl={
+        nanShopifyMode(o)
+          ? nanAdminOrderUrl(
+              rateSnapshots[normOrderNumber(o.orderNumber)]?.shopifyOrderId,
+              o.orderNumber,
+            )
+          : undefined
+      }
       onPickNanRate={() => setNanPicker(o)}
       onSetTempClass={async (cls: string) => {
         const sku = o.items[0]?.sku;
@@ -3964,7 +4055,7 @@ export default function ShippingLabelsPage() {
       </div>
 
       {error && (
-        <div className="rounded-md border border-danger/30 bg-danger-tint px-4 py-3 text-[12px] text-danger">
+        <div className="break-words rounded-md border border-danger/30 bg-danger-tint px-4 py-3 text-[12px] text-danger [overflow-wrap:anywhere]">
           {error}
         </div>
       )}
@@ -4670,14 +4761,21 @@ export default function ShippingLabelsPage() {
             const ord = editPackageModal;
             const num = ord.orderNumber;
             setEditPackageModal(null);
-            // NAN in Shopify mode: re-quote Shopify with the new box/weight.
+            // NAN in Shopify mode: re-quote Shopify live with the new
+            // box/weight at the order's ship date. Shopify is the only rate
+            // source for these orders, so the Veeqo re-quote is skipped.
             if (refresh && saved && nanShopifyMode(ord)) {
-              void requestNanRefresh(ord, {
-                l: saved.length,
-                w: saved.width,
-                h: saved.height,
-                weight_lb: saved.weight,
-              });
+              void requestNanRefresh(
+                ord,
+                {
+                  l: saved.length,
+                  w: saved.width,
+                  h: saved.height,
+                  weight_lb: saved.weight,
+                },
+                shipDateByOrder[num] ?? shipDateGlobal,
+              );
+              return;
             }
             if (refresh) {
               // Weight/box changed → re-quote ONLY this order, not the whole
@@ -4715,7 +4813,32 @@ export default function ShippingLabelsPage() {
             setNanChoice((p) => ({ ...p, [normOrderNumber(nanPicker.orderNumber)]: i }));
             setNanPicker(null);
           }}
-          onRefresh={() => void requestNanRefresh(nanPicker)}
+          onRefresh={() => {
+            const pk = rateSnapshots[normOrderNumber(nanPicker.orderNumber)]?.pkg as
+              | { l?: number; w?: number; h?: number; weight_lb?: number }
+              | null
+              | undefined;
+            void requestNanRefresh(
+              nanPicker,
+              pk && pk.l && pk.w && pk.h && pk.weight_lb
+                ? {
+                    l: Number(pk.l),
+                    w: Number(pk.w),
+                    h: Number(pk.h),
+                    weight_lb: Number(pk.weight_lb),
+                  }
+                : undefined,
+              shipDateByOrder[nanPicker.orderNumber] ?? shipDateGlobal,
+            );
+          }}
+          shipDate={shipDateByOrder[nanPicker.orderNumber] ?? shipDateGlobal}
+          onShipDateChange={(d) => changeOrderShipDate(nanPicker, d)}
+          refreshing={!!requoting[nanPicker.orderNumber]}
+          supportsAllCarriers={nanSupportsAllCarriers}
+          shopifyUrl={nanAdminOrderUrl(
+            rateSnapshots[normOrderNumber(nanPicker.orderNumber)]?.shopifyOrderId,
+            nanPicker.orderNumber,
+          )}
           onClose={() => setNanPicker(null)}
         />
       )}
@@ -5712,6 +5835,7 @@ function OrderRow({
   nanRate,
   nanApi,
   nanSnapshot,
+  nanShopifyUrl,
   onPickNanRate,
   onPacking,
   onSku,
@@ -5773,6 +5897,8 @@ function OrderRow({
   /** This NAN rate can be bought here through Shopify's label API. */
   nanApi: boolean;
   nanSnapshot: RateSnapshotView | null;
+  /** Shopify admin link for this NAN order — escape hatch next to Buy label. */
+  nanShopifyUrl?: string;
   onPickNanRate: () => void;
   onPacking: () => void;
   onSku: () => void;
@@ -5859,7 +5985,9 @@ function OrderRow({
   const nanBuyBlock: string | null = !nanMode
     ? null
     : !nanRate || !nanSnapshot?.capturedAt
-      ? nanSnapshot?.refreshRequestedAt
+      ? requoting
+        ? "Fetching live Shopify rates…"
+        : nanSnapshot?.refreshRequestedAt
         ? "Shopify rates are being refreshed — usually within ~2 min."
         : "No Shopify rates for this order yet — click the carrier and press Refresh rates."
       : nanAge.stale
@@ -6142,7 +6270,30 @@ function OrderRow({
                           the warehouse note.
                 A manual pick highlights in blue; a plan-shifted Ship day
                 (Frozen Ship Date Trick) is tinted amber. */}
-            {isReady && !inGroup && !order.isWalmart && (() => {
+            {/* NAN Health (Shopify mode): Shopify has ONE ship date, not
+                Amazon's Label/Ship pair. Changing it re-quotes the Shopify
+                rates live and sets the label ship date + Drive folder. */}
+            {isReady && !inGroup && !order.isWalmart && nanMode && (
+              <span className="inline-flex items-center gap-1 text-[length:var(--ship-meta)] text-ink-3">
+                · Ship
+                <input
+                  type="date"
+                  value={shipDate}
+                  onChange={(e) => onShipDateChange(e.target.value)}
+                  title="Shopify ship date — re-quotes Shopify rates and sets the label ship date & Drive folder"
+                  className={cn(
+                    "rounded border bg-surface px-1.5 py-0.5 text-[length:var(--ship-date)] font-medium leading-none focus:border-[#0071dc] focus:outline-none",
+                    shipDateOverridden
+                      ? "border-[#0071dc] text-[#0071dc]"
+                      : "border-rule text-ink",
+                  )}
+                />
+                {requoting && (
+                  <Loader2 size={12} className="animate-spin text-ink-3" />
+                )}
+              </span>
+            )}
+            {isReady && !inGroup && !order.isWalmart && !nanMode && (() => {
               const effectiveLabelDate =
                 labelDateOverride ??
                 rateOverride?.labelDate ??
@@ -6553,7 +6704,12 @@ function OrderRow({
               )}
             >
               {nanMode ? (
-                nanRate ? (
+                isRequoting ? (
+                  <span className="inline-flex items-center gap-1 text-ink-3">
+                    <Loader2 size={12} className="animate-spin" />
+                    <span className="text-[length:var(--ship-badge)] font-normal">Shopify re-quoting…</span>
+                  </span>
+                ) : nanRate ? (
                   `${nanRate.carrier} ${nanRate.service}`
                 ) : nanSnapshot?.refreshRequestedAt ? (
                   "Shopify: updating…"
@@ -6825,7 +6981,11 @@ function OrderRow({
       {isReady && !inGroup && !wmBought && !wmShipped && (
         <div className="mt-2 ml-6 flex flex-wrap items-center justify-between gap-2">
           {nanMode ? (
-            nanBuyBlock ? (
+            buyError ? (
+              <span className="min-w-0 break-words rounded bg-danger-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-danger [overflow-wrap:anywhere]">
+                Buy failed — {buyError}
+              </span>
+            ) : nanBuyBlock ? (
               <span className="rounded bg-warn-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-warn-strong">
                 {nanBuyBlock}
               </span>
@@ -6854,6 +7014,18 @@ function OrderRow({
                 >
                   <Copy size={11} /> Copy
                 </button>
+                {nanApi && nanShopifyUrl && (
+                  // Escape hatch: buy this one in Shopify admin instead.
+                  <a
+                    href={nanShopifyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded px-1 text-ink-3 underline-offset-2 hover:bg-bg-elev hover:text-ink hover:underline"
+                    title="Open this order in Shopify admin (escape hatch)"
+                  >
+                    Open in Shopify
+                  </a>
+                )}
               </span>
             )
           ) : planStop && rateOverride ? (
@@ -6872,7 +7044,7 @@ function OrderRow({
           ) : buyError ? (
             // Show the last buy failure inline so the operator doesn't
             // think the spinner-then-active-button cycle meant success.
-            <span className="rounded bg-danger-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-danger">
+            <span className="min-w-0 break-words rounded bg-danger-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-danger [overflow-wrap:anywhere]">
               Buy failed — {buyError}
             </span>
           ) : walmartRateError && !planPending ? (
@@ -6919,8 +7091,8 @@ function OrderRow({
               nanMode
                 ? (nanBuyBlock ??
                   (nanApi
-                    ? "Buys this rate through Shopify's label API — tracking and PDF come back here."
-                    : "Opens this order in Shopify admin — buy the label there (Shopify's API can't buy FedEx)."))
+                    ? "Buys this Shopify rate right here — tracking and PDF come back, the PDF is saved to Drive by ship date and auto-printed."
+                    : "Opens this order in Shopify admin — buy the label there (this rate can't be bought through the API)."))
                 : walmartStatus?.labelLookupFailed
                 ? `Can't verify if a label was already bought (${walmartStatus.labelLookupError ?? "Walmart lookup failed"}). Re-quote before buying to avoid a double charge.`
                 : planStop && rateOverride
@@ -9241,15 +9413,22 @@ interface WalmartRateLite {
   deliveryPromiseFulfilled?: boolean;
 }
 
-// Shopify rates for a NAN Health order (the server-side collector reads them
-// from Shopify admin). Picking one sets Label cost / Carrier on the card; the
-// label itself is bought in Shopify.
+// Shopify rates for a NAN Health order. Rates come from the live server
+// bridge (~1.5 s) or, as a fallback, the collector. The operator can change
+// the Ship date here (re-quotes live) and pick a carrier; picking sets Label
+// cost / Carrier on the card. With the server bridge every carrier is bought
+// in Command Center; "Open in Shopify" stays as an escape hatch.
 function NanShopifyRateDialog({
   order,
   snapshot,
   chosen,
   onPick,
   onRefresh,
+  shipDate,
+  onShipDateChange,
+  refreshing,
+  supportsAllCarriers,
+  shopifyUrl,
   onClose,
 }: {
   order: DashboardOrder;
@@ -9257,32 +9436,86 @@ function NanShopifyRateDialog({
   chosen: RateSnapshotView["rates"][number] | null;
   onPick: (index: number) => void;
   onRefresh: () => void;
+  // Shopify ship date for this order (YYYY-MM-DD) — changing it re-quotes.
+  shipDate: string;
+  onShipDateChange: (d: string) => void;
+  refreshing?: boolean;
+  supportsAllCarriers?: boolean;
+  shopifyUrl?: string;
   onClose: () => void;
 }) {
   const [carrier, setCarrier] = useState<string>("all");
   const age = snapshotAge(snapshot?.capturedAt ?? null);
-  const rates = (snapshot?.rates ?? [])
+  const allRates = snapshot?.rates ?? [];
+  const rates = allRates
     .map((r, i) => ({ r, i }))
     .filter(({ r }) => carrier === "all" || r.carrier === carrier);
-  const carriers = NAN_CARRIERS.filter((c) =>
-    (snapshot?.rates ?? []).some((r) => r.carrier === c),
-  );
+  // Known carriers first (stable order), then anything else Shopify quoted
+  // (e.g. "DHL eCommerce", "DHL Express") — never drop a carrier.
+  const present = Array.from(new Set(allRates.map((r) => r.carrier).filter(Boolean)));
+  const carriers = [
+    ...NAN_CARRIERS.filter((c) => present.includes(c)),
+    ...present.filter((c) => !(NAN_CARRIERS as readonly string[]).includes(c)).sort(),
+  ];
+  const pkg = snapshot?.pkg as
+    | { l?: number; w?: number; h?: number; weight_lb?: number }
+    | null
+    | undefined;
+  const pkgText = [
+    pkg?.l && pkg?.w && pkg?.h ? `${pkg.l}×${pkg.w}×${pkg.h} in` : null,
+    pkg?.weight_lb ? `${pkg.weight_lb} lb` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <Dialog open onOpenChange={() => onClose()}>
-      <DialogContent className="sm:max-w-[560px]">
+      <DialogContent className="sm:max-w-[600px]">
         <DialogHeader>
           <DialogTitle>Shopify rates · {order.orderNumber}</DialogTitle>
           <DialogDescription>
             {snapshot?.capturedAt
               ? `Quoted by Shopify ${age.text}${age.stale ? " · stale" : ""}`
               : "No Shopify quote yet"}
-            {snapshot?.refreshRequestedAt ? " · refresh requested" : ""}
+            {snapshot?.refreshRequestedAt && !snapshot?.capturedAt ? " · refresh requested" : ""}
+            {supportsAllCarriers
+              ? " · every carrier is bought here"
+              : " · FedEx is bought in Shopify admin"}
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-wrap items-center gap-2 text-[12px]">
-          {carriers.length > 1 && (
-            <span className="inline-flex overflow-hidden rounded border border-rule">
-              {(["all", ...carriers] as const).map((c) => (
+          <label className="font-medium text-ink" htmlFor="nan-ship-date">
+            Ship date
+          </label>
+          <input
+            id="nan-ship-date"
+            type="date"
+            value={shipDate}
+            onChange={(e) => e.target.value && onShipDateChange(e.target.value)}
+            title="Shopify ship date — re-quotes Shopify rates and sets the label ship date & Drive folder"
+            className="rounded border border-rule bg-surface px-2 py-1 text-[12.5px] focus:border-[#0071dc] focus:outline-none"
+          />
+          {pkgText && (
+            <span
+              className="rounded bg-bg-elev px-1.5 py-0.5 font-mono text-[11px] text-ink-2"
+              title="Package the rates were quoted for — edit it on the card's Package cell"
+            >
+              {pkgText}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={refreshing}
+            className="ml-auto inline-flex items-center gap-1 rounded border border-rule px-2 py-0.5 text-ink-2 hover:bg-bg-elev disabled:opacity-60"
+          >
+            {refreshing ? <Loader2 size={12} className="animate-spin" /> : null}
+            {refreshing ? "Refreshing…" : "Refresh rates"}
+          </button>
+        </div>
+        {carriers.length > 1 && (
+          <div className="flex flex-wrap items-center gap-2 text-[12px]">
+            <span className="inline-flex flex-wrap overflow-hidden rounded border border-rule">
+              {["all", ...carriers].map((c) => (
                 <button
                   key={c}
                   type="button"
@@ -9293,19 +9526,14 @@ function NanShopifyRateDialog({
                 </button>
               ))}
             </span>
-          )}
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="ml-auto rounded border border-rule px-2 py-0.5 text-ink-2 hover:bg-bg-elev"
-          >
-            Refresh rates
-          </button>
-        </div>
+          </div>
+        )}
         <div className="max-h-[50vh] space-y-1 overflow-y-auto">
           {rates.length === 0 ? (
             <div className="py-6 text-center text-[12px] text-ink-3">
-              No rates — press Refresh rates; Shopify answers within ~2 min.
+              {refreshing
+                ? "Fetching live Shopify rates…"
+                : "No rates yet — press Refresh rates to fetch live Shopify rates."}
             </div>
           ) : (
             rates.map(({ r, i }) => {
@@ -9319,7 +9547,7 @@ function NanShopifyRateDialog({
                     isChosen ? "border-[#0071dc] bg-[#0071dc]/5" : "border-rule hover:bg-bg-elev"
                   }`}
                 >
-                  <span>
+                  <span className="min-w-0">
                     <span className="font-medium text-ink">
                       {r.carrier} {r.service}
                     </span>
@@ -9333,6 +9561,19 @@ function NanShopifyRateDialog({
             })
           )}
         </div>
+        {shopifyUrl && (
+          <div className="flex justify-end text-[11.5px]">
+            <a
+              href={shopifyUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-ink-3 underline-offset-2 hover:text-ink hover:underline"
+              title="Escape hatch — open this order in Shopify admin and buy the label there"
+            >
+              Open in Shopify
+            </a>
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );

@@ -156,3 +156,83 @@ browser, read-only.
 `.secrets/shopify_nanhealth_app.env`. The Claude Code guard refused writing
 them, so the owner or Jackie sets them. Until then the page keeps opening
 Shopify admin.
+
+## Живой мост, перекотировка за 1–2 с и покупка любого перевозчика (2026-11-29)
+
+> Эта секция заменяет ограничения выше: «FedEx только в админке Shopify» и
+> «тарифы обновляются в течение ~2 мин». Сборщик и снапшоты остаются как
+> запасной путь.
+
+### Серверный мост `nan-shipping-bridge`
+
+- **Где.** `https://mcp.salutem.solutions/nan-shipping/` → systemd-сервис
+  `nan-shipping-bridge.service` на сервере, порт `:8798`.
+- **Как берёт тарифы.** Только HTTP, без браузера и без iMac: тот же
+  внутренний вызов админки `FetchShippingRates` (GET), что и у сборщика, но
+  синхронно, на конкретный заказ, с переданными коробкой, весом и датой
+  отправки.
+- **Самовосстановление.** Если Shopify ответил `401`/`403`/`404` (сменился
+  hash запроса или протух CSRF-токен), мост сам перечитывает свежий hash и
+  CSRF из сессии админки и повторяет **чтение** тарифов. Это касается только
+  чтения; покупка никогда не повторяется (см. ниже).
+
+### Перекотировка на карточке
+
+`POST /api/shipping/nan-rates/refresh` принимает
+`{ order, shopifyOrderId?, package?: { l, w, h, weight_lb }, shipDate?: "YYYY-MM-DD" }`.
+
+| Ответ | Что делает `/shipping` |
+|---|---|
+| `{ ok: true, live: true, snapshot }` — мост ответил (обычно 1–2 с) | Сразу подставляет свежий снапшот на карточку; если выбранный ранее тариф выпал из списка, выбор сбрасывается на самый дешёвый. |
+| `{ ok: true, live: false, refreshRequestedAt, bridgeError? }` — мост недоступен | Ставит заявку сборщику (как раньше), перечитывает снапшот через ~2,5 мин и показывает короткое предупреждение с `bridgeError`. |
+
+Перекотировка запускается:
+- после **Save** в `Edit package` (новые габариты и вес) — для NAN в режиме
+  Shopify Veeqo больше **не** перекотируется, единственный источник тарифов —
+  Shopify;
+- при смене **`Ship`** на карточке NAN (у Shopify одна дата отправки, поэтому
+  вместо пары Amazon `Label` + `Ship` показывается одно поле `Ship`; ручная
+  дата подсвечивается синим, во время запроса крутится спиннер);
+- кнопкой **`Refresh rates`** и при смене **`Ship date`** в окне
+  «Shopify rates». В окне также видны текущая коробка и вес
+  (например, `12×10×8 in · 5 lb`) и вкладки перевозчиков: `All`, `FedEx`,
+  `UPS`, `USPS`, `DHL` и любые другие, которые вернул Shopify
+  (`DHL eCommerce`, `DHL Express` и т. п.).
+
+### Покупка любого перевозчика из Command Center
+
+`GET /api/shipping/nan-buy?config=1` → `{ configured, bridgeConfigured, supportsAllCarriers }`.
+Когда `supportsAllCarriers = true`, кнопка **`Buy label`** покупает **любой**
+тариф Shopify прямо в Command Center. Ссылка **`Open in Shopify`** остаётся на
+карточке и в окне тарифов как запасной выход.
+
+`POST /api/shipping/nan-buy` получает
+`{ orderNumber, shopifyOrderId, carrierCode, serviceCode, carrier, service, price, pkg, shipDate, destCountry, product, qty }`.
+Маршрут выбирается на сервере:
+
+| Тариф | Как покупается |
+|---|---|
+| США: UPS / USPS / DHL | Официальная мутация `shippingLabelPurchase` с `shippingDatetime` из `shipDate` |
+| FedEx и любые международные | Серверный Shopify Admin Bridge (`/buy-admin`) |
+
+Для обоих путей действуют одни и те же защиты:
+1. проверка в Shopify, что у заказа ещё нет этикетки;
+2. блокировка заказа в Turso **до** покупки (если запись не удалась — ничего
+   не покупается);
+3. **один POST, ноль повторов**: неизвестный результат записывается как
+   `unknown` и проверяется только чтением;
+4. ценовой порог: если живая цена ушла от показанной на карточке, покупка
+   отклоняется.
+
+После покупки: трек-номер и PDF возвращаются на карточку, PDF сохраняется в
+Google Drive в папку дня `shipDate`, этикетка уходит на автопечать DYMO,
+ручная дата `Ship` у купленного заказа очищается. Ответ:
+`{ ok, state: "bought", tracking, trackingUrl, carrier, service, price, labelUrl, pdfBase64, driveFileId, driveError, shipDate }`.
+
+Если `supportsAllCarriers = false` (мост не настроен), действует прежнее
+правило: через API покупаются только тарифы с кодами Shopify и не FedEx,
+остальные — кнопкой `Buy in Shopify`.
+
+**Код (UI):** `src/app/shipping/page.tsx` — `nanApiBuyable`,
+`requestNanRefresh`, `changeOrderShipDate`, `NanShopifyRateDialog`, NAN-ветка
+`buyOne`.

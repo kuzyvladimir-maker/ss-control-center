@@ -47,11 +47,33 @@ test("sends the chosen rate, the quoted box and the total weight", async () => {
   assert.ok(Date.parse(v.shippingDatetime) > Date.now());
 });
 
+test("ships at 14:00 UTC on a future day, or ten minutes from now after today's cutoff", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-29T17:00:00.000Z") });
+  const calls = mockShopify(() => ({
+    shippingLabelPurchase: { shippingLabelPurchaseResult: { id: "result", status: "PENDING_PURCHASE" }, userErrors: [] },
+  }));
+  await purchaseNanLabel({ ...input, shipDate: "2026-12-01" });
+  await purchaseNanLabel({ ...input, shipDate: "2026-11-29" });
+  const sent = calls.filter((c) => c.url.includes("graphql"));
+  assert.deepEqual(sent.map((c) => JSON.parse(c.body).variables.i.shippingDatetime), [
+    "2026-12-01T14:00:00.000Z",
+    "2026-11-29T17:10:00.000Z",
+  ]);
+});
+
 test("a synchronous refusal comes back as errors (nothing bought)", async () => {
   mockShopify(() => ({
     shippingLabelPurchase: { shippingLabelPurchaseResult: null, userErrors: [{ field: ["x"], code: "RATES_NOT_FOUND", message: "no such rate" }] },
   }));
   assert.deepEqual(await purchaseNanLabel(input), { errors: ["RATES_NOT_FOUND: no such rate"] });
+});
+
+test("a reply without a purchase result or refusal is unknown and never retried", async () => {
+  const calls = mockShopify(() => ({
+    shippingLabelPurchase: { shippingLabelPurchaseResult: null, userErrors: [] },
+  }));
+  await assert.rejects(purchaseNanLabel(input), /Shopify returned no purchase result/);
+  assert.equal(calls.filter((c) => c.url.includes("graphql")).length, 1);
 });
 
 test("polling only READS the result and returns tracking + PDF once PURCHASED", async () => {
