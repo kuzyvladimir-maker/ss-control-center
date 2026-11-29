@@ -7,18 +7,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth-server";
 import { sendTransportEnabled } from "@/lib/customer-hub/send-verification";
-import { openSiblings } from "@/lib/customer-hub/case-queue";
+import { caseEvidence, loadQueueSources, openSiblings } from "@/lib/customer-hub/case-queue";
 
 export async function GET(request: NextRequest) {
   const user = await getCurrentUser(request);
   if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   const messageId = request.nextUrl.searchParams.get("messageId");
   if (!messageId) return NextResponse.json({ error: "messageId is required" }, { status: 400 });
-  const message = await prisma.buyerMessage.findUnique({
-    where: { id: messageId },
-    select: { id: true, storeIndex: true, amazonOrderId: true, receivedAt: true, createdAt: true, status: true, responseSentAt: true, responseSentVia: true, caseStage: true, customerName: true, editedResponse: true, suggestedResponse: true },
-  });
+  const message = await prisma.buyerMessage.findUnique({ where: { id: messageId } });
   if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
+  // The relay email often hides the buyer's name; the mail history has it.
+  const buyerName = message.customerName || caseEvidence(message, await loadQueueSources()).buyer;
   const [cards, task, transportEnabled, siblings] = await Promise.all([
     prisma.csCard.findMany({ where: { buyerMessageId: messageId }, orderBy: { version: "desc" }, take: 5 }),
     prisma.csTask.findFirst({ where: { buyerMessageId: messageId, kind: "SEND" }, orderBy: { createdAt: "desc" } }),
@@ -35,7 +34,7 @@ export async function GET(request: NextRequest) {
   const actionable = Boolean(latest && ["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(latest.status) && payload && payload.kind !== "info" && payload.kind !== "alert");
   return NextResponse.json(
     {
-      message: { id: message.id, amazonOrderId: message.amazonOrderId, customerName: message.customerName, status: message.status, responseSentAt: message.responseSentAt, responseSentVia: message.responseSentVia, caseStage: message.caseStage, deadline: new Date(siblings[0].at.getTime() + 24 * 3600_000).toISOString() },
+      message: { id: message.id, amazonOrderId: message.amazonOrderId, customerName: buyerName, status: message.status, responseSentAt: message.responseSentAt, responseSentVia: message.responseSentVia, caseStage: message.caseStage, deadline: new Date(siblings[0].at.getTime() + 24 * 3600_000).toISOString() },
       // The exact text an approval would send: the owner's own edit wins over the draft.
       finalReply: (message.editedResponse || message.suggestedResponse || "").trim() || null,
       card: latest

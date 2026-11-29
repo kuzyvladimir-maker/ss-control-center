@@ -11,6 +11,7 @@ import { prisma } from "@/lib/prisma";
 import { sendTelegramMessageTo } from "@/lib/telegram";
 import { markPublished, pendingCards } from "./cs-cards";
 import { openThreads } from "./inbox-watch";
+import { caseEvidence, loadQueueSources } from "./case-queue";
 
 /** Project group «GitHub · ss-control-center», topic 42 (Customer Hub). Not secrets. */
 const CS_CHAT_ID = process.env.TELEGRAM_CS_CHAT_ID || "-1003924739153";
@@ -54,17 +55,23 @@ export function cardNoteHtml(card: PendingCard, buyer: string | null, now = new 
  * mark it published. Called by the sync and reconcile crons. A card whose
  * note could not be sent stays PENDING and is retried on the next run.
  */
+/**
+ * Buyer names for the notes. The hub row often has none (Amazon's relay email
+ * hides it); the mail history does — the same fallback the queue view uses.
+ */
+async function buyerNames(messageIds: string[]): Promise<Map<string, string | null>> {
+  const [messages, src] = await Promise.all([prisma.buyerMessage.findMany({ where: { id: { in: messageIds } } }), loadQueueSources()]);
+  return new Map(messages.map((m) => [m.id, m.customerName || caseEvidence(m, src).buyer]));
+}
+
 export async function notifyPendingCards(limit = 10): Promise<{ notified: string[]; errors: string[] }> {
   const cards = (await pendingCards(limit)) as PendingCard[];
   const notified: string[] = [];
   const errors: string[] = [];
   if (!cards.length) return { notified, errors };
-  const messages = await prisma.buyerMessage.findMany({
-    where: { id: { in: cards.map((c) => c.buyerMessageId) } },
-    select: { id: true, customerName: true },
-  });
+  const names = await buyerNames(cards.map((c) => c.buyerMessageId));
   for (const card of cards) {
-    const buyer = messages.find((m) => m.id === card.buyerMessageId)?.customerName ?? null;
+    const buyer = names.get(card.buyerMessageId) ?? null;
     const res = await sendTelegramMessageTo(CS_CHAT_ID, cardNoteHtml(card, buyer), { messageThreadId: CS_THREAD_ID });
     if (!res.sent) {
       errors.push(`${card.cardId}: ${"error" in res && res.error ? String(res.error).slice(0, 160) : res.reason}`);
@@ -98,8 +105,8 @@ export function cardNoteText(card: PendingCard, buyer: string | null, now = new 
 export async function pendingNotes(limit = 10): Promise<{ cardId: string; text: string }[]> {
   const cards = (await pendingCards(limit)) as PendingCard[];
   if (!cards.length) return [];
-  const messages = await prisma.buyerMessage.findMany({ where: { id: { in: cards.map((c) => c.buyerMessageId) } }, select: { id: true, customerName: true } });
-  return cards.map((c) => ({ cardId: c.cardId, text: cardNoteText(c, messages.find((m) => m.id === c.buyerMessageId)?.customerName ?? null) }));
+  const names = await buyerNames(cards.map((c) => c.buyerMessageId));
+  return cards.map((c) => ({ cardId: c.cardId, text: cardNoteText(c, names.get(c.buyerMessageId) ?? null) }));
 }
 
 const DIGEST_SENT_KEY = "cs_digest_sent_v1";
