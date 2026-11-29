@@ -27,7 +27,10 @@ URL = 'https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
 QUEUE = ROOT / 'memory/vps_queue/tasks'
 RDP_UNIT = 'ss-hands-rdp.service'
 ACCOUNT_BOX = (190,120,380,160)
-FOCUS_ACCOUNT_BOX = (150,110,520,170)  # wide enough for 100% and 125% page zoom
+FOCUS_ACCOUNT_BOX = (150,110,520,170)  # wide enough for 80% and 100% page zoom
+PAGE_ZOOM_STEPS_DOWN = 3  # Chrome zoom steps below the default: 100% -> 90% -> 80% -> 75%
+URL_BAR_BOX = (150,48,830,78)
+TAB_OPENED = False  # this process opened a Seller Central tab through the Run dialog
 RUN_DIALOG_BOX = (0,380,700,728)
 
 
@@ -107,12 +110,20 @@ def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3):
             # Type only into a proven Run dialog; otherwise text could land in a page field.
             if re.search(r'name of a program',ocr(probe,RUN_DIALOG_BOX),re.I):
                 hands_fn('type','chrome --profile-directory=Default '+url);hands_fn('key','Return');time.sleep(12)
+                globals()['TAB_OPENED']=True
             else:
                 hands_fn('key','alt+Tab');time.sleep(2)
         else:
             time.sleep(5)  # our Default tab is already in front: let it load, no new tab
-        # OCR boxes assume 100% zoom; Seller Central was found at ~125% on 2026-11-29.
-        hands_fn('key','ctrl+0');time.sleep(2)
+        # Every OCR box and click point here and in cs_reply_exec.py was calibrated on the
+        # page as it was until 23.11: Chrome page zoom 75% (the address bar showed the zoom
+        # icon; the metrics card was 220 px wide against 294 px at 100%). On 29.11 the page
+        # was back at Chrome's default 100% and no cycle could read it. Set the zoom
+        # explicitly each time instead of trusting it: reset to the default, then three
+        # steps down (100 -> 90 -> 80 -> 75).
+        hands_fn('key','ctrl+0');time.sleep(1)
+        for _ in range(PAGE_ZOOM_STEPS_DOWN): hands_fn('key','ctrl+minus');time.sleep(1)
+        time.sleep(1)
         shot=folder/f'focus-{i}.png';hands_fn('shot',shot)
         frame=frame_profile(shot);account=ocr(shot,FOCUS_ACCOUNT_BOX)
         if frame=='default' and 'Salutem Solutions' in account and 'United States' in account: return shot
@@ -120,6 +131,22 @@ def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3):
         if frame=='default' and re.search(r'\bSign[ -]?in\b',ocr(shot,(500,140,870,320)),re.I):
             raise ValueError('Default profile shows Amazon sign-in; owner must sign in, credentials are never typed')
     raise ValueError('Default Chrome profile not focused: '+last)
+
+
+def close_own_tab(shot=None, folder=None):
+    """Close the Seller Central tab this process opened — only when it is provably the tab
+    in front (Default profile frame, messaging inbox in the address bar). A failed cycle
+    used to leave its tab behind: twelve had piled up by 29.11."""
+    global TAB_OPENED
+    if not TAB_OPENED: return False
+    try:
+        if shot is None:
+            shot=folder/'tab-close.png';hands('shot',shot)
+        if frame_profile(shot)=='default' and re.search(r'messaging/inbox',ocr(shot,URL_BAR_BOX,7).replace(' ','')):
+            hands('key','ctrl+w');TAB_OPENED=False;return True
+    except (ValueError,subprocess.SubprocessError,OSError):
+        pass
+    return False
 
 
 def ocr(path, box, psm=6):
@@ -210,7 +237,7 @@ def collect(folder):
     again=parse_metrics(ocr(final,(190,120,380,160)),ocr(final,(15,315,245,405)))
     if again!=(count,unresolved): raise ValueError('Queue changed during read; retry next cycle')
     # Close only the tab this cycle opened, and only while it is proven to be ours.
-    if frame_profile(final)=='default': hands('key','ctrl+w')
+    close_own_tab(final)
     payload={'source':'seller_central_screen','method':'screen_read','storeIndex':1,'account':'Salutem Solutions',
              'observedAt':stamp(),'evidenceRef':str(folder),'collector':'cs-screen-worker',
              'metrics':{'unread':None,'responseNeeded':count,'overSla':aggregate_sla(threads,count),'reportedUnresolved':unresolved},'threads':threads,'threadErrors':errors}
@@ -285,6 +312,7 @@ def main():
     os.umask(0o077);STATE.mkdir(parents=True,exist_ok=True)
     folder=STATE/dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ');folder.mkdir()
     acquired=False; started=False; phase='lease'
+    globals()['TAB_OPENED']=False
     try:
         run(['python3',SCRIPTS/'ss_screen_lease.py','acquire','--owner',OWNER,'--mode','worker','--seconds','900']);acquired=True
         phase='direct preflight'
@@ -340,7 +368,9 @@ def main():
     finally:
         if acquired:
             try:
-                if started: hands('down')
+                if started:
+                    close_own_tab(folder=folder)  # no-op unless our tab is still open and in front
+                    hands('down')
             except Exception as error: print(json.dumps({'transportDown':type(error).__name__}),flush=True)
             # Keep the lease only for our OWN still-live transport (next cycle stops it);
             # never sit on a lease for a transport we do not own.

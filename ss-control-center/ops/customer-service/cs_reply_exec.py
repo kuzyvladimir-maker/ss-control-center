@@ -644,7 +644,18 @@ def step_fill(ctx, st, fm):
     return {'mode': mode, 'readbackMatches': True, 'sendAt': list(send_at)}
 
 
+# Independent review, 2026-11-29: open findings on thread identity, composer focus,
+# click-target validation, claim binding and the send permit (see
+# docs/wiki/customer-hub-vps-reply-executor-2026-11-29.md). Until they are closed this
+# helper cannot click Send in any mode. Flip only together with that note.
+SEND_ENABLED = False
+
+
 def step_send(ctx, st, fm):
+    if not SEND_ENABLED:
+        raise Refused('send is disabled in this build: review findings of 2026-11-29 are open')
+    if st.get('reported') or st.get('report'):
+        raise Refused('this attempt was already reported to the hub; it can no longer send')
     if ever_clicked(ctx.hub) or st.get('sendClickedAt'):
         raise Refused('Send was already clicked for this task; never twice')
     mode = tighter(st.get('mode', 'dry-run'), task_mode(fm), ctx.args.mode)
@@ -850,9 +861,12 @@ def parse_args(argv):
     p.add_argument('--stop-before-send', dest='mode', action='store_const', const='stop-before-send')
     p.add_argument('--thread-reviewed', action='store_true',
                    help='precheck: the thread screenshot shows the buyer message last')
-    for name in ('search-at', 'result-at', 'neutral-at', 'write-at', 'field-at', 'send-at'):
-        p.add_argument('--' + name, type=point, metavar='X,Y')
     a = p.parse_args(argv)
+    # Review 2026-11-29: caller-supplied click points are gone. A wrong point passed to `fill`
+    # could land on Send before anything was recorded — a dry run that sends. Every click
+    # target must be found and checked by this helper on the current screenshot.
+    for name in ('search_at', 'result_at', 'neutral_at', 'write_at', 'field_at', 'send_at'):
+        setattr(a, name, None)
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', a.hub_task_id):
         p.error('invalid hub task id')
     return a

@@ -35,8 +35,17 @@ export async function enqueueSendTask(
   // Approving the same text again renews the approval (it expires after
   // SEND_APPROVAL_TTL_H) and puts back in the queue an attempt that ended
   // before anything was sent. Any other state of that task is returned as is.
-  if (existing && (existing.status === "QUEUED" || nothingSent(existing)))
-    return prisma.csTask.update({ where: { id: existing.id }, data: { status: "QUEUED", approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, error: null } });
+  if (existing && (existing.status === "QUEUED" || nothingSent(existing))) {
+    // Conditional on the row being exactly as read: if an executor claimed or
+    // completed it in between (possibly as UNKNOWN), the renewal must not
+    // put it back in the queue.
+    const renewed = await prisma.csTask.updateMany({
+      where: { id: existing.id, status: existing.status, claimedAt: existing.claimedAt, resultJson: existing.resultJson },
+      data: { status: "QUEUED", approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, error: null },
+    });
+    if (renewed.count !== 1) throw new Error(`Send task ${existing.id} changed while it was being approved; check its state and approve again`);
+    return prisma.csTask.findUniqueOrThrow({ where: { id: existing.id } });
+  }
   if (existing) return existing;
   // A new reply for the order waits while an earlier send is live or its
   // result is unknown. An attempt that provably sent nothing does not block.

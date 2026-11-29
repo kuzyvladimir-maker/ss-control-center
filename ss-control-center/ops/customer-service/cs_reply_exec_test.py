@@ -159,7 +159,31 @@ class Rig(contextlib.ExitStack):
         return json.loads(ex.state_file(HUB).read_text())
 
 
+class SendDisabledBuildTest(unittest.TestCase):
+    def test_default_build_never_clicks_send_even_in_live_mode(self):
+        self.assertFalse(ex.SEND_ENABLED)
+        with Rig() as r:
+            r.run_until('fill')
+            code, out = r.step('send')
+            self.assertEqual(code, 3); self.assertIn('disabled', out['refused']); self.assertEqual(r.screen.sent, [])
+
+    def test_no_caller_supplied_click_points(self):
+        for flag in ('--field-at', '--write-at', '--send-at', '--search-at', '--result-at', '--neutral-at'):
+            with self.assertRaises(SystemExit):
+                ex.parse_args([HUB, 'fill', flag, '10,10'])
+
+    def test_reported_attempt_cannot_send(self):
+        with patch.object(ex, 'SEND_ENABLED', True), Rig() as r:
+            r.run_until('fill')
+            st = ex.load_state(HUB); st['report'] = {'outcome': 'FAILED'}; ex.save_state(st)
+            code, out = r.step('send')
+            self.assertEqual(code, 3); self.assertIn('already reported', out['refused']); self.assertEqual(r.screen.sent, [])
+
+
 class LiveSendTest(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(ex, 'SEND_ENABLED', True); p.start(); self.addCleanup(p.stop)
+
     def test_full_live_path_sends_once_and_reports_done(self):
         with Rig() as r:
             res = r.run_until('report')
@@ -238,7 +262,7 @@ class ModesTest(unittest.TestCase):
             self.assertEqual(r.screen.sent, [])
 
     def test_cli_dry_run_blocks_send_on_a_live_task(self):
-        with Rig() as r:
+        with patch.object(ex, 'SEND_ENABLED', True), Rig() as r:
             r.run_until('precheck')
             r.step('fill', '--dry-run')
             self.assertEqual(r.step('send')[0], 3)
