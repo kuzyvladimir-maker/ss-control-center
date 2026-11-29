@@ -128,7 +128,9 @@ export async function collectCaseData(
   try {
     const rows = orderId
       ? await prisma.buyerMessage.findMany({
-          where: { amazonOrderId: orderId, storeIndex: m.storeIndex, id: { not: m.id }, createdAt: { lte: m.createdAt } },
+          // A row read off the Seller Central screen is the hub's own
+          // cross-check of a message already in this list, never a turn of the conversation.
+          where: { amazonOrderId: orderId, storeIndex: m.storeIndex, id: { not: m.id }, createdAt: { lte: m.createdAt }, NOT: { source: "screenshot" } },
           orderBy: { createdAt: "asc" },
         })
       : [];
