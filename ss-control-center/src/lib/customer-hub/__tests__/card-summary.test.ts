@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildCardSummary, carrierFromService, shortService, splitDecision, splitFactLine } from "../card-summary";
+import { buildCardSummary, carrierFromService, plainWords, shortService, splitDecision, splitFactLine } from "../card-summary";
 
 // The decision screen (owner, 2026-11-29: "one solid block of text — I did not
 // even read it"). The screen shows structured facts, so the mapper is tested on
@@ -310,4 +310,15 @@ test("service and carrier names", () => {
 test("fact line: the source tail is split off, its timestamp dropped", () => {
   assert.deepEqual(splitFactLine("тип Frozen [источник: теги Veeqo первой позиции; 2026-11-29T22:05:02.922Z]"), { label: null, value: "тип Frozen", sources: ["теги Veeqo первой позиции"] });
   assert.deepEqual(splitFactLine("ответ просрочен: ждёт 101 ч"), { label: null, value: "ответ просрочен: ждёт 101 ч", sources: [] });
+});
+
+test("the screen says rule names in words and marks UTC times; the brief itself stays as written", () => {
+  assert.equal(plainWords("Первое сообщение и запрос отмены — после этикетки; CANCEL_BEFORE_LABEL не применим."), "Первое сообщение и запрос отмены — после этикетки; случай «отмена до покупки этикетки» не применим.");
+  assert.equal(plainWords("Этикетка куплена 25.11 20:40Z; UPS принял 25.11 19:03."), "Этикетка куплена 25.11 20:40 UTC; UPS принял 25.11 19:03.");
+  assert.equal(plainWords("Доставлено 25.11 12:16, в срок."), "Доставлено 25.11 12:16, в срок.");
+  const brief = "Факты:\n- Этикетка 25.11 20:40Z; CANCEL_BEFORE_LABEL не применим.\nРешение: «в пути» — отмена невозможна.\nЧего не пишем: деньги.\nПравило: CANCEL_MESSAGE_SHIPPED — отмена после отгрузки";
+  const split = splitDecision(brief);
+  assert.deepEqual(split.reasons, ["Этикетка 25.11 20:40 UTC; случай «отмена до покупки этикетки» не применим."]);
+  assert.match(split.rule || "", /CANCEL_MESSAGE_SHIPPED/, "the rule line under Details keeps the identifier");
+  assert.equal(split.raw, brief);
 });

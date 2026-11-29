@@ -283,6 +283,43 @@ function sentences(paragraph: string): string[] {
 
 const capitalize = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
+/** The engine's rule identifiers, as the owner would say them. */
+const PATTERN_WORDS: Record<string, string> = {
+  MISSING_FACTS: "не хватает фактов",
+  POLICY_CONFLICT: "конфликт правил",
+  CANCEL_BEFORE_LABEL: "отмена до покупки этикетки",
+  CANCEL_MESSAGE_HOLD: "просьба об отмене до отгрузки",
+  CANCEL_MESSAGE_SHIPPED: "просьба об отмене после отгрузки",
+  CANCEL_LABEL_HOLD: "этикетка куплена, посылка ещё не передана",
+  MIXED_COMPLAINT_OWNER: "смешанная жалоба",
+  CARRIER_DELAY_ATOZ: "задержка перевозчика, A-to-z",
+  CARRIER_DELAY_OWNER: "задержка перевозчика, решение за вами",
+  CARRIER_DAMAGE_ATOZ: "повреждение перевозчиком, A-to-z",
+  CARRIER_DAMAGE_OWNER: "повреждение перевозчиком, решение за вами",
+  CONDITION_PHOTOS_FIRST: "состояние товара: сначала фото",
+  CONDITION_HOLD: "состояние товара: держим позицию",
+  CONDITION_OWNER: "состояние товара: решение за вами",
+  SLOW_SERVICE_OWNER: "медленный сервис доставки",
+  ATOZ_BLOCKED_OWNER: "A-to-z недоступен",
+  REPLACEMENT_NOT_RECEIVED_OWNER: "замена не получена",
+  DELIVERED_NOT_RECEIVED: "доставлено, но не получено",
+  PACK_SIZE_RULE: "размер упаковки",
+  PACK_SIZE_PHOTO: "размер упаковки: фото",
+  FOOD_CHANGE_OF_MIND: "передумал, продукт питания",
+  BUYER_SATISFIED: "покупатель доволен",
+  MATRIX_PATTERN: "строка матрицы",
+};
+const PATTERN_RE = new RegExp(`\\b(${Object.keys(PATTERN_WORDS).join("|")})\\b`, "g");
+
+/**
+ * A line of the brief as the owner reads it on the screen: rule identifiers
+ * become words («случай „отмена до покупки этикетки“»), and a bare "Z" after a
+ * time says UTC. The brief itself is kept untouched under "Details".
+ */
+export function plainWords(line: string): string {
+  return line.replace(PATTERN_RE, (id) => `случай «${PATTERN_WORDS[id]}»`).replace(/\b(\d{1,2}:\d{2})Z\b/g, "$1 UTC");
+}
+
 /**
  * Split the brief ("Факты: … Решение: … Чего не пишем: … Правило: …") into its
  * parts. A brief without a "Решение:" line is not split at all — the screen
@@ -326,10 +363,10 @@ export function splitDecision(brief: string | null | undefined): DecisionSplit {
   const preamble = hits.length && (hits[0].index ?? 0) > 0 ? raw.slice(0, hits[0].index).trim() : "";
   return {
     structured: true,
-    headline,
-    next: all.slice(1),
-    reasons: [...(preamble ? linesOf(preamble) : []), ...linesOf(parts.get("Факты") || "")],
-    notSaid: linesOf(parts.get("Чего не пишем") || ""),
+    headline: headline ? plainWords(headline) : headline,
+    next: all.slice(1).map(plainWords),
+    reasons: [...(preamble ? linesOf(preamble) : []), ...linesOf(parts.get("Факты") || "")].map(plainWords),
+    notSaid: linesOf(parts.get("Чего не пишем") || "").map(plainWords),
     rule: parts.get("Правило")?.replace(/\s*\n\s*/g, " ").trim() || null,
     actionWord,
     raw,
