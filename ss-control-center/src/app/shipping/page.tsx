@@ -26,6 +26,7 @@ import {
   Search,
   X,
   Thermometer,
+  Printer,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { BoxPresetPicker } from "./components/BoxPresetPicker";
@@ -1148,15 +1149,18 @@ export default function ShippingLabelsPage() {
         setNanSupportsAllCarriers(false);
       });
   }, []);
-  const nanApiBuyable = (
-    r: RateSnapshotView["rates"][number] | null,
-  ): r is RateSnapshotView["rates"][number] =>
-    nanSupportsAllCarriers
-      ? !!r && !!r.carrier && !!r.service
-      : nanApiConfigured &&
-        !!r?.carrierCode &&
-        !!r.serviceCode &&
-        !/^fedex/i.test(r.carrierCode);
+  const nanApiBuyable = useCallback(
+    (
+      r: RateSnapshotView["rates"][number] | null,
+    ): r is RateSnapshotView["rates"][number] =>
+      nanSupportsAllCarriers
+        ? !!r && !!r.carrier && !!r.service
+        : nanApiConfigured &&
+          !!r?.carrierCode &&
+          !!r.serviceCode &&
+          !/^fedex/i.test(r.carrierCode),
+    [nanApiConfigured, nanSupportsAllCarriers],
+  );
   // Re-quote Shopify for one NAN order. The server first tries the live
   // bridge (answers in ~1.5–3 s) and returns the fresh snapshot right away;
   // if the bridge is down it queues a collector refresh instead and we
@@ -2572,9 +2576,21 @@ export default function ShippingLabelsPage() {
             // bulk-buy target). Mutually exclusive sets so the same checkbox
             // column does both jobs cleanly.
             if (viewScope === "awaiting") return isAwaitingShipConfirm(o);
-            // NAN in Shopify mode is bought in Shopify — never in a Veeqo bulk buy.
-            if (nanShopifyMode(o) || shippingDateBlocked(o)) return false;
-            return o.state === "ready_to_buy";
+            if (shippingDateBlocked(o) || o.state !== "ready_to_buy") return false;
+            // NAN in Shopify mode never goes into a Veeqo bulk buy: it has its
+            // own leg in buySelected, so it is tickable only with a fresh
+            // Shopify snapshot whose rate can be bought from here.
+            if (nanShopifyMode(o)) {
+              const snap = rateSnapshots[normOrderNumber(o.orderNumber)];
+              const rate = nanRateFor(o.orderNumber);
+              return (
+                !!snap?.capturedAt &&
+                !snapshotAge(snap.capturedAt).stale &&
+                !!snap.pkg &&
+                nanApiBuyable(rate)
+              );
+            }
+            return true;
           })
           .map((o) => o.orderId)
       ),
@@ -2585,6 +2601,9 @@ export default function ShippingLabelsPage() {
       mergeMode,
       mergeCandidateIds,
       nanShopifyMode,
+      rateSnapshots,
+      nanRateFor,
+      nanApiBuyable,
     ]
   );
 
@@ -2683,17 +2702,20 @@ export default function ShippingLabelsPage() {
   }, [archive.hits, archiveEnabled, displayedOrders]);
 
   // Sum of the label cost across selected orders (Veeqo plan price + Walmart
-  // quote price both live in planByOrderId). Shown in the Buy-selected
-  // button — "Buy selected (N): $XX.XX" — like Veeqo's bulk-buy button.
+  // quote price both live in planByOrderId; a NAN order in Shopify mode pays
+  // its Shopify rate instead). Shown in the Buy-selected button —
+  // "Buy selected (N): $XX.XX" — like Veeqo's bulk-buy button.
   const selectedTotal = useMemo(() => {
     let sum = 0;
     for (const o of filteredOrders) {
       if (!selected.has(o.orderId)) continue;
-      const price = planByOrderId.get(o.orderId)?.price;
+      const price = nanShopifyMode(o)
+        ? nanRateFor(o.orderNumber)?.price
+        : planByOrderId.get(o.orderId)?.price;
       if (typeof price === "number") sum += price;
     }
     return sum;
-  }, [filteredOrders, selected, planByOrderId]);
+  }, [filteredOrders, selected, planByOrderId, nanShopifyMode, nanRateFor]);
 
   // ── Actions ─────────────────────────────────────────────────────────
   function toggleAll() {
@@ -3008,7 +3030,8 @@ export default function ShippingLabelsPage() {
 
     setBuying(true);
 
-    // Partition selection into Walmart vs Amazon. Walmart labels are
+    // Partition selection into NAN (Shopify), Walmart and Amazon. NAN labels
+    // are bought via /api/shipping/nan-buy, one order at a time; Walmart labels
     // bought via /api/shipping/walmart/buy directly (skipping Veeqo);
     // Amazon labels go through the /plan + /buy pipeline as before.
     // Without this split, Walmart orders would either be filtered out
@@ -3018,6 +3041,7 @@ export default function ShippingLabelsPage() {
     // reports when their selection is Walmart-heavy.
     const orderById = new Map<string, DashboardOrder>();
     for (const o of filteredOrders) orderById.set(o.orderId, o);
+    const nanOrders: DashboardOrder[] = [];
     const walmartOrders: DashboardOrder[] = [];
     const amazonIds: string[] = [];
     for (const id of selected) {
@@ -3027,7 +3051,8 @@ export default function ShippingLabelsPage() {
       // when the source toggle says so. With toggle=veeqo they fall into
       // the same /plan + /buy pipeline as Amazon — Veeqo's rate quote
       // already covers them.
-      if (o.isWalmart && walmartBuySource === "api") walmartOrders.push(o);
+      if (nanShopifyMode(o)) nanOrders.push(o);
+      else if (o.isWalmart && walmartBuySource === "api") walmartOrders.push(o);
       else amazonIds.push(id);
     }
 
@@ -3119,8 +3144,107 @@ export default function ShippingLabelsPage() {
         }
       }
 
+      // ── NAN Shopify leg ───────────────────────────────────────────
+      // Strictly one order at a time: ONE purchase POST per order and never a
+      // retry — an unanswered purchase may still have been paid for.
+      const nanBoughtIds = new Set<string>();
+      for (const [i, o] of nanOrders.entries()) {
+        const fail = (error: string) =>
+          errors.push({ orderNumber: o.orderNumber, itemId: o.orderId, error });
+        setBuyMsg(
+          `Buying NAN label ${i + 1}/${nanOrders.length} (${o.orderNumber})…`,
+        );
+        const snap = rateSnapshots[normOrderNumber(o.orderNumber)];
+        const rate = nanRateFor(o.orderNumber);
+        if (!nanApiBuyable(rate) || !snap?.pkg) {
+          fail("No Shopify rate to buy — press Refresh rates, or buy it in Shopify.");
+          continue;
+        }
+        // A ticked row stays ticked while its rates age or its date gets
+        // blocked, so re-check what the single-card Buy button checks.
+        if (
+          shippingDateBlocked(o) ||
+          !snap.capturedAt ||
+          snapshotAge(snap.capturedAt).stale
+        ) {
+          fail("Nothing was bought — the Shopify rate is stale or the ship date is blocked. Refresh rates first.");
+          continue;
+        }
+        try {
+          const res = await fetch("/api/shipping/nan-buy", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              orderNumber: o.orderNumber,
+              shopifyOrderId: snap.shopifyOrderId ?? undefined,
+              carrierCode: rate.carrierCode,
+              serviceCode: rate.serviceCode,
+              carrier: rate.carrier,
+              service: rate.service,
+              price: rate.price,
+              pkg: snap.pkg,
+              shipDate: shipDateByOrder[o.orderId] ?? shipDateGlobal,
+              destCountry: snap.dest?.country ?? undefined,
+              product: o.items[0]?.productTitle,
+              qty: o.items.reduce((n, it) => n + (it.quantity || 0), 0) || 1,
+              items: o.items.map((it) => ({
+                productTitle: it.productTitle,
+                sku: it.sku,
+                quantity: it.quantity || 1,
+              })),
+              etaText: rate.eta || undefined,
+            }),
+          });
+          const j = await res.json().catch(() => ({}));
+          if (res.status === 202) {
+            const msg = "Shopify is still processing this purchase — do NOT buy again; refresh in a minute.";
+            fail(msg);
+            setBuyErrors((prev) => ({ ...prev, [o.orderId]: msg }));
+            continue;
+          }
+          if (!res.ok || !j?.ok) {
+            const msg: string =
+              j?.error || `NAN label purchase failed (HTTP ${res.status})`;
+            fail(msg);
+            setBuyErrors((prev) => ({ ...prev, [o.orderId]: msg }));
+            continue;
+          }
+          nanBoughtIds.add(o.orderId);
+          bought.push({
+            orderId: o.orderId,
+            orderNumber: o.orderNumber,
+            tracking: j.tracking ?? "",
+            itemId: o.orderId,
+            labelPath: j.labelUrl ?? null,
+            pdfSaved: !!j.driveFileId,
+            pdfSource: j.driveFileId ? "drive" : "none",
+            driveError: j.driveError ?? null,
+            carrier: j.carrier ?? rate.carrier,
+            service: j.service ?? rate.service,
+            price: j.price ?? rate.price,
+            pdfBase64: j.pdfBase64 ?? null,
+            driveFileId: j.driveFileId ?? null,
+            labelDate: todayNY(),
+            physicalShipDate:
+              j.shipDate ?? shipDateByOrder[o.orderId] ?? shipDateGlobal,
+            pkgLabel: `${snap.pkg.l}×${snap.pkg.w}×${snap.pkg.h} in · ${snap.pkg.weight_lb} lb`,
+            etaLabel: j.edd ? fmtDate(j.edd) : rate.eta || null,
+            sourceChannel: "shopify",
+          });
+        } catch (e) {
+          const msg = `No answer from the purchase request — do NOT buy again before checking the order in Shopify (${errMsg(e)}).`;
+          fail(msg);
+          setBuyErrors((prev) => ({ ...prev, [o.orderId]: msg }));
+        }
+      }
+      if (nanBoughtIds.size > 0) {
+        setShipDateByOrder((prev) => retainFailedOrderKeys(prev, nanBoughtIds));
+      }
+
       // ── Amazon leg (existing plan + buy flow) ─────────────────────
-      if (amazonIds.length > 0) {
+      // Its own catch: a failed plan or buy request must not swallow the
+      // receipts of labels the other legs have already paid for.
+      if (amazonIds.length > 0) try {
         // Reuse the plan the page already loaded whenever it covers the whole
         // selection. Re-planning re-quotes EVERY selected order at Veeqo (a
         // multi-second round trip each, doubled for Frozen rows by the Monday
@@ -3210,16 +3334,26 @@ export default function ShippingLabelsPage() {
             errors.push(e);
           }
         }
+      } catch (e) {
+        // Rows already reported (bought or refused) keep their own result.
+        const reported = new Set([
+          ...bought.map((b) => b.orderId),
+          ...errors.map((x) => x.orderNumber),
+        ]);
+        for (const id of amazonIds) {
+          const o = orderById.get(id);
+          if (!o || reported.has(id) || reported.has(o.orderNumber)) continue;
+          errors.push({
+            orderNumber: o.orderNumber,
+            itemId: id,
+            error: errMsg(e),
+          });
+        }
       }
 
-      // ── Print ─────────────────────────────────────────────────────
-      // One merge-and-open pass for everything bought across both legs.
-      // ≥2 labels → a single combined PDF (one strip on the DYMO); a
-      // single label opens on its own. No-op when Print mode is off.
-      await printBought(bought);
-
       // ── Report + cleanup ──────────────────────────────────────────
-      const totalAttempted = walmartOrders.length + amazonIds.length;
+      const totalAttempted =
+        nanOrders.length + walmartOrders.length + amazonIds.length;
       if (bought.length === 0 && errors.length === 0) {
         setBuyMsg("Nothing buyable in the selection.");
         return;
@@ -3243,6 +3377,20 @@ export default function ShippingLabelsPage() {
       // tracking + Mark-as-Shipped (Walmart) / "Label already purchased"
       // (Amazon) state. Operator hits Refresh when they want them gone.
       applyBoughtLocally(bought);
+
+      // ── Print ─────────────────────────────────────────────────────
+      // One merge-and-open pass for everything bought across all legs.
+      // ≥2 labels → a single combined PDF (one strip on the DYMO); a
+      // single label opens on its own. No-op when Print mode is off.
+      // Runs after the receipt is up, so printing can never hide it.
+      try {
+        await printBought(bought);
+      } catch (printErr) {
+        console.warn(
+          "[buy] print after bulk buy failed (non-fatal — labels ARE bought):",
+          printErr,
+        );
+      }
     } catch (e) {
       setBuyMsg(errMsg(e));
     } finally {
@@ -7287,8 +7435,18 @@ function OrderRow({
         </div>
       )}
       {isBought && (
-        <div className="mt-1 ml-6 text-[length:var(--ship-badge)] text-green-ink">
+        <div className="mt-1 ml-6 flex flex-wrap items-center gap-2 text-[length:var(--ship-badge)] text-green-ink">
           Label already purchased.
+          {nanMode && (
+            <a
+              href={`/api/shipping/nan-label-pdf?order=${encodeURIComponent(normOrderNumber(order.orderNumber))}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 rounded border border-green/40 bg-surface px-2 py-0.5 text-[length:var(--ship-badge)] font-medium text-green-ink hover:bg-green-soft/30"
+            >
+              <Printer size={11} /> Open / Print PDF
+            </a>
+          )}
         </div>
       )}
 
@@ -8618,7 +8776,15 @@ function BuyReportDialog({
       : `Bulk purchase — ${report.total} order(s)`;
 
   return (
-    <Dialog open onOpenChange={onClose}>
+    // A purchase can finish while the operator is clicking around the page:
+    // an outside click must not dismiss the receipt (Close / X / Escape do).
+    <Dialog
+      open
+      disablePointerDismissal
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
       <DialogContent className="shipping-scale sm:max-w-[620px]">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -8852,6 +9018,18 @@ function BuyReportDialog({
                               ⚠ PDF not saved locally — re-download from{" "}
                               {labelSource}
                             </span>
+                            {!b.pdfSaved &&
+                              !b.pdfBase64 &&
+                              b.sourceChannel === "shopify" && (
+                                <a
+                                  href={`/api/shipping/nan-label-pdf?order=${encodeURIComponent(normOrderNumber(b.orderNumber))}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-info underline"
+                                >
+                                  Open / Save PDF
+                                </a>
+                              )}
                             {/* The Drive upload can fail while the PDF bytes
                                 still came back — print from those right away. */}
                             {b.pdfBase64 && (

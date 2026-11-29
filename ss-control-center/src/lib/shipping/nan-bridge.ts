@@ -97,7 +97,7 @@ function quoteBody(input: NanLiveQuoteInput) {
   };
 }
 
-function postBridge(path: "quote" | "buy-admin", body: object, timeoutMs: number) {
+function postBridge(path: "quote" | "buy-admin" | "fetch-pdf", body: object, timeoutMs: number) {
   const baseUrl = (process.env.NAN_BRIDGE_URL || "https://mcp.salutem.solutions/nan-shipping").trim().replace(/\/+$/, "");
   const token = bridgeToken();
   if (!token) throw new Error("NAN shipping bridge is not configured");
@@ -159,4 +159,29 @@ export async function buyNanViaAdmin(input: NanAdminBuyInput): Promise<NanAdminB
   } catch (e) {
     return { outcome: "unknown", code: "OUTCOME_UNKNOWN", error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+export interface NanFetchedPdf {
+  orderNumber: string;
+  tracking: string | null;
+  pdfBase64: string;
+  labelUrl: string | null;
+}
+
+/** Read-only fetch of an already-purchased NAN label's 4x6 thermal PDF via the bridge. */
+export async function fetchNanLabelPdf(orderNumber: string): Promise<NanFetchedPdf> {
+  const res = await postBridge("fetch-pdf", { order_number: orderNumber }, 45_000);
+  const json = await res.json().catch(() => null) as Record<string, unknown> | null;
+  const pdfBase64 = responseText(json?.pdf_base64) ?? responseText(json?.pdfBase64);
+  if (!res.ok || json?.ok !== true || !pdfBase64) {
+    throw new Error(
+      `NAN label PDF fetch failed (HTTP ${res.status}): ${responseText(json?.error) ?? "No PDF returned"}`,
+    );
+  }
+  return {
+    orderNumber: responseText(json.orderNumber) ?? `#${orderNumber.replace(/^#/, "")}`,
+    tracking: responseText(json.tracking),
+    pdfBase64,
+    labelUrl: responseText(json.label_url) ?? responseText(json.labelUrl),
+  };
 }

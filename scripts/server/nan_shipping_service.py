@@ -667,6 +667,54 @@ def run_admin_buy(payload: dict) -> tuple[int, dict]:
     return status, result
 
 
+def run_fetch_pdf(payload: dict) -> tuple[int, dict]:
+    order_number = re.sub(
+        r"^#+",
+        "",
+        str(payload.get("orderNumber") or payload.get("order_number") or "").strip(),
+    )
+    if not re.fullmatch(r"\d{1,12}", order_number):
+        return 400, {"ok": False, "error": "numeric orderNumber is required"}
+    with open(LOCK_FILE, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            proc = subprocess.run(
+                [
+                    "xvfb-run",
+                    "-a",
+                    "python3",
+                    ADMIN_BUY_SCRIPT,
+                    "--fetch-pdf",
+                    order_number,
+                    "--include-b64",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except subprocess.TimeoutExpired:
+            return 502, {"ok": False, "error": "PDF fetch timed out"}
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    result: dict | None = None
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                result = json.loads(line)
+                break
+            except Exception:
+                pass
+    if not isinstance(result, dict) or not result.get("ok"):
+        err = (result or {}).get("error") or ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-300:]
+        return 502, {"ok": False, "error": err or "PDF fetch failed"}
+    print(
+        f"[nan-bridge] fetch-pdf #{order_number} ok=True bytes={result.get('pdfBytes')} elapsedMs={result.get('elapsedMs')}",
+        flush=True,
+    )
+    return 200, result
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         sys.stdout.write(f"[nan-bridge] {datetime.datetime.now().isoformat()} " + (fmt % args) + "\n")
@@ -792,6 +840,14 @@ class Handler(BaseHTTPRequestHandler):
                     502,
                     {"ok": False, "bought": "unknown", "code": "OUTCOME_UNKNOWN", "error": str(e)},
                 )
+            return
+
+        if path in ("/fetch-pdf", "/nan-shipping/fetch-pdf"):
+            try:
+                code, res = run_fetch_pdf(body)
+                self.send_json(code, res)
+            except Exception as e:
+                self.send_json(502, {"ok": False, "error": str(e)})
             return
 
         if path in ("/refresh-session", "/nan-shipping/refresh-session"):

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buyNanViaAdmin,
   computeShippingDatetime,
+  fetchNanLabelPdf,
   nanBridgeConfigured,
   quoteNanLive,
   shouldUseAdminBridgeBuy,
@@ -168,4 +169,51 @@ test("a network timeout stays unknown and does not send a second POST", async (t
     error: "The operation timed out",
   });
   assert.equal(calls.length, 1);
+});
+
+test("fetches the existing label from a snake_case bridge response", async (t) => {
+  const pdfBase64 = Buffer.from("%PDF-test").toString("base64");
+  const labelUrl = "https://shopify.test/label.pdf";
+  const calls = mockFetch(t, () => Response.json({
+    ok: true,
+    tracking: "123456789",
+    pdf_base64: pdfBase64,
+    label_url: labelUrl,
+  }));
+  assert.deepEqual(await fetchNanLabelPdf("1449"), {
+    orderNumber: "#1449",
+    tracking: "123456789",
+    pdfBase64,
+    labelUrl,
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://nan-bridge.test/nan-shipping/fetch-pdf");
+  assert.equal(calls[0].init?.method, "POST");
+  assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { order_number: "1449" });
+});
+
+test("accepts a camelCase label response", async (t) => {
+  const pdfBase64 = Buffer.from("%PDF-test").toString("base64");
+  const labelUrl = "https://shopify.test/label.pdf";
+  mockFetch(t, () => Response.json({ ok: true, orderNumber: "#1449", pdfBase64, labelUrl }));
+  assert.deepEqual(await fetchNanLabelPdf("1449"), {
+    orderNumber: "#1449",
+    tracking: null,
+    pdfBase64,
+    labelUrl,
+  });
+});
+
+test("rejects a bridge HTTP error even when the body contains a PDF", async (t) => {
+  mockFetch(t, () => Response.json({
+    ok: true,
+    pdfBase64: Buffer.from("%PDF-test").toString("base64"),
+    error: "Shopify unavailable",
+  }, { status: 503 }));
+  await assert.rejects(fetchNanLabelPdf("1449"), /HTTP 503.*Shopify unavailable/);
+});
+
+test("rejects a successful bridge response without PDF data", async (t) => {
+  mockFetch(t, () => Response.json({ ok: true, tracking: "123456789" }));
+  await assert.rejects(fetchNanLabelPdf("1449"), /HTTP 200.*No PDF returned/);
 });

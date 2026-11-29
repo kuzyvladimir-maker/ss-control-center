@@ -629,7 +629,9 @@ def retrieve_pdf_after_purchase(
     csrf_seen: list[str],
 ) -> tuple[str | None, str | None]:
     """Retrieve real %PDF- bytes (4x6 thermal label) via 3 fast fallback tiers.
-    Returns (pdf_base64, label_url)."""
+    Always reloads /orders/{oid} cleanly if handles aren't visible yet (handles
+    the Shopify SPA post-buy race where tracking exists 1-3s before the order
+    page renders the ShippingLabel button). Returns (pdf_base64, label_url)."""
     # Tier 1: Already intercepted a ShippingLabelsDocumentCreate URL
     if doc_urls:
         raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
@@ -645,37 +647,63 @@ def retrieve_pdf_after_purchase(
             if raw:
                 return base64.b64encode(raw).decode("ascii"), pdf_url
 
-    # Tier 3: Ensure we're on the order page, read the real ShippingLabel GID / Reprint button,
-    # try pure-HTTP first (1.2s), and fall back to JS-clicking the Polaris Reprint button
-    # (which triggers Shopify's own ShippingLabelsDocumentCreate and self-heals any rotated hash).
+    # Tier 3: Load/reload the order page (up to 2 fresh loads) to find the real
+    # ShippingLabel GID / Reprint button once Shopify attaches the label document.
     order_url = f"https://admin.shopify.com/store/{STORE}/orders/{oid}"
-    if f"/orders/{oid}" not in pg.url:
-        try:
-            pg.goto(order_url, wait_until="domcontentloaded", timeout=25000)
-        except Exception:
-            pass
+    handles: dict = {"labelGids": [], "printBtnId": None}
+    tried_gids: set[str] = set(post_buy_label_gids)
 
-    handles = {"labelGids": [], "printBtnId": None}
-    deadline = time.time() + 8.0
-    while time.time() < deadline:
-        if doc_urls:
-            raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
-            if raw:
-                return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
-        handles = find_order_page_label_handles(pg)
+    for attempt in range(2):
+        # On attempt 0, give the current page 1.2s ONLY if it is already on /orders/{oid};
+        # otherwise navigate/reload cleanly so we never poll stale pre-purchase DOM.
+        if attempt == 0 and f"/orders/{oid}" in pg.url:
+            quick_end = time.time() + 1.2
+            while time.time() < quick_end:
+                if doc_urls:
+                    raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
+                    if raw:
+                        return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
+                handles = find_order_page_label_handles(pg)
+                if handles.get("labelGids") or handles.get("printBtnId"):
+                    break
+                time.sleep(0.2)
+
+        if not handles.get("labelGids") and not handles.get("printBtnId"):
+            try:
+                if f"/orders/{oid}" in pg.url:
+                    pg.reload(wait_until="domcontentloaded", timeout=25000)
+                else:
+                    pg.goto(order_url, wait_until="domcontentloaded", timeout=25000)
+            except Exception:
+                pass
+            wait_sec = 5.0 if attempt == 0 else 6.0
+            deadline = time.time() + wait_sec
+            while time.time() < deadline:
+                if doc_urls:
+                    raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
+                    if raw:
+                        return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
+                handles = find_order_page_label_handles(pg)
+                if handles.get("labelGids") or handles.get("printBtnId"):
+                    break
+                time.sleep(0.25)
+
         if handles.get("labelGids") or handles.get("printBtnId"):
             break
-        time.sleep(0.25)
 
-    # Try pure-HTTP with the DOM-discovered ShippingLabel GID first (re-read cookies after page load)
+    # Try pure-HTTP with the DOM-discovered ShippingLabel GID (with 1 short retry if PDF is still rendering)
     cookies = ctx.cookies()
     csrf = csrf_seen[-1] if csrf_seen else csrf
     for gid in reversed(handles.get("labelGids") or []):
-        if gid in post_buy_label_gids:
+        if gid in tried_gids:
             continue
-        pdf_url, raw = create_label_pdf_http(gid, cookies, csrf)
-        if raw:
-            return base64.b64encode(raw).decode("ascii"), pdf_url
+        tried_gids.add(gid)
+        for http_try in range(2):
+            pdf_url, raw = create_label_pdf_http(gid, cookies, csrf)
+            if raw:
+                return base64.b64encode(raw).decode("ascii"), pdf_url
+            if http_try == 0:
+                time.sleep(1.0)
 
     # Finally, JS-click the Reprint button inside the authenticated Shopify page
     btn_id = handles.get("printBtnId")
@@ -1016,8 +1044,8 @@ def buy_via_admin(job: dict) -> dict:
         }
 
 
-def fetch_existing_pdf(order_number: str) -> dict:
-    """Read-only helper to verify real %PDF- retrieval on an already-bought order."""
+def fetch_existing_pdf(order_number: str, include_b64: bool = False) -> dict:
+    """Read-only helper to fetch real %PDF- bytes on an already-bought order."""
     t0 = time.time()
     order = find_order_by_number(order_number)
     if not order:
@@ -1063,7 +1091,7 @@ def fetch_existing_pdf(order_number: str) -> dict:
         ctx.close()
 
     raw_len = len(base64.b64decode(pdf_b64)) if pdf_b64 else 0
-    return {
+    out: dict = {
         "ok": bool(pdf_b64),
         "orderNumber": f"#{str(order_number).lstrip('#')}",
         "shopifyOrderId": oid,
@@ -1073,6 +1101,12 @@ def fetch_existing_pdf(order_number: str) -> dict:
         "hasLabelUrl": bool(label_url),
         "elapsedMs": int((time.time() - t0) * 1000),
     }
+    if include_b64:
+        out["pdfBase64"] = pdf_b64
+        out["pdf_base64"] = pdf_b64
+        out["labelUrl"] = label_url
+        out["label_url"] = label_url
+    return out
 
 
 def main() -> None:
@@ -1090,10 +1124,11 @@ def main() -> None:
         if idx + 1 >= len(sys.argv):
             print("Missing order number for --fetch-pdf", file=sys.stderr)
             sys.exit(2)
-        res = fetch_existing_pdf(sys.argv[idx + 1])
+        include_b64 = "--include-b64" in sys.argv
+        res = fetch_existing_pdf(sys.argv[idx + 1], include_b64=include_b64)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0 if res.get("ok") else 1)
-    print("Usage: nan_admin_buy.py --refresh-session | --buy-json | --fetch-pdf <orderNumber>", file=sys.stderr)
+    print("Usage: nan_admin_buy.py --refresh-session | --buy-json | --fetch-pdf <orderNumber> [--include-b64]", file=sys.stderr)
     sys.exit(2)
 
 
