@@ -1,13 +1,16 @@
 /**
  * GET /api/customer-hub/cards?messageId=… — the decision card of one case for
  * the command center screen: facts, Russian translation, the proposed reply,
- * its state and the state of sending.
+ * its state and the state of sending. `summary` is the same case as structured
+ * data (card-summary.ts) so the screen does not have to parse prose.
  */
+import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth-server";
 import { sendTransportEnabled } from "@/lib/customer-hub/send-verification";
 import { caseEvidence, loadQueueSources, openSiblings } from "@/lib/customer-hub/case-queue";
+import { buildCardSummary } from "@/lib/customer-hub/card-summary";
 
 export async function GET(request: NextRequest) {
   const user = await getCurrentUser(request);
@@ -31,6 +34,12 @@ export async function GET(request: NextRequest) {
   } catch {
     payload = null;
   }
+  // The card was written from one snapshot of the facts; a later collection
+  // replaces the snapshot on the message before a new card exists.
+  const factsMatchCard =
+    typeof payload?.evidenceHash === "string" && message.caseDataJson
+      ? createHash("sha256").update(message.caseDataJson).digest("hex") === payload.evidenceHash
+      : null;
   const actionable = Boolean(latest && ["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(latest.status) && payload && payload.kind !== "info" && payload.kind !== "alert");
   return NextResponse.json(
     {
@@ -40,6 +49,8 @@ export async function GET(request: NextRequest) {
       card: latest
         ? { id: latest.id, version: latest.version, status: latest.status, createdAt: latest.createdAt, publishedAt: latest.publishedAt, decision: latest.decision, decidedAt: latest.decidedAt, ownerComment: latest.ownerComment, payload }
         : null,
+      summary: buildCardSummary(message, { buyerName, payload }),
+      factsMatchCard,
       // Only the signed-in owner (admin) decides; token clients never do.
       canDecide: user.role === "admin" && !request.headers.get("authorization"),
       actionable,
