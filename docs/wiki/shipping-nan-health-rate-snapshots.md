@@ -130,10 +130,11 @@ collector now forwards them as `carrier_code`/`service_code`, and
 - `src/app/api/shipping/nan-buy/route.ts`: `POST` buys, `GET ?order=` reads
   the state of the last purchase, `GET ?config=1` reports whether the
   credentials are set.
-- Card: when the rate can be bought this way, "Buy label" buys here after a
-  confirm, and tracking and PDF come back like any other order (Drive,
-  auto-print, a bought `ShippingPlanItem`). FedEx, or a rate without codes,
-  shows "Buy in Shopify" and opens Shopify admin.
+- Card: when the rate can be bought this way, "Buy label" buys here in one
+  click (the confirm popup was removed on 2026-11-29), and tracking and PDF
+  come back like any other order (Drive, auto-print, a bought
+  `ShippingPlanItem`). FedEx, or a rate without codes, shows "Buy in Shopify"
+  and opens Shopify admin (without the server bridge; see 2026-11-29 below).
 - The card always shows "In Shopify pick: carrier · price · box · weight"
   with a Copy button.
 
@@ -207,7 +208,10 @@ Shopify admin.
 карточке и в окне тарифов как запасной выход.
 
 `POST /api/shipping/nan-buy` получает
-`{ orderNumber, shopifyOrderId, carrierCode, serviceCode, carrier, service, price, pkg, shipDate, destCountry, product, qty }`.
+`{ orderNumber, shopifyOrderId, carrierCode, serviceCode, carrier, service, price, pkg, shipDate, destCountry, items, etaText, product, qty }`.
+`items` — все строки заказа (`{ productTitle, sku, quantity }`), по ним
+строится короткое имя товара; `etaText` — срок доставки выбранного тарифа, по
+нему оценивается EDD. `product` и `qty` оставлены для обратной совместимости.
 Маршрут выбирается на сервере:
 
 | Тариф | Как покупается |
@@ -227,7 +231,34 @@ Shopify admin.
 После покупки: трек-номер и PDF возвращаются на карточку, PDF сохраняется в
 Google Drive в папку дня `shipDate`, этикетка уходит на автопечать DYMO,
 ручная дата `Ship` у купленного заказа очищается. Ответ:
-`{ ok, state: "bought", tracking, trackingUrl, carrier, service, price, labelUrl, pdfBase64, driveFileId, driveError, shipDate }`.
+`{ ok, state: "bought", tracking, trackingUrl, carrier, service, price, labelUrl, pdfBase64, driveFileId, driveError, shipDate, edd }`.
+
+### Быстрая покупка через админку, реальный PDF и покупка в один клик (2026-11-29)
+
+- **Fast Admin Buy (развёрнуто и проверено на сервере).** `scripts/server/nan_admin_buy.py`
+  переведён на событийные ожидания (без слепого 25-секундного ожидания тарифов до выбора
+  коробки и без 12-секундной паузы, когда коробка/вес/дата не менялись; live dry-run `#1449`
+  прошёл за **11,8 с** вместо ~50 с). После покупки мост забирает настоящий термо-PDF 4×6
+  (`%PDF-`) через `ShippingLabelsDocumentCreate` (3-уровневый фолбэк: перехват ответа →
+  прямой HTTP с кэшируемым хешем → JS-клик по Polaris-кнопке печати; live-проверка на `#1453`
+  дала 8 610 байт `%PDF-`). PDF загружается в Google Drive
+  `Shipping Labels / MM Month / DD / Shopify` (папка дня `shipDate`) и при включённом
+  `Print: auto-open` автоматически открывается в новой вкладке.
+- **Один клик.** `Buy label` на `/shipping` покупает сразу, без браузерного
+  окна подтверждения — так же, как Amazon и Walmart.
+- **Коробка/вес и устаревшие тарифы на карточке.** Ячейка `PACKAGE` для NAN
+  показывает актуальные `weight_lb` и `L×W×H` из снапшота Shopify (а не только
+  план Veeqo, из-за чего раньше оставалось «Set weight/size»); `EditPackageDialog`
+  предзаполняет поля из `nanPkg`, пропускает запись в Veeqo (`skipVeeqo: true`)
+  и сразу обновляет карточку с живым пересчётом тарифа. Если тарифы на карточке
+  устарели, рядом с предупреждением есть прямая кнопка `Refresh rates` в один клик.
+- **Короткие имена в Drive.** PDF называется по сводке всего заказа, например
+  `2x Magnesium + 1x Vit C + 2x Vit D3-K2 + 1x Omega-3 -- 6.pdf`. Правило:
+  [Label PDF Filename Format](label-filename-format.md).
+- **Окно результата.** Для NAN показывает купленную коробку и вес
+  (`6×6×6 in · 2.5 lb`) и EDD (или срок тарифа) из самой покупки, а не из
+  плана Veeqo. Если PDF не сохранён на Drive, предлагает скачать его из Shopify,
+  а при наличии байтов PDF — кнопку `Open PDF`.
 
 Если `supportsAllCarriers = false` (мост не настроен), действует прежнее
 правило: через API покупаются только тарифы с кодами Shopify и не FedEx,

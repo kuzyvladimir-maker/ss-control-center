@@ -3,7 +3,7 @@
  *
  *   POST /api/shipping/nan-buy  {orderNumber, carrierCode, serviceCode,
  *        carrier, service, price, pkg:{l,w,h,weight_lb}, product?, qty?,
- *        shipDate?, shopifyOrderId?, destCountry?}
+ *        items?, shipDate?, etaText?, edd?, shopifyOrderId?, destCountry?}
  *   GET  /api/shipping/nan-buy?order=1379   state of the last purchase
  *        (settles a purchase Shopify was still processing)
  *   GET  /api/shipping/nan-buy?config=1     purchase capabilities
@@ -23,6 +23,11 @@ import { uploadLabelPdf } from "@/lib/google-drive";
 import { buildFolderPath, buildPdfFilename } from "@/lib/shipping-label-files";
 import { todayNY } from "@/lib/shipping/dates";
 import { normOrderNumber } from "@/lib/shipping/nan-rates";
+import {
+  estimateNanEdd,
+  summarizeNanOrderItems,
+  type NanOrderLineInput,
+} from "@/lib/shipping/nan-product-summary";
 import {
   buyNanViaAdmin,
   isNanShipDate,
@@ -47,6 +52,7 @@ interface Lock {
   state: LockState;
   at: string;
   shipDate?: string;
+  edd?: string | null;
   resultId?: string;
   rate: { carrier: string; service: string; price: number | null; carrierCode: string; serviceCode: string };
   product?: string;
@@ -109,21 +115,22 @@ async function finalizeBought(
   let driveError = label.pdfError ?? null;
   const labelDate = todayNY();
   const item = {
-    edd: null,
+    edd: lock.edd ?? null,
     deliveryBy: null,
     product: lock.product || `NAN #${order}`,
-    qty: lock.qty ?? 1,
+    qty: lock.qty || 1,
     actualShipDay: shipDate,
     channel: "NAN health",
     channelKind: "Shopify",
   };
+  const driveFilename = buildPdfFilename(item);
 
   if (pdf && pdf.toString("utf8", 0, 5) === "%PDF-") {
     pdfBase64 = pdf.toString("base64");
     try {
       const drive = await uploadLabelPdf({
         folderSegments: buildFolderPath(item).split("/"),
-        filename: buildPdfFilename(item),
+        filename: driveFilename,
         pdf,
       });
       if (drive.ok) {
@@ -157,6 +164,7 @@ async function finalizeBought(
         carrier,
         service,
         price,
+        edd: item.edd,
         status: "bought",
         trackingNumber: tracking,
         labelPdfUrl: labelUrl,
@@ -177,6 +185,9 @@ async function finalizeBought(
     tracking,
     labelUrl,
     shipDate,
+    edd: item.edd,
+    product: item.product,
+    qty: item.qty,
   });
   return {
     ok: true,
@@ -191,6 +202,9 @@ async function finalizeBought(
     pdfBase64,
     driveFileId,
     driveError,
+    driveFilename,
+    productSummary: item.product,
+    edd: item.edd,
     shipDate,
   };
 }
@@ -245,11 +259,22 @@ export async function POST(request: NextRequest) {
   }
 
   const effectiveShipDate = isNanShipDate(b?.shipDate) ? b.shipDate : todayNY();
+  const edd = isNanShipDate(b?.edd)
+    ? b.edd
+    : estimateNanEdd(effectiveShipDate, typeof b?.etaText === "string" ? b.etaText : null);
+  const legacyProduct = typeof b?.product === "string" ? b.product.trim() : "";
+  const legacyQty = Number(b?.qty);
+  const summary = Array.isArray(b?.items) && b.items.length > 0
+    ? summarizeNanOrderItems(b.items as NanOrderLineInput[])
+    : legacyProduct
+      ? summarizeNanOrderItems([{ productTitle: legacyProduct, quantity: legacyQty || 1 }])
+      : null;
   const expectedPrice = b?.price == null ? NaN : Number(b.price);
   const lock: Lock = {
     state: "sending",
     at: new Date().toISOString(),
     shipDate: effectiveShipDate,
+    edd,
     rate: {
       carrier,
       service,
@@ -257,8 +282,8 @@ export async function POST(request: NextRequest) {
       carrierCode,
       serviceCode,
     },
-    product: typeof b?.product === "string" ? b.product : undefined,
-    qty: Number.isFinite(Number(b?.qty)) ? Number(b?.qty) : undefined,
+    product: summary?.label || legacyProduct || `NAN #${order}`,
+    qty: summary?.totalUnits || (Number.isFinite(legacyQty) && legacyQty ? legacyQty : 1),
   };
 
   let shopifyOrderId = String(b?.shopifyOrderId ?? "").trim() || null;

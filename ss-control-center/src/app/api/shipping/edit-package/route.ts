@@ -59,6 +59,9 @@ interface Body {
   // match sent us down the Veeqo push path for an order Veeqo doesn't ship,
   // where a failed PUT blocks the dialog even though the save itself worked.
   isWalmart?: boolean;
+  // Explicit opt-out for channels that rate-shop/buy outside Veeqo (e.g. NAN
+  // Health Shopify orders) so local packaging saves never fail on Veeqo PUT.
+  skipVeeqo?: boolean;
 }
 
 export async function POST(request: NextRequest) {
@@ -72,10 +75,11 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Walmart orders don't live in Veeqo for shipping — rates/labels come from
-  // Walmart's own API — so there's no allocation_package to push. Skip the
-  // Veeqo update and report it as a benign skip (not a failure).
+  // Walmart & Shopify (NAN) orders don't live in Veeqo for shipping — rates and
+  // labels come from their own APIs — so there's no allocation_package to push.
+  // Skip the Veeqo update and report it as a benign skip (not a failure).
   const skipVeeqo =
+    body.skipVeeqo === true ||
     body.isWalmart === true ||
     String(body.channel ?? "").toLowerCase().includes("walmart");
   const maybePushVeeqo = (args: Parameters<typeof pushPackageToVeeqo>[0]) =>
@@ -83,7 +87,9 @@ export async function POST(request: NextRequest) {
       ? Promise.resolve({
           ok: true as const,
           skipped: true,
-          reason: "Walmart order — packaging is rate-shopped via Walmart, not Veeqo.",
+          reason: body.skipVeeqo
+            ? "External-channel order — packaging is rate-shopped outside Veeqo."
+            : "Walmart order — packaging is rate-shopped via Walmart, not Veeqo.",
         })
       : pushPackageToVeeqo(args);
 

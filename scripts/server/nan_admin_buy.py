@@ -7,6 +7,8 @@
                       Shopify Admin label purchase (for FedEx & International
                       orders not supported by Shopify's shippingLabelPurchase
                       GraphQL mutation). Supports dryRun: true ($0 verification).
+  --fetch-pdf <num> : read-only fetch of an already-bought order's 4x6 PDF label
+                      via Shopify's ShippingLabelsDocumentCreate operation.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from playwright.sync_api import sync_playwright
@@ -28,6 +31,17 @@ SESSION_PATH = f"{WS}/.secrets/nan_shopify_session.json"
 APP_ENV_PATH = f"{WS}/.secrets/shopify_nanhealth_app.env"
 PROXY_URL = "socks5://127.0.0.1:1082"
 API_VERSION = "2026-10"
+DEFAULT_DOC_CREATE_URL = (
+    "https://admin.shopify.com/api/operations/"
+    "245be9c290577e7fc82d1207c4c8ebaa6845f47ba2a03a0e14206614dd97dbbd/"
+    f"ShippingLabelsDocumentCreate/shopify/{STORE}"
+)
+CHROME_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_TOKEN_CACHE: dict[str, object] = {"shop": None, "token": None, "until": 0.0}
 
 
 def load_env(path: str) -> dict[str, str]:
@@ -43,6 +57,9 @@ def load_env(path: str) -> dict[str, str]:
 
 
 def admin_token() -> tuple[str, str]:
+    now = time.time()
+    if _TOKEN_CACHE["token"] and _TOKEN_CACHE["shop"] and now < float(_TOKEN_CACHE["until"]):
+        return str(_TOKEN_CACHE["shop"]), str(_TOKEN_CACHE["token"])
     e = load_env(APP_ENV_PATH)
     data = urllib.parse.urlencode(
         {
@@ -57,7 +74,13 @@ def admin_token() -> tuple[str, str]:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=30) as r:
-        return e["NANHEALTH_SHOP"], json.load(r)["access_token"]
+        j = json.load(r)
+    tok = j["access_token"]
+    ttl = min(int(j.get("expires_in") or 3600), 12 * 3600) - 300
+    _TOKEN_CACHE["shop"] = e["NANHEALTH_SHOP"]
+    _TOKEN_CACHE["token"] = tok
+    _TOKEN_CACHE["until"] = now + max(ttl, 60)
+    return e["NANHEALTH_SHOP"], tok
 
 
 def shopify_gql(query: str, variables: dict | None = None) -> dict:
@@ -80,6 +103,20 @@ def first_open_order_id() -> str | None:
     return str(nodes[0]["legacyResourceId"]) if nodes else None
 
 
+def find_order_by_number(order_number: str) -> dict | None:
+    clean = re.sub(r"^#+", "", str(order_number or "").strip())
+    if not clean:
+        return None
+    data = shopify_gql(
+        'query($q: String!) { orders(first: 5, query: $q) { nodes { name legacyResourceId fulfillments(first: 10) { id trackingInfo { number url company } } } } }',
+        {"q": f"name:#{clean}"},
+    )
+    for n in (data.get("orders") or {}).get("nodes") or []:
+        if str(n.get("name") or "").lstrip("#") == clean:
+            return n
+    return None
+
+
 def launch_ctx(p):
     return p.chromium.launch_persistent_context(
         PROFILE,
@@ -87,8 +124,18 @@ def launch_ctx(p):
         headless=False,
         proxy={"server": PROXY_URL},
         viewport={"width": 1440, "height": 1000},
-        args=["--disable-blink-features=AutomationControlled"],
+        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
     )
+
+
+def load_session_safe() -> dict:
+    if not os.path.exists(SESSION_PATH):
+        return {}
+    try:
+        with open(SESSION_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 
 def save_session_atomic(payload: dict) -> None:
@@ -97,6 +144,100 @@ def save_session_atomic(payload: dict) -> None:
         json.dump(payload, f)
     os.chmod(tmp, 0o600)
     os.replace(tmp, SESSION_PATH)
+
+
+def is_doc_create_op_url(url: str) -> bool:
+    return bool(url) and "/api/operations/" in url and "/ShippingLabelsDocumentCreate/" in url
+
+
+def save_doc_create_url(doc_url: str) -> None:
+    if not is_doc_create_op_url(doc_url):
+        return
+    clean_url = doc_url.split("?", 1)[0]
+    try:
+        prev = load_session_safe()
+        if prev.get("doc_create_url") == clean_url:
+            return
+        prev["doc_create_url"] = clean_url
+        save_session_atomic(prev)
+    except Exception:
+        pass
+
+
+def get_doc_create_url() -> str:
+    prev = load_session_safe()
+    u = str(prev.get("doc_create_url") or "").strip()
+    return u if is_doc_create_op_url(u) else DEFAULT_DOC_CREATE_URL
+
+
+def fetch_pdf_bytes_from_url(url: str, timeout: int = 20) -> bytes | None:
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": CHROME_UA}, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        if raw and raw[:5] == b"%PDF-":
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def create_label_pdf_http(
+    label_gid: str,
+    cookies: list[dict],
+    csrf: str,
+    doc_create_url: str | None = None,
+) -> tuple[str | None, bytes | None]:
+    """Call Shopify's ShippingLabelsDocumentCreate GraphQL operation over pure HTTP
+    and download the signed 4x6 thermal PDF from GCS (~1.2s total)."""
+    if not label_gid or not csrf:
+        return None, None
+    cookie_hdr = "; ".join(
+        f"{c['name']}={c['value']}"
+        for c in cookies
+        if "shopify.com" in str(c.get("domain", ""))
+    )
+    if not cookie_hdr:
+        return None, None
+    op_url = doc_create_url or get_doc_create_url()
+    body = json.dumps(
+        {
+            "operationName": "ShippingLabelsDocumentCreate",
+            "variables": {
+                "shippingLabels": [label_gid],
+                "artifacts": ["LABEL"],
+                "pageSize": None,
+                "contentDisposition": "INLINE",
+            },
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        op_url,
+        data=body,
+        headers={
+            "User-Agent": CHROME_UA,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "origin": "https://admin.shopify.com",
+            "cookie": cookie_hdr,
+            "x-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            j = json.load(r)
+        doc = (j.get("data") or {}).get("shippingLabelsDocumentCreate") or {}
+        pdf_url = doc.get("url")
+        if pdf_url:
+            raw = fetch_pdf_bytes_from_url(pdf_url, timeout=20)
+            if raw:
+                return pdf_url, raw
+    except Exception:
+        pass
+    return None, None
 
 
 def refresh_session() -> bool:
@@ -139,21 +280,20 @@ def refresh_session() -> bool:
             else f"https://admin.shopify.com/store/{STORE}/orders"
         )
         pg.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-        for _ in range(12):
-            time.sleep(2)
-            if "admin.shopify.com/store" in pg.url and "moment" not in pg.title().lower():
-                break
-        if oid and "admin.shopify.com/store" in pg.url:
+        if oid:
             btn = pg.locator("main").get_by_text("Create shipping label", exact=False).first
             try:
-                btn.wait_for(state="visible", timeout=20000)
+                btn.wait_for(state="visible", timeout=25000)
                 btn.click(timeout=15000)
-                for _ in range(25):
-                    time.sleep(1)
-                    if captured:
-                        break
+                deadline = time.time() + 20.0
+                while time.time() < deadline and not captured:
+                    time.sleep(0.2)
             except Exception as e:
                 print(f"[refresh] label page open warn: {e}", file=sys.stderr)
+        else:
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not csrf_seen:
+                time.sleep(0.3)
         cookies = ctx.cookies()
         in_admin = "admin.shopify.com/store" in pg.url
         ctx.close()
@@ -162,12 +302,7 @@ def refresh_session() -> bool:
     if not in_admin or not csrf:
         return False
 
-    prev = {}
-    if os.path.exists(SESSION_PATH):
-        try:
-            prev = json.load(open(SESSION_PATH, "r", encoding="utf-8"))
-        except Exception:
-            prev = {}
+    prev = load_session_safe()
     req_obj = dict(prev.get("request") or {})
     if captured.get("url"):
         req_obj["url"] = captured["url"]
@@ -224,12 +359,14 @@ def match_rate_in_list(
 
 
 def set_custom_package_and_weight(pg, pkg: dict) -> dict:
-    """Apply box LxWxH (in) and total weight (lb) on Shopify's label page."""
+    """Apply box LxWxH (in) and total weight (lb) on Shopify's label page.
+    Returns pkgMethod, weightApplied, and changed (True only if box or weight
+    actually differed from what Shopify already had selected)."""
     l_in = float(pkg["l"])
     w_in = float(pkg["w"])
     h_in = float(pkg["h"])
     wt_lb = float(pkg["weight_lb"])
-    info = {"pkgMethod": "unchanged", "weightApplied": False}
+    info = {"pkgMethod": "unchanged", "weightApplied": False, "changed": False}
 
     # 1. Check current package button label; if it doesn't already match L x W x H,
     #    open the package picker and pick an exact match or add a custom package.
@@ -241,8 +378,7 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
             info["pkgMethod"] = "already_selected"
         else:
             pkg_btn.click(timeout=10000)
-            time.sleep(1.5)
-            # First check if a saved package in the popover matches L x W x H
+            time.sleep(0.4)
             matched_saved = pg.evaluate(
                 """([l, w, h]) => {
                     const pat = new RegExp(`\\\\b${l}\\\\s*[x×]\\\\s*${w}\\\\s*[x×]\\\\s*${h}\\\\b`, 'i');
@@ -268,8 +404,8 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
             )
             if matched_saved:
                 info["pkgMethod"] = f"saved:{matched_saved}"
+                info["changed"] = True
             else:
-                # Click "Add package" inside the open popover (piercing Shadow DOM)
                 clicked_add = pg.evaluate(
                     """() => {
                         function walk(root) {
@@ -289,8 +425,7 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                     }"""
                 )
                 if clicked_add:
-                    time.sleep(1.5)
-                    # Fill Length, Width, Height, Package weight (0.1 lb), Name inside modal
+                    time.sleep(0.5)
                     pkg_name = f"CC-{int(round(l_in))}x{int(round(w_in))}x{int(round(h_in))}"
                     filled = pg.evaluate(
                         """([l, w, h, name]) => {
@@ -326,7 +461,7 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                         [l_in, w_in, h_in, pkg_name],
                     )
                     if filled.get("l") and filled.get("w") and filled.get("h"):
-                        time.sleep(0.5)
+                        time.sleep(0.25)
                         pg.evaluate(
                             """() => {
                                 const dialog = document.querySelector('[role=dialog]') || document.body;
@@ -346,12 +481,12 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                                 return walk(dialog);
                             }"""
                         )
-                        time.sleep(1.5)
+                        time.sleep(0.5)
                         info["pkgMethod"] = f"created:{pkg_name}"
+                        info["changed"] = True
 
-    # 2. Set Total weight (with package) in pounds.
-    #    Find the weight input NOT having "LineItem" in its id (the total weight field).
-    wt_set = pg.evaluate(
+    # 2. Set Total weight (with package) in pounds — only mutate if it actually differs.
+    wt_res = pg.evaluate(
         """(wt) => {
             const setVal = (el, val) => {
                 const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -366,7 +501,6 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                     const id = el.id || '';
                     if (id.includes('LineItem') || id.startsWith('P0-')) continue;
                     if (el.offsetParent === null) continue;
-                    // Total weight input typically has decimal value like 1.2625
                     target = el;
                 }
                 for (const el of root.querySelectorAll('*')) {
@@ -374,22 +508,26 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                 }
             }
             walk(document.body);
-            if (!target) return false;
+            if (!target) return { applied: false, changed: false };
+            const cur = parseFloat(target.value);
+            if (Number.isFinite(cur) && Math.abs(cur - wt) < 0.005) {
+                return { applied: true, changed: false, cur };
+            }
             setVal(target, wt);
-            return true;
+            return { applied: true, changed: true, cur };
         }""",
         round(wt_lb, 3),
     )
-    info["weightApplied"] = bool(wt_set)
+    info["weightApplied"] = bool(wt_res and wt_res.get("applied"))
+    if wt_res and wt_res.get("changed"):
+        info["changed"] = True
     return info
 
 
-def set_shipping_date(pg, ship_date: str | None) -> str | None:
+def set_shipping_date(pg, ship_date: str | None) -> tuple[str | None, bool]:
     if not ship_date or not re.match(r"^\d{4}-\d{2}-\d{2}$", ship_date):
-        return None
+        return None, False
     dt = datetime.date.fromisoformat(ship_date)
-    # Shopify <select name="Shipping date"> option values look like "Mon Nov 30 2026 ..."
-    # and labels look like "Today", "Mon, Nov 30", "Tue, Dec 1".
     mon_abbr = dt.strftime("%b")
     day_num = str(dt.day)
     year_str = str(dt.year)
@@ -401,9 +539,12 @@ def set_shipping_date(pg, ship_date: str | None) -> str | None:
                 for (const sel of root.querySelectorAll('select[name="Shipping date"]')) {
                     for (const opt of sel.options) {
                         if (patVal.test(opt.value) || patTxt.test(opt.textContent || '')) {
-                            sel.value = opt.value;
-                            sel.dispatchEvent(new Event('change', { bubbles: true }));
-                            return opt.textContent || opt.value;
+                            const already = sel.value === opt.value;
+                            if (!already) {
+                                sel.value = opt.value;
+                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                            }
+                            return { label: opt.textContent || opt.value, changed: !already };
                         }
                     }
                 }
@@ -419,10 +560,143 @@ def set_shipping_date(pg, ship_date: str | None) -> str | None:
         }""",
         [mon_abbr, day_num, year_str],
     )
-    return chosen
+    if isinstance(chosen, dict):
+        return chosen.get("label"), bool(chosen.get("changed"))
+    return None, False
+
+
+def find_order_page_label_handles(pg) -> dict:
+    """Inspect current DOM for Shopify's Polaris reprint/label buttons and ShippingLabel GIDs."""
+    try:
+        return pg.evaluate(
+            """() => {
+                const labelGids = [];
+                let printBtnId = null;
+                function walk(root) {
+                    for (const el of root.querySelectorAll('[id]')) {
+                        const id = el.id || '';
+                        const m = id.match(/gid:\\/\\/shopify\\/ShippingLabel\\/(\\d+)/);
+                        if (m && !labelGids.includes(m[0])) labelGids.push(m[0]);
+                        if (!printBtnId && (id.startsWith('PRINT_SHIPPING_LABEL-') || id.startsWith('shippingLabel-gid://shopify/ShippingLabel/'))) {
+                            printBtnId = id;
+                        }
+                    }
+                    for (const el of root.querySelectorAll('*')) {
+                        if (el.shadowRoot) walk(el.shadowRoot);
+                    }
+                }
+                walk(document);
+                return { labelGids, printBtnId };
+            }"""
+        )
+    except Exception:
+        return {"labelGids": [], "printBtnId": None}
+
+
+def click_print_button_by_id(pg, btn_id: str) -> bool:
+    if not btn_id:
+        return False
+    try:
+        return bool(
+            pg.evaluate(
+                """(targetId) => {
+                    function walk(root) {
+                        const direct = root.getElementById ? root.getElementById(targetId) : null;
+                        if (direct) { direct.click(); return true; }
+                        for (const el of root.querySelectorAll('[id]')) {
+                            if (el.id === targetId) { el.click(); return true; }
+                        }
+                        for (const el of root.querySelectorAll('*')) {
+                            if (el.shadowRoot && walk(el.shadowRoot)) return true;
+                        }
+                        return false;
+                    }
+                    return walk(document);
+                }""",
+                btn_id,
+            )
+        )
+    except Exception:
+        return False
+
+
+def retrieve_pdf_after_purchase(
+    ctx,
+    pg,
+    oid: str,
+    doc_urls: list[str],
+    post_buy_label_gids: list[str],
+    csrf_seen: list[str],
+) -> tuple[str | None, str | None]:
+    """Retrieve real %PDF- bytes (4x6 thermal label) via 3 fast fallback tiers.
+    Returns (pdf_base64, label_url)."""
+    # Tier 1: Already intercepted a ShippingLabelsDocumentCreate URL
+    if doc_urls:
+        raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
+        if raw:
+            return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
+
+    # Tier 2: Pure-HTTP ShippingLabelsDocumentCreate if we already captured the purchased ShippingLabel GID
+    cookies = ctx.cookies()
+    csrf = csrf_seen[-1] if csrf_seen else ""
+    if post_buy_label_gids and csrf:
+        for gid in reversed(post_buy_label_gids):
+            pdf_url, raw = create_label_pdf_http(gid, cookies, csrf)
+            if raw:
+                return base64.b64encode(raw).decode("ascii"), pdf_url
+
+    # Tier 3: Ensure we're on the order page, read the real ShippingLabel GID / Reprint button,
+    # try pure-HTTP first (1.2s), and fall back to JS-clicking the Polaris Reprint button
+    # (which triggers Shopify's own ShippingLabelsDocumentCreate and self-heals any rotated hash).
+    order_url = f"https://admin.shopify.com/store/{STORE}/orders/{oid}"
+    if f"/orders/{oid}" not in pg.url:
+        try:
+            pg.goto(order_url, wait_until="domcontentloaded", timeout=25000)
+        except Exception:
+            pass
+
+    handles = {"labelGids": [], "printBtnId": None}
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        if doc_urls:
+            raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
+            if raw:
+                return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
+        handles = find_order_page_label_handles(pg)
+        if handles.get("labelGids") or handles.get("printBtnId"):
+            break
+        time.sleep(0.25)
+
+    # Try pure-HTTP with the DOM-discovered ShippingLabel GID first (re-read cookies after page load)
+    cookies = ctx.cookies()
+    csrf = csrf_seen[-1] if csrf_seen else csrf
+    for gid in reversed(handles.get("labelGids") or []):
+        if gid in post_buy_label_gids:
+            continue
+        pdf_url, raw = create_label_pdf_http(gid, cookies, csrf)
+        if raw:
+            return base64.b64encode(raw).decode("ascii"), pdf_url
+
+    # Finally, JS-click the Reprint button inside the authenticated Shopify page
+    btn_id = handles.get("printBtnId")
+    if btn_id:
+        before_cnt = len(doc_urls)
+        if click_print_button_by_id(pg, btn_id):
+            wait_end = time.time() + 8.0
+            while time.time() < wait_end and len(doc_urls) == before_cnt:
+                time.sleep(0.2)
+            if len(doc_urls) > before_cnt:
+                raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
+                if raw:
+                    return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
+
+    return None, (doc_urls[-1] if doc_urls else None)
 
 
 def buy_via_admin(job: dict) -> dict:
+    t_start = time.time()
+    timing_ms: dict[str, int] = {}
+
     order_number = job["orderNumber"]
     oid = job["shopifyOrderId"]
     carrier = job.get("carrier") or ""
@@ -436,15 +710,27 @@ def buy_via_admin(job: dict) -> dict:
 
     latest_rates: list[dict] = []
     rate_seq = [0]
-    pdf_urls: list[str] = []
+    doc_urls: list[str] = []
+    post_buy_label_gids: list[str] = []
+    csrf_seen: list[str] = []
+    buy_clicked = [False]
 
     with sync_playwright() as p:
         ctx = launch_ctx(p)
+        t_launch = time.time()
+        timing_ms["launch"] = int((t_launch - t_start) * 1000)
         pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+        def on_req(req):
+            h = req.headers
+            if h.get("x-csrf-token"):
+                csrf_seen.append(h["x-csrf-token"])
+            if is_doc_create_op_url(req.url):
+                save_doc_create_url(req.url)
 
         def on_res(res):
             u = res.url
-            if "FetchShippingRates" in u:
+            if "FetchShippingRates" in u and "/api/operations/" in u:
                 try:
                     j = res.json()
                     groups = (j.get("data") or {}).get("shippingRates") or []
@@ -454,31 +740,54 @@ def buy_via_admin(job: dict) -> dict:
                         rate_seq[0] += 1
                 except Exception:
                     pass
-            elif ".pdf" in u.lower() or "shipping_labels" in u.lower() and "pdf" in (res.headers.get("content-type") or "").lower():
-                pdf_urls.append(u)
+                return
+            if is_doc_create_op_url(u):
+                save_doc_create_url(u)
+                try:
+                    j = res.json()
+                    pdf_u = ((j.get("data") or {}).get("shippingLabelsDocumentCreate") or {}).get("url")
+                    if pdf_u:
+                        doc_urls.append(pdf_u)
+                except Exception:
+                    pass
+                return
+            if buy_clicked[0] and "admin.shopify.com/api/operations/" in u:
+                ct = (res.headers.get("content-type") or "").lower()
+                if "json" in ct:
+                    try:
+                        txt = res.text()
+                        for gid in re.findall(r"gid://shopify/ShippingLabel/\d+", txt):
+                            if gid not in post_buy_label_gids:
+                                post_buy_label_gids.append(gid)
+                    except Exception:
+                        pass
+            elif ".pdf" in u.lower() and "storage.googleapis.com" in u.lower():
+                if u not in doc_urls:
+                    doc_urls.append(u)
 
-        pg.on("response", on_res)
+        def attach(target_pg):
+            target_pg.on("request", on_req)
+            target_pg.on("response", on_res)
+
+        ctx.on("page", attach)
+        attach(pg)
+
         pg.goto(f"https://admin.shopify.com/store/{STORE}/orders/{oid}", wait_until="domcontentloaded", timeout=45000)
-        for _ in range(12):
-            time.sleep(1.5)
-            if "admin.shopify.com/store" in pg.url and "moment" not in pg.title().lower():
-                break
-        if "admin.shopify.com/store" not in pg.url:
-            ctx.close()
-            return {
-                "_httpStatus": 422,
-                "ok": False,
-                "bought": False,
-                "code": "SESSION_EXPIRED",
-                "error": "Shopify admin session expired — refresh session before buying.",
-            }
 
         create_btn = pg.locator("main").get_by_text("Create shipping label", exact=False).first
         try:
-            create_btn.wait_for(state="visible", timeout=20000)
-            create_btn.click(timeout=15000)
+            create_btn.wait_for(state="visible", timeout=25000)
         except Exception as e:
+            in_admin = "admin.shopify.com/store" in pg.url
             ctx.close()
+            if not in_admin:
+                return {
+                    "_httpStatus": 422,
+                    "ok": False,
+                    "bought": False,
+                    "code": "SESSION_EXPIRED",
+                    "error": "Shopify admin session expired — refresh session before buying.",
+                }
             return {
                 "_httpStatus": 422,
                 "ok": False,
@@ -487,21 +796,51 @@ def buy_via_admin(job: dict) -> dict:
                 "error": f"Could not open Create shipping label page: {e}",
             }
 
-        # Wait for initial rates
-        for _ in range(25):
-            time.sleep(1)
-            if rate_seq[0] > 0:
-                break
+        t_order = time.time()
+        timing_ms["orderPage"] = int((t_order - t_launch) * 1000)
+
+        try:
+            create_btn.click(timeout=15000)
+        except Exception as e:
+            ctx.close()
+            return {
+                "_httpStatus": 422,
+                "ok": False,
+                "bought": False,
+                "code": "UI_ERROR",
+                "error": f"Could not click Create shipping label: {e}",
+            }
+
+        # Wait for the label form ("Select a package" button) to become visible (~2s),
+        # instead of blocking up to 25s for an initial FetchShippingRates that never fires
+        # on orders with no default package selected yet.
+        try:
+            pg.locator('button[aria-label="Select a package"]').first.wait_for(
+                state="visible", timeout=15000
+            )
+        except Exception:
+            pass
+        # Allow any in-flight initial FetchShippingRates up to 1.5s to land before editing.
+        init_deadline = time.time() + 1.5
+        while time.time() < init_deadline and rate_seq[0] == 0:
+            time.sleep(0.15)
+        t_rates = time.time()
+        timing_ms["labelForm"] = int((t_rates - t_order) * 1000)
 
         seq_before = rate_seq[0]
         pkg_info = set_custom_package_and_weight(pg, pkg)
-        date_applied = set_shipping_date(pg, ship_date)
-        # Wait briefly for Shopify to re-fetch rates after weight/box/date change
-        for _ in range(12):
-            time.sleep(1)
+        date_applied, date_changed = set_shipping_date(pg, ship_date)
+        needs_requote = bool(pkg_info.get("changed")) or date_changed or rate_seq[0] == 0
+
+        # Only wait for Shopify to fetch rates when box/weight/date changed or no rates arrived yet.
+        if needs_requote:
+            rq_deadline = time.time() + 12.0
+            while time.time() < rq_deadline and rate_seq[0] == seq_before:
+                time.sleep(0.15)
             if rate_seq[0] > seq_before:
-                time.sleep(1.5)
-                break
+                time.sleep(0.35)
+        t_requote = time.time()
+        timing_ms["requote"] = int((t_requote - t_rates) * 1000)
 
         matched = match_rate_in_list(latest_rates, carrier_code, service_code, carrier, service)
         if not matched:
@@ -528,14 +867,13 @@ def buy_via_admin(job: dict) -> dict:
                 "error": f"Live Shopify price for {matched_carrier} {matched_service} is ${live_price:.2f}, above expected ${float(expected_price):.2f} — label NOT bought.",
             }
 
-        # Select the matching rate in the Shopify UI
+        # Select the matching rate in the Shopify UI and wait briefly for summary total to reflect price
         selected_ui = False
         try:
             rate_loc = pg.locator("main").get_by_text(matched_service, exact=False).first
             if rate_loc.count() > 0:
                 rate_loc.scroll_into_view_if_needed(timeout=5000)
                 rate_loc.click(timeout=10000)
-                time.sleep(1.5)
                 selected_ui = True
         except Exception:
             selected_ui = False
@@ -550,11 +888,25 @@ def buy_via_admin(job: dict) -> dict:
                 "error": f"Could not select '{matched_service}' in Shopify label UI — label NOT bought.",
             }
 
-        summary_txt = pg.locator("main").inner_text(timeout=5000)[:400].replace("\n", " | ")
         price_str = f"${live_price:.2f}"
-        price_confirmed_in_summary = price_str in summary_txt
+        summary_txt = ""
+        price_confirmed_in_summary = False
+        sum_deadline = time.time() + 4.0
+        while time.time() < sum_deadline:
+            try:
+                summary_txt = pg.locator("main").inner_text(timeout=3000)[:500].replace("\n", " | ")
+                if price_str in summary_txt:
+                    price_confirmed_in_summary = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+
+        t_select = time.time()
+        timing_ms["select"] = int((t_select - t_requote) * 1000)
 
         if dry_run:
+            timing_ms["total"] = int((time.time() - t_start) * 1000)
             ctx.close()
             return {
                 "_httpStatus": 200,
@@ -567,7 +919,9 @@ def buy_via_admin(job: dict) -> dict:
                 "priceConfirmedInSummary": price_confirmed_in_summary,
                 "pkgInfo": pkg_info,
                 "dateApplied": date_applied,
+                "needsRequote": needs_requote,
                 "liveRatesCount": len(latest_rates),
+                "timingMs": timing_ms,
                 "summaryPreview": summary_txt[:220],
             }
 
@@ -592,57 +946,49 @@ def buy_via_admin(job: dict) -> dict:
                 "code": "BUY_BUTTON_MISSING",
                 "error": "Buy shipping label button not found — label NOT bought.",
             }
+        buy_clicked[0] = True
         buy_btn.click(timeout=15000)
 
-        # Wait up to 45s for fulfillment tracking to appear via official Shopify Admin API.
+        # Wait up to 45s for fulfillment tracking to appear via official Shopify Admin API
+        # (fast 0.7s polling with cached OAuth token).
         tracking = None
         tracking_url = None
-        for _ in range(18):
-            time.sleep(2.5)
-            d = shopify_gql(
-                'query($q: String!) { orders(first: 1, query: $q) { nodes { fulfillments(first: 10) { trackingInfo { number url company } } } } }',
-                {"q": f"name:#{order_number}"},
-            )
-            nodes = (d.get("orders") or {}).get("nodes") or []
-            if nodes:
-                for f in nodes[0].get("fulfillments") or []:
-                    for ti in f.get("trackingInfo") or []:
-                        if ti.get("number"):
-                            tracking = ti["number"]
-                            tracking_url = ti.get("url")
-                            break
-            if tracking:
-                break
-
-        # Best-effort PDF download from captured URL or Print link inside authenticated session
-        pdf_b64 = None
-        label_url = pdf_urls[-1] if pdf_urls else None
-        if not label_url:
+        poll_deadline = time.time() + 45.0
+        time.sleep(0.8)
+        while time.time() < poll_deadline:
             try:
-                href = pg.evaluate(
-                    """() => {
-                        for (const a of document.querySelectorAll('a[href]')) {
-                            if (/label|pdf|print/i.test(a.href) || /print.*label/i.test(a.innerText || '')) {
-                                return a.href;
-                            }
-                        }
-                        return null;
-                    }"""
+                d = shopify_gql(
+                    'query($q: String!) { orders(first: 1, query: $q) { nodes { fulfillments(first: 10) { trackingInfo { number url company } } } } }',
+                    {"q": f"name:#{order_number}"},
                 )
-                if href:
-                    label_url = href
+                nodes = (d.get("orders") or {}).get("nodes") or []
+                if nodes:
+                    for f in nodes[0].get("fulfillments") or []:
+                        for ti in f.get("trackingInfo") or []:
+                            if ti.get("number"):
+                                tracking = ti["number"]
+                                tracking_url = ti.get("url")
+                                break
+                if tracking:
+                    break
             except Exception:
                 pass
-        if label_url:
-            try:
-                resp = ctx.request.get(label_url, timeout=25000)
-                if resp.ok:
-                    raw = resp.body()
-                    if raw[:5] == b"%PDF-":
-                        pdf_b64 = base64.b64encode(raw).decode("ascii")
-            except Exception:
-                pass
+            time.sleep(0.7)
 
+        t_track = time.time()
+        timing_ms["buyAndTrack"] = int((t_track - t_select) * 1000)
+
+        # Retrieve the real 4x6 thermal %PDF- bytes via ShippingLabelsDocumentCreate
+        pdf_b64 = None
+        label_url = None
+        if tracking:
+            pdf_b64, label_url = retrieve_pdf_after_purchase(
+                ctx, pg, oid, doc_urls, post_buy_label_gids, csrf_seen
+            )
+
+        t_pdf = time.time()
+        timing_ms["pdf"] = int((t_pdf - t_track) * 1000)
+        timing_ms["total"] = int((t_pdf - t_start) * 1000)
         ctx.close()
 
         if not tracking:
@@ -651,6 +997,7 @@ def buy_via_admin(job: dict) -> dict:
                 "ok": False,
                 "bought": "unknown",
                 "code": "OUTCOME_UNKNOWN",
+                "timingMs": timing_ms,
                 "error": "Buy button clicked but tracking did not appear within 45s — check Shopify before retrying.",
             }
 
@@ -665,7 +1012,67 @@ def buy_via_admin(job: dict) -> dict:
             "price": live_price,
             "pdfBase64": pdf_b64,
             "labelUrl": label_url,
+            "timingMs": timing_ms,
         }
+
+
+def fetch_existing_pdf(order_number: str) -> dict:
+    """Read-only helper to verify real %PDF- retrieval on an already-bought order."""
+    t0 = time.time()
+    order = find_order_by_number(order_number)
+    if not order:
+        return {"ok": False, "error": f"Order #{order_number} not found"}
+    oid = str(order["legacyResourceId"])
+    tracking = next(
+        (
+            ti["number"]
+            for f in (order.get("fulfillments") or [])
+            for ti in (f.get("trackingInfo") or [])
+            if ti.get("number")
+        ),
+        None,
+    )
+    doc_urls: list[str] = []
+    csrf_seen: list[str] = []
+    with sync_playwright() as p:
+        ctx = launch_ctx(p)
+        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+        def on_req(req):
+            if req.headers.get("x-csrf-token"):
+                csrf_seen.append(req.headers["x-csrf-token"])
+            if is_doc_create_op_url(req.url):
+                save_doc_create_url(req.url)
+
+        def on_res(res):
+            if is_doc_create_op_url(res.url):
+                save_doc_create_url(res.url)
+                try:
+                    j = res.json()
+                    pdf_u = ((j.get("data") or {}).get("shippingLabelsDocumentCreate") or {}).get("url")
+                    if pdf_u:
+                        doc_urls.append(pdf_u)
+                except Exception:
+                    pass
+
+        ctx.on("page", lambda np: (np.on("request", on_req), np.on("response", on_res)))
+        pg.on("request", on_req)
+        pg.on("response", on_res)
+
+        pdf_b64, label_url = retrieve_pdf_after_purchase(ctx, pg, oid, doc_urls, [], csrf_seen)
+        ctx.close()
+
+    raw_len = len(base64.b64decode(pdf_b64)) if pdf_b64 else 0
+    return {
+        "ok": bool(pdf_b64),
+        "orderNumber": f"#{str(order_number).lstrip('#')}",
+        "shopifyOrderId": oid,
+        "tracking": tracking,
+        "hasPdf": bool(pdf_b64),
+        "pdfBytes": raw_len,
+        "hasLabelUrl": bool(label_url),
+        "elapsedMs": int((time.time() - t0) * 1000),
+    }
 
 
 def main() -> None:
@@ -678,7 +1085,15 @@ def main() -> None:
         res = buy_via_admin(job)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0 if res.get("ok") else 1)
-    print("Usage: nan_admin_buy.py --refresh-session | --buy-json", file=sys.stderr)
+    if "--fetch-pdf" in sys.argv:
+        idx = sys.argv.index("--fetch-pdf")
+        if idx + 1 >= len(sys.argv):
+            print("Missing order number for --fetch-pdf", file=sys.stderr)
+            sys.exit(2)
+        res = fetch_existing_pdf(sys.argv[idx + 1])
+        print(json.dumps(res, ensure_ascii=False), flush=True)
+        sys.exit(0 if res.get("ok") else 1)
+    print("Usage: nan_admin_buy.py --refresh-session | --buy-json | --fetch-pdf <orderNumber>", file=sys.stderr)
     sys.exit(2)
 
 

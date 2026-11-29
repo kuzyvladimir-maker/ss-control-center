@@ -259,6 +259,8 @@ export async function waitNanPurchase(
   timeoutMs = 45_000,
 ): Promise<NanPurchaseResult> {
   const until = Date.now() + timeoutMs;
+  const delays = [500, 1_000, 1_500, 2_000];
+  let attempt = 0;
   let last: NanPurchaseResult | null = null;
   while (Date.now() < until) {
     try {
@@ -268,7 +270,9 @@ export async function waitNanPurchase(
       // A failed READ is safe to repeat — the purchase itself is not re-sent.
       console.warn("[nan-buy] result poll failed:", e instanceof Error ? e.message : e);
     }
-    await new Promise((r) => setTimeout(r, 2_000));
+    const waitMs = delays[Math.min(attempt, delays.length - 1)];
+    attempt += 1;
+    await new Promise((r) => setTimeout(r, waitMs));
   }
   return last ?? { status: "PENDING_PURCHASE", errors: [], labels: [] };
 }

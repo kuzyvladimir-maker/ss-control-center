@@ -454,6 +454,13 @@ interface BuyReportSuccess {
   driveFileId?: string | null;
   labelDate?: string | null;
   physicalShipDate?: string | null;
+  // Receipt fields for buys that don't go through the Veeqo plan (NAN via
+  // Shopify): the parcel actually bought and its arrival estimate.
+  pkgLabel?: string | null;
+  etaLabel?: string | null;
+  /** Where the label was bought — shapes the "re-download from …" hint.
+   *  Absent means Veeqo. */
+  sourceChannel?: "shopify" | "walmart" | "veeqo";
 }
 interface BuyReportError {
   orderNumber: string;
@@ -3096,6 +3103,7 @@ export default function ShippingLabelsPage() {
               price: null,
               pdfBase64: j.pdfBase64 ?? null,
               driveFileId: j.driveFileId ?? null,
+              sourceChannel: "walmart",
             };
             bought.push(success);
             // Printing is deferred to a single merge-and-open step after
@@ -3466,6 +3474,14 @@ export default function ShippingLabelsPage() {
             destCountry: snap.dest?.country ?? undefined,
             product: o.items[0]?.productTitle,
             qty: o.items.reduce((n, i) => n + (i.quantity || 0), 0) || 1,
+            // Every order line, so the server can name the label PDF after
+            // the whole order rather than its first line only.
+            items: o.items.map((i) => ({
+              productTitle: i.productTitle,
+              sku: i.sku,
+              quantity: i.quantity || 1,
+            })),
+            etaText: rate.eta || undefined,
           }),
         });
         const j = await res.json().catch(() => ({}));
@@ -3492,6 +3508,12 @@ export default function ShippingLabelsPage() {
           price: j.price ?? rate.price,
           pdfBase64: j.pdfBase64 ?? null,
           driveFileId: j.driveFileId ?? null,
+          labelDate: todayNY(),
+          physicalShipDate:
+            j.shipDate ?? shipDateByOrder[o.orderId] ?? shipDateGlobal,
+          pkgLabel: `${snap.pkg.l}×${snap.pkg.w}×${snap.pkg.h} in · ${snap.pkg.weight_lb} lb`,
+          etaLabel: j.edd ? fmtDate(j.edd) : rate.eta || null,
+          sourceChannel: "shopify",
         };
         setBuyReport({ scope: "single", total: 1, bought: [success], errors: [] });
         setBuyMsg(`Bought ${o.orderNumber} (Shopify)`);
@@ -3566,6 +3588,7 @@ export default function ShippingLabelsPage() {
           price: null,
           pdfBase64: j.pdfBase64 ?? null,
           driveFileId: j.driveFileId ?? null,
+          sourceChannel: "walmart",
         };
         setBuyReport({
           scope: "single",
@@ -3760,6 +3783,30 @@ export default function ShippingLabelsPage() {
           : undefined
       }
       onPickNanRate={() => setNanPicker(o)}
+      onNanRefresh={() => {
+        const snap = rateSnapshots[normOrderNumber(o.orderNumber)];
+        const p = snap?.pkg as
+          | { l?: number; w?: number; h?: number; weight_lb?: number }
+          | null
+          | undefined;
+        const pkg =
+          p &&
+          typeof p.l === "number" &&
+          typeof p.w === "number" &&
+          typeof p.h === "number" &&
+          typeof p.weight_lb === "number" &&
+          p.l > 0 &&
+          p.w > 0 &&
+          p.h > 0 &&
+          p.weight_lb > 0
+            ? { l: p.l, w: p.w, h: p.h, weight_lb: p.weight_lb }
+            : undefined;
+        void requestNanRefresh(
+          o,
+          pkg,
+          shipDateByOrder[o.orderId] ?? shipDateGlobal,
+        );
+      }}
       onSetTempClass={async (cls: string) => {
         const sku = o.items[0]?.sku;
         if (!sku) return;
@@ -3848,13 +3895,8 @@ export default function ShippingLabelsPage() {
         if (nanShopifyMode(o)) {
           const rate = nanRateFor(o.orderNumber);
           if (nanApiBuyable(rate)) {
-            if (
-              window.confirm(
-                `Buy ${rate.carrier} ${rate.service} for $${rate.price.toFixed(2)} through Shopify for ${o.orderNumber}?`,
-              )
-            ) {
-              void buyOne(o);
-            }
+            // One click buys, same as Amazon and Walmart (no confirm popup).
+            void buyOne(o);
             return;
           }
           window.open(
@@ -4735,13 +4777,41 @@ export default function ShippingLabelsPage() {
           order={editPackageModal}
           plan={planByOrderId.get(editPackageModal.orderId) ?? null}
           planLoading={planLoading}
+          nanMode={nanShopifyMode(editPackageModal)}
+          nanPkg={
+            (rateSnapshots[normOrderNumber(editPackageModal.orderNumber)]?.pkg as
+              | { l?: number; w?: number; h?: number; weight_lb?: number }
+              | null
+              | undefined) ?? null
+          }
           onClose={(refresh, saved) => {
             const ord = editPackageModal;
             setEditPackageModal(null);
-            // NAN in Shopify mode: re-quote Shopify live with the new
-            // box/weight at the order's ship date. Shopify is the only rate
-            // source for these orders, so the Veeqo re-quote is skipped.
+            // NAN in Shopify mode: show the newly saved box/weight immediately
+            // on the card and re-quote Shopify live at the order's ship date.
             if (refresh && saved && nanShopifyMode(ord)) {
+              const num = normOrderNumber(ord.orderNumber);
+              const nextPkg = {
+                l: saved.length,
+                w: saved.width,
+                h: saved.height,
+                in: true,
+                weight_lb: saved.weight,
+              };
+              setRateSnapshots((prev) => ({
+                ...prev,
+                [num]: {
+                  ...(prev[num] ?? {
+                    orderNumber: num,
+                    shopifyOrderId: null,
+                    capturedAt: null,
+                    dest: null,
+                    pkg: null,
+                    rates: [],
+                  }),
+                  pkg: nextPkg,
+                },
+              }));
               void requestNanRefresh(
                 ord,
                 {
@@ -5868,6 +5938,7 @@ function OrderRow({
   nanSnapshot,
   nanShopifyUrl,
   onPickNanRate,
+  onNanRefresh,
   onPacking,
   onSku,
   onEditPackage,
@@ -5931,6 +6002,7 @@ function OrderRow({
   /** Shopify admin link for this NAN order — escape hatch next to Buy label. */
   nanShopifyUrl?: string;
   onPickNanRate: () => void;
+  onNanRefresh: () => void;
   onPacking: () => void;
   onSku: () => void;
   onEditPackage: () => void;
@@ -6637,31 +6709,46 @@ function OrderRow({
               <Pencil size={9} className="text-ink-3" />
             </div>
             <div className="mt-0.5 truncate font-semibold tabular text-ink">
-              {isRequoting ? (
-                <span className="inline-flex items-center gap-1 text-ink-3">
-                  <Loader2 size={12} className="animate-spin" />
-                  <span className="text-[length:var(--ship-badge)] font-normal">updating…</span>
-                </span>
-              ) : plan?.weight != null ? (
-                `${plan.weight} lbs`
-              ) : planLoading ? (
-                "loading…"
-              ) : isReady ? (
-                // No saved weight/dims for this SKU. The cell is clickable —
-                // make the dash an explicit call to action instead of a bare
-                // "—" that looks like missing data with nothing to do.
-                <span className="text-[length:var(--ship-meta)] font-medium text-warn-strong">
-                  Set weight/size
-                </span>
-              ) : (
-                "—"
-              )}
+              {(() => {
+                const displayWeight = nanMode
+                  ? (nanPkg?.weight_lb ?? plan?.weight ?? null)
+                  : (plan?.weight ?? null);
+                if (isRequoting) {
+                  return (
+                    <span className="inline-flex items-center gap-1 text-ink-3">
+                      <Loader2 size={12} className="animate-spin" />
+                      <span className="text-[length:var(--ship-badge)] font-normal">updating…</span>
+                    </span>
+                  );
+                }
+                if (displayWeight != null) return `${displayWeight} lbs`;
+                if (!nanMode && planLoading) return "loading…";
+                if (isReady) {
+                  // No saved weight/dims for this SKU. The cell is clickable —
+                  // make the dash an explicit call to action instead of a bare
+                  // "—" that looks like missing data with nothing to do.
+                  return (
+                    <span className="text-[length:var(--ship-meta)] font-medium text-warn-strong">
+                      Set weight/size
+                    </span>
+                  );
+                }
+                return "—";
+              })()}
             </div>
-            {!isRequoting && plan?.boxSize && (
-              <div className="truncate text-[length:var(--ship-sub)] text-ink-3">
-                {plan.boxSize}
-              </div>
-            )}
+            {(() => {
+              const displayBox = nanMode
+                ? nanPkg?.l && nanPkg?.w && nanPkg?.h
+                  ? `${nanPkg.l}×${nanPkg.w}×${nanPkg.h}`
+                  : (plan?.boxSize ?? null)
+                : (plan?.boxSize ?? null);
+              if (isRequoting || !displayBox) return null;
+              return (
+                <div className="truncate text-[length:var(--ship-sub)] text-ink-3">
+                  {displayBox}
+                </div>
+              );
+            })()}
           </button>
         )}
         {(isReady || isBought) && !inGroup && (
@@ -7022,8 +7109,23 @@ function OrderRow({
                 Buy failed — {buyError}
               </span>
             ) : nanBuyBlock ? (
-              <span className="rounded bg-warn-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-warn-strong">
-                {nanBuyBlock}
+              <span className="inline-flex flex-wrap items-center gap-2 rounded bg-warn-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-warn-strong">
+                <span>{nanBuyBlock}</span>
+                <button
+                  type="button"
+                  disabled={isRequoting}
+                  onClick={onNanRefresh}
+                  className="inline-flex items-center gap-1 rounded border border-warn-strong/40 bg-surface px-2 py-0.5 text-[length:var(--ship-badge)] font-medium text-ink hover:bg-bg-elev disabled:opacity-50"
+                >
+                  {isRequoting ? (
+                    <>
+                      <Loader2 size={11} className="animate-spin" />
+                      Refreshing…
+                    </>
+                  ) : (
+                    "Refresh rates"
+                  )}
+                </button>
               </span>
             ) : (
               // Everything the Shopify label page asks for, so nothing has to
@@ -8617,12 +8719,29 @@ function BuyReportDialog({
                 const destination = [order?.customerName, order?.shipToState]
                   .filter(Boolean)
                   .join(" · ");
-                const parcel = [
+                // A Shopify buy used the Shopify parcel and rate, so its own
+                // receipt wins over any Veeqo plan row for the same order.
+                const shopifyBuy = b.sourceChannel === "shopify";
+                const planParcel = [
                   plan?.boxSize,
                   plan?.weight != null ? `${plan.weight} lb` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ");
+                const parcel =
+                  !shopifyBuy && plan?.boxSize
+                    ? planParcel
+                    : (b.pkgLabel ?? planParcel);
+                const arrives =
+                  !shopifyBuy && plan?.edd
+                    ? fmtDate(plan.edd)
+                    : (b.etaLabel ?? "—");
+                const labelSource =
+                  b.sourceChannel === "shopify"
+                    ? "Shopify"
+                    : b.sourceChannel === "walmart"
+                      ? "Walmart"
+                      : "Veeqo";
                 return (
                   <div
                     key={b.itemId}
@@ -8690,7 +8809,7 @@ function BuyReportDialog({
                           />
                           <ReceiptField
                             label="Arrives (EDD)"
-                            value={plan?.edd ? fmtDate(plan.edd) : "—"}
+                            value={arrives}
                             big
                           />
                         </div>
@@ -8728,9 +8847,25 @@ function BuyReportDialog({
                             {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
                           </a>
                         ) : (
-                          <span className="text-warn-strong">
-                            ⚠ PDF not saved locally — re-download from Veeqo
-                          </span>
+                          <>
+                            <span className="text-warn-strong">
+                              ⚠ PDF not saved locally — re-download from{" "}
+                              {labelSource}
+                            </span>
+                            {/* The Drive upload can fail while the PDF bytes
+                                still came back — print from those right away. */}
+                            {b.pdfBase64 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openPdfInTab(base64ToBytes(b.pdfBase64!))
+                                }
+                                className="text-info underline"
+                              >
+                                {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
+                              </button>
+                            )}
+                          </>
                         )}
                         <span>
                           PDF:{" "}
@@ -8814,6 +8949,8 @@ function EditPackageDialog({
   order,
   plan,
   planLoading,
+  nanMode,
+  nanPkg,
   onClose,
 }: {
   order: DashboardOrder;
@@ -8821,6 +8958,8 @@ function EditPackageDialog({
   /** The page is still fetching rates. Distinguishes "values are on their way"
    *  from "this order genuinely has no package on file". */
   planLoading: boolean;
+  nanMode?: boolean;
+  nanPkg?: { l?: number; w?: number; h?: number; weight_lb?: number } | null;
   /** `saved` carries the box+weight that was just written, so the row can show
    *  it immediately and the re-quote can quote against exactly those values. */
   onClose: (refresh: boolean, saved?: SavedPackage | null) => void;
@@ -8831,10 +8970,8 @@ function EditPackageDialog({
   const sku = order.items[0]?.sku ?? "";
   const firstQty = order.items.reduce((s, i) => s + i.quantity, 0);
 
-  // Pre-fill with the current plan values when present, otherwise blank.
-  // Box size on the plan comes back as e.g. "13x13x15" or as a preset
-  // label ("M"). For multi-item we use the preset dropdown; for single-
-  // item we parse the dims so the operator sees the actual numbers.
+  // Pre-fill with the current NAN snapshot package (in Shopify mode) or the
+  // current Veeqo plan values when present, otherwise blank.
   const parseBox = (s: string | null | undefined) => {
     if (!s) return { l: "", w: "", h: "" };
     const m = s.match(/^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/i);
@@ -8845,21 +8982,30 @@ function EditPackageDialog({
     return { l: "", w: "", h: "" };
   };
 
-  const initialBox = parseBox(plan?.boxSize);
+  const nanSeedBox =
+    nanMode && nanPkg?.l && nanPkg?.w && nanPkg?.h
+      ? { l: String(nanPkg.l), w: String(nanPkg.w), h: String(nanPkg.h) }
+      : null;
+  const initialBox = nanSeedBox ?? parseBox(plan?.boxSize);
   // boxLabel: preset name from the dropdown ("M", "12x12x6") OR "custom"
   // when the operator wants to enter any dimensions by hand. We seed it
   // from the saved label when it matches a preset, otherwise default to
   // "custom" so the L/W/H fields stay free-edit.
-  const initialIsPreset = BOX_PRESETS.some((p) => p.label === plan?.boxSize);
+  const initialIsPreset =
+    !nanSeedBox && BOX_PRESETS.some((p) => p.label === plan?.boxSize);
   const [boxLabel, setBoxLabel] = useState<string>(
     initialIsPreset ? (plan?.boxSize as string) : "custom",
   );
   const [length, setLength] = useState(initialBox.l);
   const [width, setWidth] = useState(initialBox.w);
   const [height, setHeight] = useState(initialBox.h);
-  const [weight, setWeight] = useState(
-    plan?.weight != null ? String(plan.weight) : "",
-  );
+  const initialWeight =
+    nanMode && nanPkg?.weight_lb != null
+      ? String(nanPkg.weight_lb)
+      : plan?.weight != null
+        ? String(plan.weight)
+        : "";
+  const [weight, setWeight] = useState(initialWeight);
   // Weight unit toggle (lbs/oz). Always defaults to lbs since stored
   // weights in PackingProfile/SkuShippingData are lbs — switching to oz
   // changes only the label, never the displayed number (see WeightInput).
@@ -8930,91 +9076,85 @@ function EditPackageDialog({
       // packaging to Veeqo's /allocations/{id}/allocation_package so
       // the next rate quote uses the updated size — otherwise Veeqo
       // would keep returning rates against its own cached packaging.
-      const allocationId = plan?.allocationId ?? undefined;
+      // NAN Health in Shopify mode rate-shops via Shopify, never Veeqo.
+      const allocationId = nanMode ? undefined : (plan?.allocationId ?? undefined);
 
-      let body: Record<string, unknown>;
+      let body: Record<string, unknown> | null = null;
       if (isMulti) {
         if (!order.packingSignature) {
-          throw new Error("Order missing packing signature");
+          if (!nanMode) {
+            throw new Error("Order missing packing signature");
+          }
+        } else {
+          body = {
+            signature: order.packingSignature,
+            description: order.items
+              .map((i) => `${i.productTitle} × ${i.quantity}`)
+              .join(" + "),
+            itemCount: order.items.length,
+            totalQty: firstQty,
+            boxSize: boxSizeStr,
+            length: L,
+            width: W,
+            height: H,
+            weight: w,
+            allocationId,
+            channel: order.channel ?? undefined,
+            isWalmart: !!order.isWalmart,
+            skipVeeqo: !!nanMode,
+          };
         }
+      } else if (!sku) {
+        if (!allocationId) {
+          if (!nanMode) {
+            throw new Error(
+              "Order has no SKU and no Veeqo allocation — can't save packaging anywhere.",
+            );
+          }
+        } else {
+          body = {
+            length: L,
+            width: W,
+            height: H,
+            weight: w,
+            allocationId,
+            channel: order.channel ?? undefined,
+            isWalmart: !!order.isWalmart,
+            skipVeeqo: !!nanMode,
+          };
+        }
+      } else {
         body = {
-          signature: order.packingSignature,
-          description: order.items
-            .map((i) => `${i.productTitle} × ${i.quantity}`)
-            .join(" + "),
-          itemCount: order.items.length,
-          totalQty: firstQty,
-          boxSize: boxSizeStr,
+          sku,
           length: L,
           width: W,
           height: H,
           weight: w,
           allocationId,
           channel: order.channel ?? undefined,
-          // Explicit flag beats guessing from the channel NAME: a Walmart
-          // order has no Veeqo package to push, and mis-detecting it made the
-          // API attempt a Veeqo PUT that could fail and block the save.
           isWalmart: !!order.isWalmart,
+          skipVeeqo: !!nanMode,
         };
-      } else {
-        // No SKU? Push the package dims straight to Veeqo's allocation
-        // (no local DB save — SkuShippingData is keyed by SKU). Common
-        // for eBay listings: Veeqo shows "SKU: -" so we can't write a
-        // SkuShippingData row, but we CAN update the allocation_package
-        // so Veeqo's next rate quote uses these dims. Requires the order
-        // to have an allocation we can target.
-        if (!sku) {
-          if (!allocationId) {
-            throw new Error(
-              "Order has no SKU and no Veeqo allocation — can't save packaging anywhere.",
-            );
-          }
-          body = {
-            length: L,
-            width: W,
-            height: H,
-            weight: w,
-            allocationId,
-            channel: order.channel ?? undefined,
-            isWalmart: !!order.isWalmart,
-          };
-        } else {
-          body = {
-            sku,
-            length: L,
-            width: W,
-            height: H,
-            weight: w,
-            allocationId,
-            channel: order.channel ?? undefined,
-            isWalmart: !!order.isWalmart,
-          };
+      }
+      if (body) {
+        const r = await fetch("/api/shipping/edit-package", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!r.ok) {
+          const j = await r.json().catch(() => ({}));
+          throw new Error(j?.error || `HTTP ${r.status}`);
         }
-      }
-      const r = await fetch("/api/shipping/edit-package", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        throw new Error(j?.error || `HTTP ${r.status}`);
-      }
-      // Local DB save succeeded. Check whether the Veeqo allocation_package
-      // push also succeeded — without it, the next rate quote still comes
-      // back against the OLD packaging and the operator buys (or gets
-      // shown) a rate that won't match what Veeqo will actually charge.
-      // Keep the dialog open on Veeqo failure so the operator sees it
-      // and can decide whether to retry or fix the packaging in Veeqo
-      // directly.
-      const j = (await r.json().catch(() => ({}))) as {
-        veeqo?: { ok: boolean; reason?: string };
-      };
-      if (j.veeqo && j.veeqo.ok === false) {
-        const reason = j.veeqo.reason || "unknown reason";
-        throw new Error(
-          `Saved to our DB, but Veeqo did NOT update its packaging — rates will still be quoted against the old size/weight.\n\nVeeqo said: ${reason}\n\nFix the packaging in Veeqo directly, then click Refresh on the shipping page.`,
-        );
+        const j = (await r.json().catch(() => ({}))) as {
+          veeqo?: { ok: boolean; reason?: string };
+        };
+        if (!nanMode && j.veeqo && j.veeqo.ok === false) {
+          const reason = j.veeqo.reason || "unknown reason";
+          throw new Error(
+            `Saved to our DB, but Veeqo did NOT update its packaging — rates will still be quoted against the old size/weight.\n\nVeeqo said: ${reason}\n\nFix the packaging in Veeqo directly, then click Refresh on the shipping page.`,
+          );
+        }
       }
       onClose(true, { length: L, width: W, height: H, weight: w });
     } catch (e) {

@@ -658,6 +658,12 @@ def run_admin_buy(payload: dict) -> tuple[int, dict]:
         # Invalidate open orders cache so next check sees the order fulfilled.
         with _orders_lock:
             _orders_cache["until"] = 0.0
+    print(
+        f"[nan-bridge] buy-admin #{order_number} dryRun={dry_run} status={status} "
+        f"ok={result.get('ok')} hasPdf={bool(result.get('pdfBase64'))} "
+        f"timingMs={result.get('timingMs')}",
+        flush=True,
+    )
     return status, result
 
 
