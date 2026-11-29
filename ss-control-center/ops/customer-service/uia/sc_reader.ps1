@@ -235,7 +235,7 @@ try {
                            $ae::IsOffscreenProperty, $ae::BoundingRectangleProperty)) { $cache.Add($property) }
     $nodes = [Collections.Generic.List[object]]::new()
     $page = $null
-    for ($attempt = 0; $attempt -lt 5 -and $null -eq $page; $attempt++) {
+    for ($attempt = 0; $attempt -lt 30 -and $null -eq $page; $attempt++) {
         $renderers = @($target.FindAll($scope::Descendants, $renderer) | Where-Object {
             -not $_.Current.IsOffscreen -and $_.Current.NativeWindowHandle -ne 0
         })
@@ -256,7 +256,22 @@ try {
             }
             if ($null -ne $page) { break }
         }
-        if ($null -eq $page) { Start-Sleep -Milliseconds 350 }
+        if ($null -eq $page) {
+            # Chrome builds a page's accessibility tree on demand: a freshly opened tab exposes only
+            # the browser shell until a client asks about the web content. A hit-test into the
+            # renderer is such a request (trial 2026-11-29; first live run refused 'seller_document'
+            # on a new tab). Read-only: nothing is focused, invoked or changed.
+            foreach ($hostWindow in $renderers) {
+                try {
+                    $r = $hostWindow.Current.BoundingRectangle
+                    if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
+                        [void]$ae::FromPoint([System.Windows.Point]::new(
+                            [Math]::Floor($r.X + $r.Width / 2), [Math]::Floor($r.Y + $r.Height / 2)))
+                    }
+                } catch { }
+            }
+            Start-Sleep -Milliseconds 400
+        }
     }
     if ($null -eq $page) { Refuse 'seller_document' }
     $documentRect = $nodes[0].Rect

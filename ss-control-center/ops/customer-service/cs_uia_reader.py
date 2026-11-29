@@ -77,10 +77,16 @@ def validate(raw, request_id, mode):
     return data
 
 
-def _guarded_ps(session, code):
-    from cs_screen_worker import session_free
+def _guarded_ps(session, code, own_rdp=False):
+    from cs_screen_worker import OWNER, session_free, transport_owner
     require_live_hours()
-    session_free(session)
+    if own_rdp:
+        # The one read allowed with a connected desktop: the collector's OWN RDP transport,
+        # proven by the unit's owner. Any other active session still stops everything.
+        if transport_owner() != OWNER:
+            raise ValueError('UIA wake read needs the collector\'s own RDP transport')
+    else:
+        session_free(session)
     # Keep remote errors and output out of logs. Only known, fixed statuses may escape.
     try:
         result = session.run_ps("$ErrorActionPreference='Stop';" + LOCATION + "\n" + code)
@@ -99,7 +105,7 @@ def require_live_hours():
         raise ValueError('UIA live hours are 08:00–22:00 Eastern')
 
 
-def read(mode):
+def read(mode, own_rdp=False):
     from cs_screen_worker import STATE, winrm_session
     if mode not in ('inbox', 'thread'):
         raise ValueError('Unsupported UIA read mode')
@@ -165,9 +171,9 @@ if (Test-Path -LiteralPath $request) {{
 """
         consumed = False
         try:
-            _guarded_ps(session, start)
+            _guarded_ps(session, start, own_rdp)
             while time.monotonic() < deadline:
-                encoded = _guarded_ps(session, consume)
+                encoded = _guarded_ps(session, consume, own_rdp)
                 if not encoded:
                     continue
                 consumed = True  # Windows already removed it, including for invalid JSON.
@@ -182,15 +188,15 @@ if (Test-Path -LiteralPath $request) {{
         finally:
             if not consumed:
                 try:
-                    _guarded_ps(session, cleanup)
+                    _guarded_ps(session, cleanup, own_rdp)
                 except ValueError:
                     # An active session or lost transport forbids further operations. The
                     # request has a Windows-enforced expiry and its UUID cannot be reused.
                     pass
 
 
-def read_inbox():
-    return read('inbox')
+def read_inbox(own_rdp=False):
+    return read('inbox', own_rdp)
 
 
 def read_thread():

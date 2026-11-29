@@ -202,6 +202,7 @@ class UiaCollectorTest(unittest.TestCase):
              patch.object(w, 'hands') as self.hands, patch.object(w, 'close_own_tab', side_effect=close_tab) as self.close_tab, \
              patch.object(w, 'start_uia_rdp') as self.start_rdp, patch.object(w, 'stop_uia_rdp') as self.stop_rdp, \
              patch.object(w, 'verify_uia_screen'), patch.object(w, 'transport_owner', return_value=None), \
+             patch.object(w, 'wake_uia_page') as self.wake, \
              patch.object(reader, 'read_inbox', side_effect=inboxes), \
              patch.object(reader, 'read_thread', side_effect=thread_results) as self.read_thread, \
              patch.object(w.time, 'sleep'):
@@ -298,3 +299,23 @@ class UiaCollectorTest(unittest.TestCase):
                     self.collect(folder, inboxes, threads)
                 self.assertFalse((folder/'snapshot.json').exists())
                 self.close_tab.assert_called_once()
+
+
+class UiaWakeTest(unittest.TestCase):
+    def test_wake_read_uses_own_rdp_and_never_fails_the_cycle(self):
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        import cs_uia_reader as reader
+        with patch.object(reader, 'read_inbox', side_effect=ValueError('UIA refused: seller_document')) as read:
+            w.wake_uia_page()
+        read.assert_called_once_with(own_rdp=True)
+
+    def test_wake_read_is_refused_without_the_collectors_own_transport(self):
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        import cs_uia_reader as reader
+        with patch.object(reader, 'require_live_hours'), patch.object(w, 'transport_owner', return_value='vpsq-017'), \
+             patch.object(w, 'session_free') as free:
+            with self.assertRaisesRegex(ValueError, 'own RDP transport'):
+                reader._guarded_ps(object(), 'x', own_rdp=True)
+            free.assert_not_called()

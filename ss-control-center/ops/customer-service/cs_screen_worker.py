@@ -314,6 +314,18 @@ def verify_uia_inbox(inbox):
     return inbox['counters'], identities
 
 
+def wake_uia_page():
+    """Chrome builds a page's accessibility tree on first request, and only while the desktop
+    is rendered: on a fresh tab a disconnected read finds the browser shell alone (two live
+    runs on 2026-11-29 refused 'seller_document'). Ask once under our own RDP connection; the
+    answer is discarded — the reads that count happen after the disconnect."""
+    from cs_uia_reader import read_inbox
+    try:
+        read_inbox(own_rdp=True)
+    except ValueError:
+        pass
+
+
 def collect_uia(folder):
     from cs_uia_reader import read_inbox, read_thread
     thread_orders = set()
@@ -323,6 +335,7 @@ def collect_uia(folder):
         before = focus_default_profile(folder, normalize_zoom=False)
         if not TAB_OPENED:
             raise ValueError('UIA inbox tab was not opened by this run')
+        wake_uia_page()
         stop_uia_rdp()
         connected = False
         inbox = read_inbox()
