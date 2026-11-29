@@ -142,6 +142,54 @@ export function rankKnowledgeBase<T extends RankableKbRow>(
     .slice(0, limit);
 }
 
+/**
+ * Examples that would pull the writer back to rules the owner has since
+ * replaced (rulings of 2026-11-29). They stay in the table — nothing is
+ * deleted — but are never shown to the model again. Pure: the caller passes
+ * the row, no DB.
+ *
+ * Hidden:
+ *   • a replacement or refund chosen for a condition, delay, damage, expiry,
+ *     health, postage-due or repeat case (T3/T4/T5/T8/T15/T16/T20) — a
+ *     replacement is no longer the hub's proposal there, and money is the
+ *     owner's decision;
+ *   • a reply that admits fault, tells the buyer to refuse the delivery,
+ *     invites a return, sends the buyer to the carrier, says "laboratory
+ *     tested" or "safe to eat", or asks for a positive review;
+ *   • reasoning built on the dropped "3 days in transit" rule.
+ * Returns the reason, or null when the example is still usable.
+ */
+const HUB_NEVER_PROPOSES_FOR = new Set(["T3", "T4", "T5", "T8", "T15", "T16", "T20"]);
+const OLD_TEXT_RULES: Array<[RegExp, string]> = [
+  [/\brefus(?:e|ing) (?:the |your )?(?:delivery|package|shipment|parcel|order)\b/i, "tells the buyer to refuse the delivery"],
+  [/\blab(?:oratory)?[- ]?tested\b|\blaborator(?:y|ies)\b/i, "says laboratory tested"],
+  // Addendum of 2026-11-29 (edit 12): wording the send check now rejects.
+  [/\bnon[- ]?refundable\b/i, "says food is non-refundable"],
+  [/\bour (?:own |internal )?(?:rule|practice)\b|\bwe (?:always|usually|normally) ship (?:one|a single|a larger)\b/i, "states an internal rule"],
+  [/\bsafe (?:to (?:eat|consume)|for consumption)\b|\bstill (?:be )?safe\b/i, "gives a food-safety verdict"],
+  [/\b(?:our|my) (?:own )?(?:error|mistake|fault|oversight)\b|\bon our (?:side|end|part)\b|\b(?:fulfil?lment|packing|shipping) (?:error|mistake)\b|\bwe (?:made|have made) an? (?:error|mistake)\b/i, "admits fault"],
+  [/\b(?:you can|you may|please|feel free to)\s+(?:return|send back)\b|\b(?:start|request|open|initiate) a return\b|\breturn it (?:through|via)\b|\breturn (?:shipping )?label\b/i, "invites a return"],
+  [/\b(?:contact|call|reach out to|check with)\s+(?:the\s+|your\s+local\s+)?(?:carrier|ups|fedex|usps|post office)\b/i, "sends the buyer to the carrier"],
+  [/\b(?:positive|5[- ]?star|five[- ]star)\s*(?:review|feedback|experience|rating)?\b/i, "asks for a positive review"],
+];
+
+export function conflictsWithCurrentRules(row: {
+  problemType: string;
+  correctAction: string;
+  correctResponse?: string | null;
+  reasoning?: string | null;
+  tags?: string | null;
+}): string | null {
+  const action = (row.correctAction || "").toLowerCase();
+  if (HUB_NEVER_PROPOSES_FOR.has(row.problemType) && /replac|refund|resend|send_missing/.test(action) && !/no_refund/.test(action))
+    return `${row.problemType} example proposes ${row.correctAction} — the hub no longer proposes it`;
+  const text = `${row.correctResponse || ""}`;
+  for (const [re, why] of OLD_TEXT_RULES) if (re.test(text)) return `example reply ${why}`;
+  if (/\b(?:3|three)[- ]day rule\b|>\s*3\s*d|\b(?:more than|over|after) (?:3|three) days\b|wait\/refuse/i.test(`${row.reasoning || ""} ${row.tags || ""}`))
+    return "example reasoning uses a rule that was dropped (3 days in transit / refuse the delivery)";
+  return null;
+}
+
 export function ownerPriority(tags?: string | null) {
   const set = new Set((tags || "").split(","));
   return set.has("owner-corrected") ? 2 : set.has("owner-approved") ? 1 : 0;

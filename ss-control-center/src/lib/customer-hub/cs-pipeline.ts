@@ -143,6 +143,8 @@ export interface CardPayload {
   kind?: "info";
   /** Red line at the top of the card (cancellation before shipment). */
   alertRu?: string | null;
+  /** Queue priority as data (Amazon relay / overdue) — nothing sorts on it yet. */
+  priority?: { amazonRelay: boolean; overdue: boolean; hoursWaiting: number | null; rank: number } | null;
   buyerMessageId: string;
   store: string;
   storeIndex: number;
@@ -218,13 +220,36 @@ export async function createCard(
   const card = await prisma.csCard.create({
     data: { buyerMessageId: m.id, version, cardJson: "{}" },
   });
-  const alertRu = snap.decision?.pattern === "CANCEL_BEFORE_LABEL" && snap.cancelRequest ? cancelAlertRu(snap.cancelRequest) : null;
+  // Top line: the official-cancellation alert, or what the decision itself
+  // needs from the owner (hold the shipment, a cancel message before the label).
+  const alertRu =
+    (snap.decision?.pattern === "CANCEL_BEFORE_LABEL" && snap.cancelRequest ? cancelAlertRu(snap.cancelRequest) : null) ??
+    snap.decision?.alertRu ??
+    null;
   const facts = snap.items
     .filter((i) => i.present && i.factRu && i.key !== "M1")
     .map((i) => ({ what: FACT_LABEL_RU[i.key] || i.key, value: `${i.factRu} [источник: ${i.tried.filter(t => t.ok).map(t => t.source).join("; ")}; ${snap.collectedAt}]` }));
   if (snap.evidence) facts.unshift({ what: "Обращение", value: `${snap.evidence.receivedAt}; ${snap.evidence.threadMode}; предыдущих сообщений покупателя: ${snap.evidence.previousBuyerMessages} [источник: Gmail receivedAt / подтверждённая история хаба]` });
   if (snap.cancelRequest) facts.push({ what: "Отмена", value: cancelFactRu(snap.cancelRequest) });
+  // Rule E1 (2026-11-29): the promised date of the service we bought against
+  // the real delivery — or a plain statement that the date is not known.
+  if (snap.decision?.delivery) facts.push({ what: "Обещание сервиса", value: `${snap.decision.delivery.factRu} [источник: Shipping Labels / SP-API Orders / API перевозчика; ${snap.collectedAt}]` });
   if (snap.decision) facts.push({ what: "Правило", value: `${snap.decision.pattern}: ${snap.decision.rule}; обращение: ${snap.decision.threadMode}` });
+  // Addendum of 2026-11-29: the facts the rules were chosen on — each one
+  // known, or plainly said to be unknown (edit 20) — and the priority (edit 24).
+  if (snap.decision?.factsRu?.length) facts.push({ what: "Факты правил", value: snap.decision.factsRu.join("; ") });
+  const waitedHours = Math.round((Date.now() - siblings[0].at.getTime()) / 3600_000);
+  const priority = snap.decision?.priority
+    ? { ...snap.decision.priority, overdue: snap.decision.priority.overdue || waitedHours >= 24 }
+    : null;
+  if (priority && (priority.amazonRelay || priority.overdue))
+    facts.push({
+      what: "Приоритет",
+      value: [priority.amazonRelay ? "обращение передано службой поддержки Amazon (ждут ответа за 48 ч)" : null, priority.overdue ? `ответ просрочен: ждёт ${Math.max(waitedHours, priority.hoursWaiting ?? 0)} ч` : null]
+        .filter(Boolean)
+        .join("; "),
+    });
+  for (const note of snap.decision?.notesRu || []) facts.push({ what: "Для вас", value: note });
   const payload: CardPayload = {
     cardId: card.id,
     evidenceHash: createHash("sha256").update(JSON.stringify(snap)).digest("hex"),
@@ -233,6 +258,9 @@ export async function createCard(
     version,
     ...(opts.infoOnly ? { kind: "info" as const } : {}),
     alertRu,
+    priority: priority
+      ? { amazonRelay: priority.amazonRelay, overdue: priority.overdue, hoursWaiting: priority.hoursWaiting, rank: priority.overdue ? (priority.amazonRelay ? 0 : 1) : priority.amazonRelay ? 2 : 3 }
+      : null,
     buyerMessageId: m.id,
     store: m.storeName,
     storeIndex: m.storeIndex,
@@ -273,7 +301,7 @@ export async function createCard(
     facts,
     verdictRu: a?.verdictRu || verdictFromBrief(a?.ownerBriefRu),
     pointsRu: a?.pointsRu || [],
-    missing: [...(snap.decision?.issues || []), ...snap.items
+    missing: [...(snap.decision?.issues || []), ...(snap.decision?.delivery?.missingRu || []), ...(snap.decision?.unknownRu || []), ...snap.items
       .filter((i) => !i.present)
       .map((i) => {
         const tried = i.tried.map((t) => `${t.source}${t.note ? ` (${t.note})` : ""}`).join(" → ");

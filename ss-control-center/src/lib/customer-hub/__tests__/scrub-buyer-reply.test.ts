@@ -9,12 +9,13 @@ import {
 //  (1) never concede "something went wrong",
 //  (2) no "in transit" / carrier ETA without a verified carrier scan.
 
-test("drops the concession and apology under the current owner rule", () => {
+// Owner E6, 2026-11-29: ONE courtesy apology stays; the concession still goes.
+test("drops the concession, keeps the one courtesy apology", () => {
   const input =
     "Hello Brenda,\n\nWe understand something went wrong with your order, we apologize for the inconvenience; we will resend your order right away.\n\nBest regards,\nCustomer Support Team";
   const out = scrubBuyerReply(input, false);
   assert.ok(!/something (went|has gone) wrong/i.test(out), "concession removed");
-  assert.ok(!/apolog/i.test(out), "apology removed");
+  assert.equal((out.match(/apolog|sorry/gi) || []).length, 1, "one courtesy apology kept");
   assert.ok(/resend your order/.test(out), "resend commitment kept");
 });
 
@@ -24,7 +25,7 @@ test("bare 'something went wrong' sentence is removed too", () => {
     true,
   );
   assert.ok(!/something went wrong/i.test(out));
-  assert.ok(!/apolog/i.test(out));
+  assert.match(out, /We apologize for the inconvenience\./);
 });
 
 test("unverified tracking: drops 'in transit' claim and the carrier ETA", () => {

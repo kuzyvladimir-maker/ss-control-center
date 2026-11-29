@@ -25,7 +25,7 @@
 import { prisma } from "@/lib/prisma";
 import type { KnowledgeBaseEntryInput } from "./knowledge-base";
 
-const KB_ENTRIES: KnowledgeBaseEntryInput[] = [
+export const KB_ENTRIES: KnowledgeBaseEntryInput[] = [
   // ────────── Delivery & Tracking (T1/T2/T3) ──────────
   {
     problemType: "T1",
@@ -80,9 +80,9 @@ const KB_ENTRIES: KnowledgeBaseEntryInput[] = [
     productType: "Frozen",
     correctAction: "redirect_amazon",
     correctResponse:
-      "Hello {customerName},\n\nThank you for reaching out, and we're sorry for the inconvenience. Your order shipped on {shipDate} and the carrier's latest scan is {lastScan} at {lastLocation}; the carrier has reported the package delayed in transit. Because the order has already shipped, it cannot be cancelled.\n\nPlease allow a little more time for the carrier to complete delivery, or you may refuse the package on arrival if it is no longer needed. If it still does not arrive, please contact Amazon Customer Service and request an A-to-Z Guarantee review; Amazon can review the carrier tracking and determine the appropriate resolution.\n\nBest regards,\n{store}",
+      "Hello {customerName},\n\nThank you for reaching out, and we're sorry for the inconvenience. Your order shipped on {shipDate} and the carrier's latest scan is {lastScan} at {lastLocation}; the carrier has reported the package delayed in transit. Because the order has already shipped, it cannot be cancelled.\n\nPlease allow a little more time for the carrier to complete delivery. If it still does not arrive, please contact Amazon Customer Service and request an A-to-Z Guarantee review; Amazon can review the carrier tracking and determine the appropriate resolution.\n\nBest regards,\n{store}",
     reasoning:
-      "Shipped on time (first scan present) + carrier delay = carrier's issue, not ours. NO refund/replacement from us; apology + tracking facts + can't-cancel + wait/refuse + A-to-Z. Refund/replacement only if there is NO first scan.",
+      "Shipped on time (first scan present) + carrier delay = carrier's issue, not ours. NO refund/replacement from us; one courtesy apology + tracking facts + can't-cancel + wait + A-to-Z (never 'refuse the delivery' — owner ban). Refund/replacement only if there is NO first scan.",
     whoShouldPay: "amazon",
     tags: "carrier_delay,in_transit,first_scan,no_compensation,redirect,a_to_z",
   },
@@ -458,7 +458,7 @@ const KB_ENTRIES: KnowledgeBaseEntryInput[] = [
     productType: "Frozen",
     correctAction: "redirect_amazon",
     correctResponse:
-      "Hello {customerName},\n\nThank you for following up, and we're sorry for the inconvenience. Your order shipped on {shipDate} and the carrier's latest scan is {lastScan} at {lastLocation}, with the package reported delayed in transit. Because the order has already shipped, it cannot be cancelled.\n\nIf the package still does not arrive, please contact Amazon Customer Service and request an A-to-Z Guarantee review; Amazon can review the carrier tracking and determine the appropriate resolution. You may also refuse the package on delivery if it is no longer needed.\n\nBest regards,\n{store}",
+      "Hello {customerName},\n\nThank you for following up, and we're sorry for the inconvenience. Your order shipped on {shipDate} and the carrier's latest scan is {lastScan} at {lastLocation}, with the package reported delayed in transit. Because the order has already shipped, it cannot be cancelled.\n\nIf the package still does not arrive, please contact Amazon Customer Service and request an A-to-Z Guarantee review; Amazon can review the carrier tracking and determine the appropriate resolution.\n\nBest regards,\n{store}",
     reasoning:
       "Repeat complaint does not change the facts: shipped on time (first scan) + carrier delay = carrier's issue. NO refund/replacement from us; apology + facts + can't-cancel + A-to-Z. Comp only if NO first scan.",
     whoShouldPay: "amazon",

@@ -19,14 +19,27 @@ test("actual historical cancellation is preserved and escalated, never silently 
   const p = decide(evidence(), { cancelRequest: { kind: "REQUEST", requestedAt: "2026-11-08T04:54:44Z", beforeShipment: true, labelPurchasedAt: "2026-11-08T22:41:56Z", labelSource: "veeqo", source: "amazon-notification", orderTotal: 28.34 } });
   assert.equal(p.ready, false); assert.equal(p.pattern, "POLICY_CONFLICT"); assert.equal(p.action, null);
 });
-test("request before confirmed label and first scan permits cancellation exception", () => {
-  const e = evidence(); e.receivedAt = "2026-11-07T12:00:00Z";
-  assert.equal(decide(e, { customerMessage: "Please cancel my order" }).action, "full_refund");
-  assert.equal(decide(e, { customerMessage: "Please cancel my order", orderTotal: 50.01 }).action, "investigate");
+// Owner default 2026-11-29: "refund cannot be refused" (§3c) belongs to
+// Amazon's OFFICIAL request only. A cancel MESSAGE alone holds the shipment
+// and goes to the owner.
+const official = { kind: "REQUEST" as const, requestedAt: "2026-11-08T04:54:44Z", beforeShipment: true, labelPurchasedAt: "2026-11-08T22:41:56Z", labelSource: "veeqo" as const, source: "amazon-notification" as const, orderTotal: 28.34 };
+test("official request before the label: refusal forbidden — full refund up to $50, owner above", () => {
+  const small = decide(evidence(), { customerMessage: "I asked to cancel this order, please refund me", cancelRequest: official });
+  assert.equal(small.pattern, "CANCEL_BEFORE_LABEL"); assert.equal(small.action, "full_refund");
+  assert.equal(decide(evidence(), { customerMessage: "I asked to cancel this order", cancelRequest: official, orderTotal: 50.01 }).action, "investigate");
 });
-test("verified absence of label permits current cancellation; no carrier call is applicable", () => {
+test("cancel MESSAGE before the label, no official request, shipped anyway → owner decides, no refund proposal", () => {
+  const e = evidence(); e.receivedAt = "2026-11-07T12:00:00Z";
+  const p = decide(e, { customerMessage: "Please cancel my order" });
+  assert.equal(p.pattern, "CANCEL_MESSAGE_SHIPPED"); assert.equal(p.action, "investigate"); assert.equal(p.ready, true);
+  assert.match(p.alertRu || "", /официального запроса Amazon не было/);
+});
+test("cancel MESSAGE with no label and no official request → ask for the official request, shipment on hold", () => {
   const e = evidence(); e.label.state = "absent"; e.label.at = null; e.tracking.events = []; e.tracking.live = false;
-  assert.equal(decide(e, { customerMessage: "Please cancel my order" }).pattern, "CANCEL_BEFORE_LABEL");
+  const p = decide(e, { customerMessage: "Please cancel my order" });
+  assert.equal(p.pattern, "CANCEL_MESSAGE_HOLD"); assert.equal(p.action, "redirect_amazon");
+  assert.match(p.alertRu || "", /НЕ покупайте этикетку/);
+  assert.match(p.guidance || "", /official cancellation request/);
 });
 test("new cancellation after delivery cannot borrow an old notice timestamp", () => {
   assert.notEqual(decide(evidence(), { customerMessage: "Please cancel my order" }).pattern, "CANCEL_BEFORE_LABEL");
@@ -40,10 +53,17 @@ test("contradictory dates and incomplete event dates block decisions", () => {
   const e = evidence(); e.label.at = "2026-11-12T18:00:00Z"; assert.equal(decide(e).ready, false);
   const bad = evidence(); bad.tracking.events[0].date = "invalid"; assert.equal(decide(bad).ready, false);
 });
-test("reply context survives pattern selection, spoilage gets replacement first", () => {
-  const e = evidence(); e.threadMode = "reply";
+// Owner E3, 2026-11-29: a thawed claim on an on-time delivery never gets a
+// replacement from the hub (this test used to expect "replacement").
+// Addendum edit 5, same day: "on time" also means inside the packaging's hold
+// time, so the photos-first reply is asserted on a 41-hour trip. The fixture's
+// own 65-hour trip with no label record is no longer held: the owner decides.
+test("reply context survives pattern selection; a thawed claim gets photos first, never a replacement", () => {
+  const e = evidence(); e.threadMode = "reply"; e.tracking.events[1].date = "2026-11-11";
   const p = decide(e, { customerMessage: "It arrived thawed and smells rotten. I want to return it." });
-  assert.equal(p.threadMode, "reply"); assert.equal(p.action, "replacement");
+  assert.equal(p.threadMode, "reply"); assert.equal(p.pattern, "CONDITION_PHOTOS_FIRST"); assert.equal(p.action, "clarify");
+  const long = decide(evidence(), { customerMessage: "It arrived thawed and smells rotten. I want to return it." });
+  assert.equal(long.pattern, "CONDITION_OWNER"); assert.equal(long.action, "investigate");
 });
 test("empty snapshot is missing all eight required facts; provenance reaches prompt", () => {
   assert.equal(missingKeys({ collectedAt: "", items: [] }).length, 8);

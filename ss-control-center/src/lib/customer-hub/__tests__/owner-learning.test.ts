@@ -13,11 +13,15 @@ test('relevant owner corrections outrank older imported examples',()=>{
  const ranked=rankKnowledgeBase([{...common,tags:'imported'},{...common,tags:'owner-approved'},{...common,tags:'owner-corrected'}],{customerMessage:'damaged parcel',predicted:[{problemType:'T5',hits:1}],channel:'Amazon'});
  assert.equal(ranked[0].row.tags,'owner-corrected');assert.equal(ranked[1].row.tags,'owner-approved');
 });
-test('no apologies or admissions; exact sign-off; refunds over $50 need explicit owner decision',()=>{
+// Owner E6, 2026-11-29: one courtesy apology is allowed; a second one, or an
+// apology that admits fault, still stops the send.
+test('one courtesy apology at most, no admissions; exact sign-off; refunds over $50 need explicit owner decision',()=>{
  const text=salutemClosing(removeApologies("Hello,\n\nWe're sorry for the inconvenience; we will review your request.\n\nBest regards,\nCustomer Support Team"));
  assert.doesNotThrow(()=>assertSendPolicy(text,100));
  assert.match(text,/review your request/);assert.match(text,/Salutem Solutions$/);
- assert.throws(()=>assertSendPolicy('Sorry.\nSalutem Solutions',20),/apology/);
+ assert.doesNotThrow(()=>assertSendPolicy("We're sorry for the inconvenience. We will ship it tomorrow.\nSalutem Solutions",20));
+ assert.throws(()=>assertSendPolicy("We're sorry for the inconvenience. We apologize for the delay.\nSalutem Solutions",20),/more than one apology/);
+ assert.throws(()=>assertSendPolicy('We apologize for the fulfillment error.\nSalutem Solutions',20),/admits fault/);
  assert.throws(()=>assertSendPolicy('Our mistake.\nSalutem Solutions',20),/fault/);
  assert.throws(()=>assertSendPolicy('Hello\nCustomer Support Team',20),/Salutem/);
  const refund='We will issue a full refund.\nSalutem Solutions';

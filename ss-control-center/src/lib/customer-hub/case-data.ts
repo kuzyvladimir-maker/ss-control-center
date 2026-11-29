@@ -16,6 +16,8 @@ import { getUspsTracking } from "@/lib/carriers/usps-tracking";
 import { transitFacts, type TransitEvent } from "./transit";
 import { cancelFactForOrder } from "./cancel-requests";
 import type { CancelRequestFact } from "./cancel-rules";
+import { labelFactFromRecords, pacificDay, type PurchasedLabelFact } from "./service-promise";
+import { REVIEW_REQUEST_RE, offersReplacement } from "./reply-policy";
 import {
   type CaseDataItem,
   type CaseDataKey,
@@ -37,7 +39,7 @@ export interface CollectResult {
   snapshot: CaseDataSnapshot;
   thread: ThreadEntry[];
   /** Fields worth persisting on the message (fresh tracking, product type). */
-  patch: { trackingEvents?: string; productType?: string; trackingNumber?: string; carrier?: string; service?: string; orderTotal?: number; orderDate?: string; product?: string; promisedEdd?: string; actualDelivery?: string | null; trackingStatus?: string };
+  patch: { trackingEvents?: string; productType?: string; trackingNumber?: string; carrier?: string; service?: string; orderTotal?: number; orderDate?: string; product?: string; promisedEdd?: string; actualDelivery?: string | null; trackingStatus?: string; carrierEstimatedDelivery?: string | null };
 }
 
 // Minimal shape of a Veeqo order line, enough to resolve product id + SKU for
@@ -85,7 +87,12 @@ function inferCarrier(carrier: string | null, tracking: string): "usps" | "fedex
   return "ups";
 }
 
-async function carrierEvents(carrier: string | null, tracking: string): Promise<TransitEvent[] | null> {
+/**
+ * Live carrier events plus the carrier's own estimated delivery day. The
+ * estimate is compared with Amazon's Deliver by before anything quotes it
+ * (addendum edit 17c): null = the carrier gave none.
+ */
+async function carrierEvents(carrier: string | null, tracking: string): Promise<{ events: TransitEvent[] | null; estimate: string | null }> {
   const which = inferCarrier(carrier, tracking);
   const info =
     which === "fedex"
@@ -93,7 +100,8 @@ async function carrierEvents(carrier: string | null, tracking: string): Promise<
       : which === "usps"
         ? await getUspsTracking(tracking)
         : await getUpsTracking(tracking);
-  return info?.events?.length ? info.events : null;
+  const estimate = typeof info?.estimatedDelivery === "string" && /^\d{4}-\d{2}-\d{2}/.test(info.estimatedDelivery) ? info.estimatedDelivery.slice(0, 10) : null;
+  return { events: info?.events?.length ? info.events : null, estimate };
 }
 
 export async function collectCaseData(
@@ -187,16 +195,29 @@ export async function collectCaseData(
   let shipBy: string | null = null;
   let deliverBy: string | null = null;
   let itemsLine: string | null = null;
+  // The shipping level the BUYER chose at checkout (Standard / Expedited /
+  // NextDay …) — a different fact from the service we bought (playbook F7).
+  let buyerShippingLevel: string | null = null;
+  // Order lines as Amazon reports them — the pack-size rule (addendum edit 10)
+  // reads the ordered quantity and the unit size from here, never from a guess.
+  let orderLines: Array<{ qty: number | null; title: string }> | undefined;
   if (orderId) {
     try {
       const o = (await spApiGet(`/orders/v0/orders/${orderId}`, { storeId }))?.payload;
       status = o?.OrderStatus ?? null;
       total = o?.OrderTotal?.Amount ? `$${o.OrderTotal.Amount}` : null;
       purchased = o?.PurchaseDate?.slice(0, 10) ?? null;
-      shipBy = o?.LatestShipDate?.slice(0, 10) ?? null;
-      deliverBy = o?.LatestDeliveryDate?.slice(0, 10) ?? null;
+      // Ship by / Deliver by arrive as the last second of the day in Pacific
+      // time, written in UTC ("…-08T07:59:59Z" is the 7th). Cutting the
+      // string read both deadlines ONE DAY LATE (verified 2026-11-29 against
+      // the Shipping Labels module) — rule E1 compares against these days.
+      shipBy = pacificDay(o?.LatestShipDate) ?? null;
+      deliverBy = pacificDay(o?.LatestDeliveryDate) ?? null;
+      buyerShippingLevel = [o?.ShipmentServiceLevelCategory, o?.ShipServiceLevel].filter((x: unknown) => typeof x === "string" && x).join(" / ") || null;
       m3tried.push({ source: "SP-API Orders", ok: Boolean(status) });
       const its = (await spApiGet(`/orders/v0/orders/${orderId}/orderItems`, { storeId }))?.payload?.OrderItems || [];
+      if (its.length)
+        orderLines = its.map((i: { QuantityOrdered?: number; Title?: string }) => ({ qty: typeof i.QuantityOrdered === "number" ? i.QuantityOrdered : null, title: (i.Title || "").slice(0, 200) }));
       if (its.length)
         itemsLine = its
           .map((i: { QuantityOrdered?: number; Title?: string; ASIN?: string }) => `${i.QuantityOrdered ?? "?"}× ${(i.Title || "").slice(0, 70)} (${i.ASIN})`)
@@ -211,8 +232,8 @@ export async function collectCaseData(
           status = status || db.status;
           total = total || (db.orderTotal ? `$${db.orderTotal}` : null);
           purchased = purchased || db.purchaseDate?.toISOString().slice(0, 10) || null;
-          shipBy = shipBy || db.latestShipDate?.toISOString().slice(0, 10) || null;
-          deliverBy = deliverBy || db.latestDeliveryDate?.toISOString().slice(0, 10) || null;
+          shipBy = shipBy || pacificDay(db.latestShipDate) || null;
+          deliverBy = deliverBy || pacificDay(db.latestDeliveryDate) || null;
         }
         m3tried.push({ source: "копия заказа в базе", ok: Boolean(db) });
       } catch (e) {
@@ -256,6 +277,19 @@ export async function collectCaseData(
     label: { state: "unknown", at: null, checkedAt, source: "Veeqo live exact order / allocations / shipment.created_at" },
     tracking: { live: false, checkedAt, events: [], source: "carrier API" },
     issues: [],
+    dates: { purchased, shipBy, deliverBy },
+    purchasedLabel: null,
+    // Decided from the texts we actually sent, never from the model's memory.
+    thread: {
+      photosRequested: thread.some((t) => t.who === "us" && /\b(photos?|pictures?|images?)\b/i.test(t.text)),
+      reviewRequested: thread.some((t) => t.who === "us" && REVIEW_REQUEST_RE.test(t.text)),
+      // A replacement we offered or announced (a refusal "unable to issue a replacement" does not count).
+      replacementInThread: thread.some((t) => t.who === "us" && offersReplacement(t.text)),
+      // We already gave the "marked as delivered — please check" answer.
+      deliveryCheckSent: thread.some((t) => t.who === "us" && /\b(?:was|as|been) delivered\b|\bconfirmed (?:the )?delivery\b|\bdelivery confirmation\b/i.test(t.text) && /\b(?:check|locate|neighbou?rs?|household)\b/i.test(t.text)),
+    },
+    orderLines,
+    carrierEstimate: null,
   };
   let tracking = m.trackingNumber;
   let carrier = m.carrier;
@@ -280,9 +314,36 @@ export async function collectCaseData(
     }
     m5tried.push({ source: evidence.label.source, ok: evidence.label.state !== "unknown" });
   } catch (e) { m5tried.push({ source: evidence.label.source, ok: false, note: errText(e) }); }
+  // The label we BOUGHT, from our own Shipping Labels record: the service,
+  // the delivery date that service promised (rule E1) and whether it came
+  // from Amazon Buy Shipping. Read-only. A missing record is reported as
+  // missing — no promise date is ever derived from the service name.
+  let purchasedLabel: PurchasedLabelFact | null = null;
+  if (orderId && evidence.label.state === "purchased") {
+    try {
+      const rows = await prisma.shippingPlanItem.findMany({
+        where: { orderNumber: orderId, status: "bought" },
+        select: { trackingNumber: true, service: true, carrier: true, carrierId: true, edd: true, physicalShipDate: true, labelDate: true },
+        orderBy: { updatedAt: "desc" },
+        take: 10,
+      });
+      purchasedLabel = labelFactFromRecords(rows, tracking);
+      m5tried.push({
+        source: "Shipping Labels (купленная этикетка)",
+        ok: Boolean(purchasedLabel),
+        note: purchasedLabel ? undefined : rows.length ? "запись есть, но трек-номер не совпал" : "записи о покупке нет",
+      });
+    } catch (e) {
+      m5tried.push({ source: "Shipping Labels (купленная этикетка)", ok: false, note: errText(e) });
+    }
+  }
+  evidence.purchasedLabel = purchasedLabel;
+  const boughtService = purchasedLabel?.service || patch.service || m.service || null;
+  const buyShippingEn = purchasedLabel?.buyShipping === true ? "yes" : purchasedLabel?.buyShipping === false ? "NO" : "not confirmed";
+  const buyShippingRu = purchasedLabel?.buyShipping === true ? "да" : purchasedLabel?.buyShipping === false ? "НЕТ" : "не подтверждено";
   items.push(item("M5", evidence.label.state !== "unknown",
-    `Label: ${evidence.label.state}, purchased ${evidence.label.at || "not applicable/unknown"}; carrier ${carrier}, tracking ${tracking}; checked ${checkedAt}`,
-    `Этикетка: ${evidence.label.state}, время ${evidence.label.at || "нет"}; ${carrier || "—"}, трек ${tracking || "нет"}; проверено ${checkedAt}`, m5tried));
+    `Label: ${evidence.label.state}, purchased ${evidence.label.at || "not applicable/unknown"}; carrier ${carrier}, tracking ${tracking}; service we bought: ${boughtService || "unknown"}; shipping level the buyer chose: ${buyerShippingLevel || "unknown"}; bought through Amazon Buy Shipping: ${buyShippingEn}; delivery date promised by the purchased service: ${purchasedLabel?.promisedDate || "NOT AVAILABLE"}; checked ${checkedAt}`,
+    `Этикетка: ${evidence.label.state}, время ${evidence.label.at || "нет"}; ${carrier || "—"}, трек ${tracking || "нет"}; купленный сервис: ${boughtService || "нет данных"}; покупатель выбрал: ${buyerShippingLevel || "нет данных"}; Amazon Buy Shipping: ${buyShippingRu}; обещанная дата сервиса: ${purchasedLabel?.promisedDate || "НЕИЗВЕСТНА"}; проверено ${checkedAt}`, m5tried));
 
   // ── M6 carrier tracking ─────────────────────────────────────────────
   const m6tried: SourceAttempt[] = [];
@@ -294,7 +355,9 @@ export async function collectCaseData(
     // reprinted label may have been scanned since the buyer wrote).
     if (tracking) {
       try {
-        events = await carrierEvents(carrier, tracking);
+        const live = await carrierEvents(carrier, tracking);
+        events = live.events;
+        evidence.carrierEstimate = live.estimate;
         evidence.tracking.live = Boolean(events?.length);
         evidence.tracking.events = events || [];
         evidence.tracking.checkedAt = new Date().toISOString();
@@ -315,6 +378,8 @@ export async function collectCaseData(
     }
     const tf = transitFacts(events);
     if (evidence.tracking.live) {
+      // The live answer replaces an older estimate stored on the message.
+      patch.carrierEstimatedDelivery = tf.delivered ? null : evidence.carrierEstimate ?? null;
       patch.actualDelivery = tf.delivered;
       patch.trackingStatus = tf.delivered ? "delivered" : tf.firstCarrierScan ? "in_transit" : "label_created";
     }

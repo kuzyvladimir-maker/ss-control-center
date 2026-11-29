@@ -9,7 +9,7 @@
  */
 
 import { prisma } from "@/lib/prisma";
-import { predictProblemTypes, rankKnowledgeBase } from "./kb-retrieval";
+import { conflictsWithCurrentRules, predictProblemTypes, rankKnowledgeBase } from "./kb-retrieval";
 import { REFUND_ACTIONS, refundBasis } from "./refund-rule";
 
 export interface KnowledgeBaseEntryInput {
@@ -84,8 +84,14 @@ export async function findRelevantCases(
   // Owner REFUND RULE (2026-10-27): older examples that refunded without an
   // our-fault basis (dislike, "too long", "half my money back") are kept in
   // the table but never shown to the model again.
+  // Owner rulings 2026-11-29: a buyer's claim alone no longer opens a refund,
+  // so every refund example is hidden (refundBasis is false without a
+  // tracking fact), and so is anything conflictsWithCurrentRules names — e.g.
+  // "replacement first" for a thawed product.
   const usable = rows.filter(
-    (r) => !REFUND_ACTIONS.has(r.correctAction) || refundBasis({ customerMessage: r.customerSaid }).allowed
+    (r) =>
+      (!REFUND_ACTIONS.has(r.correctAction) || refundBasis({ customerMessage: r.customerSaid }).allowed) &&
+      conflictsWithCurrentRules(r) === null
   );
   const ranked = rankKnowledgeBase(
     usable,

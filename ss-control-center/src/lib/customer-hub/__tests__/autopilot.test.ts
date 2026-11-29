@@ -340,10 +340,13 @@ test("dislike / changed mind / shipping cost → no refund basis", () => {
     assert.equal(refundBasis({ customerMessage: msg, trackingEvents: delivered }).allowed, false, msg);
 });
 
-test("arrived thawed / damaged → basis, replacement first", () => {
+// Owner 2026-11-29 (E2/E3): the buyer's claim alone no longer opens a refund —
+// it is on our line (photos first), and the owner decides what follows.
+test("arrived thawed / damaged → on our line, but the claim alone is not a refund basis", () => {
   const b = refundBasis({ customerMessage: "Everything arrived completely thawed and leaking", trackingEvents: delivered });
-  assert.equal(b.allowed, true);
-  assert.equal(b.replacementOffered, false);
+  assert.equal(b.spoilageClaimed, true);
+  assert.equal(b.allowed, false);
+  assert.match(b.why, /photos first/);
 });
 
 test("no first carrier scan → basis", () => {
@@ -363,7 +366,7 @@ test("refund offers and 'refuse delivery' are detected in the buyer text", () =>
   assert.ok(!REFUSE_DELIVERY_RE.test("We recommend waiting for delivery."));
 });
 
-test("wrong item / expired / spoilage phrasings from real buyer messages count as our line", () => {
+test("wrong item / expired / spoilage phrasings from real buyer messages count as our line, never as a refund basis", () => {
   for (const msg of [
     "I ordered tuna tetrazzini helper and was shipped beef stroganoff helper",
     "You sent me a package with all of these uncrustables out of their boxes. They were smushed",
@@ -371,7 +374,10 @@ test("wrong item / expired / spoilage phrasings from real buyer messages count a
     "The item was thrown in the garbage due to smell",
     "See attached - no expiration date",
     "I was not sent what I ordered. This is what I was sent.",
-  ]) assert.equal(refundBasis({ customerMessage: msg }).allowed, true, msg);
+  ]) {
+    assert.equal(refundBasis({ customerMessage: msg }).spoilageClaimed, true, msg);
+    assert.equal(refundBasis({ customerMessage: msg }).allowed, false, msg);
+  }
 });
 
 test("unopened, no longer needed, wants to return frozen food → no refund basis", () => {
