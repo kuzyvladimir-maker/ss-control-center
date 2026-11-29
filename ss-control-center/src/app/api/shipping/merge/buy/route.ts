@@ -47,6 +47,7 @@ import {
   updateOrderDispatchDate,
 } from "@/lib/veeqo";
 import { todayNY } from "@/lib/shipping/dates";
+import { confirmAmazonOrderShipment } from "@/lib/shipping/amazon-confirm-shipment";
 import { fetchLiveRatesWithRetry } from "@/lib/shipping/rate-requote-retry";
 import { matchLiveRate } from "@/lib/shipping/requote-match";
 import { getWalmartClient } from "@/lib/walmart/client";
@@ -142,6 +143,9 @@ export async function POST(request: NextRequest) {
       member,
       order: await loadShippingOrder(member.orderId),
     })));
+    const memberStoreByOrderId = new Map<string, string | null | undefined>(
+      liveMembers.map(({ member, order }) => [member.orderId, order.channel?.name]),
+    );
     for (const { member, order } of liveMembers) {
       if (order.merged_to_id != null || order.merged_order === true || /^#?P-\d+$/.test(String(order.number))) {
         return NextResponse.json({ error: "A member already belongs to a Veeqo merge." }, { status: 409 });
@@ -185,9 +189,8 @@ export async function POST(request: NextRequest) {
     let carrier = "";
     let service = "";
     let price: number | null = null;
-    // Veeqo's numeric carrier id for the purchased shipment. Their own merge
-    // mirrors reuse the real carrier rather than the generic "Other", so we
-    // pass it through to the sibling shipments too.
+    // Reuse the purchased shipment's numeric carrier for Veeqo channel
+    // fulfilment only when it represents a real carrier.
     let veeqoCarrierId: number | undefined;
     // The purchased shipment's id — the only handle on the label PDF, which
     // is the thing the operator physically needs. Captured here and turned
@@ -354,10 +357,25 @@ export async function POST(request: NextRequest) {
       carrier = str(match.sub_carrier_id);
       service = str(match.title);
       price = match.total_net_charge != null ? parseFloat(String(match.total_net_charge)) : null;
-      const s = shipment as
-        | { carrier_id?: number; id?: number | string; shipment?: { id?: number | string } }
-        | null;
-      if (typeof s?.carrier_id === "number") veeqoCarrierId = s.carrier_id;
+      const s = shipment as {
+        carrier_id?: number;
+        carrier?: string | { name?: string };
+        carrier_name?: string;
+        id?: number | string;
+        shipment?: {
+          id?: number | string;
+          carrier?: string | { name?: string };
+          carrier_name?: string;
+        };
+      } | null;
+      const buyShipping = [
+        match.carrier,
+        typeof s?.carrier === "string" ? s.carrier : s?.carrier?.name,
+        typeof s?.shipment?.carrier === "string" ? s.shipment.carrier : s?.shipment?.carrier?.name,
+        s?.carrier_name,
+        s?.shipment?.carrier_name,
+      ].some((name) => /^(amazon_shipping_v2|buy shipping)$/i.test(str(name).trim()));
+      if (!buyShipping && typeof s?.carrier_id === "number") veeqoCarrierId = s.carrier_id;
       const sid = s?.id ?? s?.shipment?.id ?? null;
       if (sid != null && /^\d+$/.test(String(sid))) veeqoShipmentId = String(sid);
     }
@@ -501,15 +519,44 @@ export async function POST(request: NextRequest) {
             // "ship anyway" even if the buyer has since requested cancellation.
             intentToCancelOverride: true,
           });
+        } else if (group.channelKind === "amazon") {
+          await confirmAmazonOrderShipment({
+            amazonOrderId: m.orderNumber,
+            storeName: memberStoreByOrderId.get(m.orderId) ?? group.storeName,
+            carrier,
+            service,
+            trackingNumber: tracking,
+          });
+
+          // Amazon owns the confirmation. Veeqo only mirrors it locally.
+          try {
+            if (!m.allocationId) throw new Error("member has no Veeqo allocation");
+            const order = await loadShippingOrder(m.orderId);
+            const allocation = order.allocations?.find(
+              (a: { id: unknown }) => String(a.id) === m.allocationId,
+            );
+            if (!allocation) throw new Error("member's Veeqo allocation no longer exists");
+            if (!await hasActiveVeeqoLabel(m.orderId, { allocations: [allocation] })) {
+              await createManualShipment({
+                orderId: m.orderId,
+                allocationId: m.allocationId,
+                trackingNumber: tracking,
+                updateRemoteOrder: false,
+              });
+            }
+          } catch (e) {
+            console.warn(
+              `[merge/buy] Veeqo mirror failed for ${m.orderNumber}:`,
+              e instanceof Error ? e.message : String(e),
+            );
+          }
         } else {
           if (!m.allocationId) throw new Error("member has no Veeqo allocation");
           await createManualShipment({
             orderId: m.orderId,
             allocationId: m.allocationId,
             trackingNumber: tracking,
-            carrierId: veeqoCarrierId,
-            // This is the whole point: Veeqo pushes the fulfilment to the
-            // marketplace through the integration that already works.
+            ...(veeqoCarrierId === undefined ? {} : { carrierId: veeqoCarrierId }),
             updateRemoteOrder: true,
           });
         }
@@ -526,7 +573,12 @@ export async function POST(request: NextRequest) {
         );
         await prisma.mergeGroupMember.update({
           where: { id: m.id },
-          data: { shipmentSyncError: reason.slice(0, 500) },
+          data: { shipmentSyncError: group.channelKind === "amazon" ? reason : reason.slice(0, 500) },
+        }).catch((updateError: unknown) => {
+          console.error(
+            `[merge/buy] could not record sync error for ${m.orderNumber}:`,
+            updateError instanceof Error ? updateError.message : String(updateError),
+          );
         });
         results.push({ orderNumber: m.orderNumber, ok: false, error: reason });
         // Keep going: the remaining orders are independent, and stopping here

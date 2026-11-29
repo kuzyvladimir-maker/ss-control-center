@@ -15,7 +15,15 @@
 // is ship-confirmed with that label's tracking.
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Loader2, Package, Trash2, Check, ShoppingCart, FileText } from "lucide-react";
+import {
+  Loader2,
+  Package,
+  Trash2,
+  Check,
+  ShoppingCart,
+  FileText,
+  RefreshCw,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { BoxPresetPicker } from "./BoxPresetPicker";
 import { WeightInput, type WeightUnit, toLbs } from "./WeightInput";
@@ -220,11 +228,17 @@ export function MergeGroupCard({
   const [showAllRates, setShowAllRates] = useState(false);
   const [buying, setBuying] = useState(false);
   const [buyResult, setBuyResult] = useState<string | null>(null);
+  const [resending, setResending] = useState(false);
   // In-memory copy of the label, used only when neither Drive nor a proxy
   // link is available. Lives for the life of the page — long enough to print.
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
 
   const isBought = group.status === "bought";
+  // A member with a recorded error, or with no confirmation at all, means the
+  // marketplace may still show that order as unshipped.
+  const hasSyncFailure = members.some(
+    (m) => !!m.shipmentSyncError || !m.shipmentSyncedAt,
+  );
   // Frozen ships on Amazon only — a frozen parcel behind a Walmart order is the
   // wrong product, and Walmart has no frozen lane.
   const frozenAllowed = group.channelKind === "amazon";
@@ -365,6 +379,50 @@ export function MergeGroupCard({
     }
   }
 
+  // Push the bought label's tracking to every member order again. `force` makes
+  // the server re-check orders already marked as sent, so a false "sent" mark
+  // can be repaired too. No label is bought here.
+  async function handleResendTracking() {
+    setResending(true);
+    setBuyResult(null);
+    setErr(null);
+    try {
+      const res = await fetch("/api/shipping/merge/resend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ groupId: group.id, force: true }),
+      });
+      // A gateway timeout answers with a non-JSON page — keep the HTTP status
+      // as the message instead of a parse error.
+      const j: {
+        ok?: boolean;
+        members?: unknown[];
+        warning?: string;
+        error?: string;
+      } | null = await res.json().catch(() => null);
+      // Hold the card on screen before the re-read: once every error is
+      // cleared the page would otherwise drop it, and the result with it.
+      onBought?.();
+      // Re-read the group so the per-member sync badges show the new state.
+      await onRefresh();
+      if (!res.ok) {
+        setErr(j?.error || `Resend failed (HTTP ${res.status})`);
+      } else if (j?.warning) {
+        setErr(j.warning);
+      } else if (j?.ok) {
+        setBuyResult(
+          `Tracking verified & confirmed on marketplace for all ${j.members?.length ?? members.length} orders.`,
+        );
+      } else {
+        setErr(j?.error || "Resend did not confirm tracking on the marketplace.");
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResending(false);
+    }
+  }
+
   const packageReady =
     group.boxSize != null && group.weight != null && group.productType != null;
 
@@ -453,7 +511,7 @@ export function MergeGroupCard({
                     gets the same tracking
                   </span>
                 )}
-                {m.shipmentSyncedAt && (
+                {m.shipmentSyncedAt && !m.shipmentSyncError && (
                   <span className="text-green-ink">tracking sent ✓</span>
                 )}
                 {m.shipmentSyncError && (
@@ -494,21 +552,41 @@ export function MergeGroupCard({
             Tracking:{" "}
             <span className="font-mono text-ink-2">{group.trackingNumber}</span>
           </span>
-          {group.labelPdfUrl || pdfBlobUrl ? (
-            <a
-              href={group.labelPdfUrl ?? pdfBlobUrl ?? "#"}
-              target="_blank"
-              rel="noreferrer"
-              className="ml-auto inline-flex items-center gap-1 rounded bg-info px-3 py-1.5 text-[length:var(--ship-button)] font-semibold text-white"
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={resending}
+              onClick={() => void handleResendTracking()}
+              className={cn(
+                "inline-flex items-center gap-1 rounded border px-3 py-1.5 text-[length:var(--ship-button)] font-semibold disabled:opacity-50",
+                hasSyncFailure
+                  ? "border-danger bg-danger-tint text-danger hover:bg-danger/10"
+                  : "border-rule bg-surface text-ink-2 hover:bg-bg-elev",
+              )}
             >
-              <FileText size={12} />
-              Open label PDF
-            </a>
-          ) : (
-            <span className="ml-auto text-warn-strong">
-              Label PDF not saved — open the shipment in Veeqo to print it.
-            </span>
-          )}
+              {resending ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <RefreshCw size={12} />
+              )}
+              {hasSyncFailure ? "Resend tracking" : "Verify / Resend tracking"}
+            </button>
+            {group.labelPdfUrl || pdfBlobUrl ? (
+              <a
+                href={group.labelPdfUrl ?? pdfBlobUrl ?? "#"}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded bg-info px-3 py-1.5 text-[length:var(--ship-button)] font-semibold text-white"
+              >
+                <FileText size={12} />
+                Open label PDF
+              </a>
+            ) : (
+              <span className="text-warn-strong">
+                Label PDF not saved — open the shipment in Veeqo to print it.
+              </span>
+            )}
+          </div>
         </div>
       ) : (
         <div className="mt-3 space-y-2 border-t border-rule pt-3">

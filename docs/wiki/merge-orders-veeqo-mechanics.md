@@ -107,6 +107,31 @@ Walmart. Деньги списываются один раз.
 дубль заказа Walmart внутри Veeqo. К мержу отношения не имеет, но стоит
 проверить отдельно.
 
+## Подтверждение отгрузки вторых заказов Amazon напрямую через SP-API (2026-11-29)
+
+Инцидент на паре `114-8787171-2671448` (primary) + `114-7582210-6415451` (sibling),
+трек `385706900021` (FedEx Express Saver):
+- На первом заказе этикетка была куплена через **Amazon Buy Shipping** в Veeqo —
+  Amazon сам перевёл первый заказ в `Waiting for pickup`.
+- Для второго заказа `POST /api/shipping/merge/buy` передал в Veeqo `POST /shipments`
+  (`update_remote_order: true`) тот же `carrier_id` («Buy Shipping»). Veeqo локально
+  отметил второй заказ отгруженным (HTTP 201), но **на Amazon Seller Central
+  подтверждение отгрузки так и не дошло** — заказ остался висеть как `Unshipped (1)`,
+  хотя в Command Center горело зелёное `tracking sent ✓`.
+
+**Исправление:**
+- Для объединённых заказов Amazon (`channelKind === "amazon"`) вторые заказы теперь
+  подтверждаются **напрямую синхронно через Amazon SP-API**
+  (`POST /orders/v0/orders/{orderId}/shipmentConfirmation`, `src/lib/shipping/amazon-confirm-shipment.ts`),
+  с нормализованным реальным перевозчиком (`FedEx` / `UPS` / `USPS` / `DHL`, никогда
+  `Buy Shipping`) и очищенным `shippingMethod`. HTTP 204 от Amazon = подтверждено
+  на самом Seller Central; любая ошибка сразу сохраняется в `shipmentSyncError`.
+- Зеркальная отгрузка в Veeqo создаётся уже **после** подтверждения на Amazon с
+  `updateRemoteOrder: false` (чтобы очистить очередь Veeqo без повторной/битой отправки
+  на Amazon).
+- Добавлен маршрут `POST /api/shipping/merge/resend` и кнопка **Resend tracking**
+  (и **Verify / Resend tracking**) на купленной карточке `MergeGroupCard`.
+
 ## Связано с
 - [Merge Orders — Phase A1](merge-orders.md)
 - [Merge Orders — design notes](merge-orders-design.md)

@@ -3,7 +3,7 @@
  * Role required: Inventory and Order Tracking
  */
 
-import { spApiGet, MARKETPLACE_ID } from "./client";
+import { spApiGet, spApiPost, MARKETPLACE_ID } from "./client";
 
 export interface AmazonOrder {
   AmazonOrderId: string;
@@ -89,4 +89,44 @@ export async function getOrders(options: {
   } while (nextToken);
 
   return allOrders;
+}
+
+export interface ConfirmShipmentOrderItem {
+  orderItemId: string;
+  quantity: number;
+}
+
+export interface ConfirmShipmentPayload {
+  marketplaceId?: string;
+  packageDetail: {
+    packageReferenceId: string;
+    carrierCode: string;
+    carrierName?: string;
+    shippingMethod?: string;
+    trackingNumber: string;
+    shipDate: string;
+    orderItems: ConfirmShipmentOrderItem[];
+  };
+}
+
+/**
+ * Confirm shipment for an MFN Amazon order directly via SP-API Orders v0
+ * (`POST /orders/v0/orders/{orderId}/shipmentConfirmation`).
+ *
+ * Returns null on HTTP 204 (confirmed). Throws on any 4xx/5xx from Amazon.
+ * Uses `retries: 1` so an uncertain write is never auto-retried blindly.
+ */
+export async function confirmOrderShipment(
+  amazonOrderId: string,
+  payload: ConfirmShipmentPayload,
+  storeId = "store1",
+): Promise<void> {
+  await spApiPost(
+    `/orders/v0/orders/${encodeURIComponent(amazonOrderId)}/shipmentConfirmation`,
+    {
+      marketplaceId: payload.marketplaceId || MARKETPLACE_ID,
+      packageDetail: payload.packageDetail,
+    },
+    { storeId, retries: 1 },
+  );
 }
