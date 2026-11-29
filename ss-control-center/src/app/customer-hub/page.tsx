@@ -1,15 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ArrowRight, RefreshCw } from "lucide-react";
-import ExecutionPanel from "@/components/customer-hub/ExecutionPanel";
-import ScreenQueuePanel from "@/components/customer-hub/ScreenQueuePanel";
-import HubStatsCards from "@/components/customer-hub/HubStatsCards";
+import { RefreshCw } from "lucide-react";
+import HubStatsCards, {
+  type HubStatsData,
+} from "@/components/customer-hub/HubStatsCards";
 import StoreFilter from "@/components/customer-hub/StoreFilter";
 import PeriodFilter from "@/components/customer-hub/PeriodFilter";
 import LossesDashboard from "@/components/customer-hub/LossesDashboard";
 import CustomerHubTabs from "@/components/customer-hub/CustomerHubTabs";
 import MessagesTab from "@/components/customer-hub/MessagesTab";
+import type { QueueFilter } from "@/components/customer-hub/OpenCasesPanel";
 import AtozTab from "@/components/customer-hub/AtozTab";
 import ChargebacksTab from "@/components/customer-hub/ChargebacksTab";
 import FeedbackTab from "@/components/customer-hub/FeedbackTab";
@@ -17,84 +18,135 @@ import WalmartCaseModal from "@/components/customer-hub/WalmartCaseModal";
 import WalmartSyncButton from "@/components/customer-hub/WalmartSyncButton";
 import { Btn, PageHead, Sep } from "@/components/kit";
 
-interface HubStats {
-  responseNeeded: number | null;
-  urgentMessages: number;
-  activeAtoz: number | null;
-  activeChargebacks: number | null;
-  newFeedback: number | null;
-  totalConversations: number | null;
+const STATS_REFRESH_MS = 120_000;
+
+function readInitialTab(): string {
+  if (typeof window === "undefined") return "messages";
+  const sp = new URLSearchParams(window.location.search);
+  if (sp.get("message")) return "messages";
+  const t = sp.get("tab");
+  if (t && ["messages", "atoz", "chargebacks", "feedback"].includes(t)) {
+    return t;
+  }
+  return "messages";
 }
 
 export default function CustomerHubPage() {
   const [storeFilter, setStoreFilter] = useState("all");
   const [period, setPeriod] = useState(30);
-  const [activeTab, setActiveTab] = useState("messages");
-  // Deep link: /customer-hub?tab=atoz (Dashboard A-to-Z chip) etc.
-  useEffect(() => {
-    const t = new URLSearchParams(window.location.search).get("tab");
-    if (t && ["messages", "atoz", "chargebacks", "feedback"].includes(t)) setActiveTab(t);
-  }, []);
-  const [stats, setStats] = useState<HubStats>({
-    responseNeeded: null,
-    urgentMessages: 0,
-    activeAtoz: null,
-    activeChargebacks: null,
-    newFeedback: null, totalConversations: null,
-  });
-  const [syncedAt, setSyncedAt] = useState<string>(new Date().toISOString());
-  const [refreshError,setRefreshError]=useState<string|null>(null);
-  const [refreshNotice,setRefreshNotice]=useState<string|null>(null);
-  const [processRequest,setProcessRequest]=useState(0);
+  const [activeTab, setActiveTab] = useState<string>(readInitialTab);
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
+  const [stats, setStats] = useState<HubStatsData | null>(null);
+  const [syncedAt, setSyncedAt] = useState<string>("initial");
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
+    let active = true;
     const params = new URLSearchParams({
       period: String(period),
       store: storeFilter,
     });
-    const refresh = () => fetch(`/api/customer-hub/stats?${params.toString()}`)
-      .then(async r => { if(!r.ok) throw Error(`HTTP ${r.status}`); return r.json(); })
-      .then((data) =>
-        setStats({
-          responseNeeded: data.responseNeeded ?? null,
-          urgentMessages: data.urgentMessages ?? 0,
-          activeAtoz: data.activeAtoz ?? null,
-          activeChargebacks: data.activeChargebacks ?? null,
-          newFeedback: data.newFeedback ?? null, totalConversations: data.totalConversations ?? null,
+    const refresh = () =>
+      fetch(`/api/customer-hub/stats?${params.toString()}`, {
+        cache: "no-store",
+      })
+        .then(async (r) => {
+          const d = await r.json();
+          if (!r.ok) throw Error(d.error || `HTTP ${r.status}`);
+          return d;
         })
-      )
-      .catch(() => setStats(s => ({ ...s, responseNeeded: null, activeAtoz: null, activeChargebacks: null, newFeedback: null, totalConversations: null })));
-    window.addEventListener("cs-mail-refresh",refresh);
+        .then((data) => {
+          if (!active) return;
+          setStats({
+            responseNeeded: data.responseNeeded ?? null,
+            overSla: data.overSla ?? null,
+            dueUnder6h: data.dueUnder6h ?? null,
+            urgentMessages: data.urgentMessages ?? null,
+            activeAtoz: data.activeAtoz ?? null,
+            activeChargebacks: data.activeChargebacks ?? null,
+            newFeedback: data.newFeedback ?? null,
+            queue: data.queue ?? null,
+            metadata: data.metadata,
+            errors: data.errors,
+          });
+        })
+        .catch(() => {
+          if (!active) return;
+          setStats((prev) => ({
+            responseNeeded: null,
+            overSla: null,
+            dueUnder6h: null,
+            urgentMessages: null,
+            activeAtoz: null,
+            activeChargebacks: null,
+            newFeedback: null,
+            queue: prev?.queue ?? null,
+            errors: { all: "Counters unavailable; refresh to retry" },
+          }));
+        });
+    window.addEventListener("cs-mail-refresh", refresh);
     void refresh();
-    const timer = setInterval(refresh, 60_000);
-    return () => {clearInterval(timer);window.removeEventListener("cs-mail-refresh",refresh);};
-  }, [period, storeFilter, syncedAt]);
+    const timer = setInterval(refresh, STATS_REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener("cs-mail-refresh", refresh);
+    };
+  }, [period, storeFilter]);
 
   async function syncNow() {
-    setSyncing(true); setRefreshError(null); setRefreshNotice(null);
+    setSyncing(true);
+    setRefreshError(null);
+    setRefreshNotice(null);
     try {
-      const results=await Promise.all(['/api/customer-hub/screen-inbox','/api/customer-hub/stats'].map(url=>fetch(url,{cache:'no-store'})));
-      for(const r of results) {const d=await r.json();if(!r.ok)throw Error(d.error||`HTTP ${r.status}`);if(d.errors && !Array.isArray(d.errors) && Object.keys(d.errors).length)throw Error(Object.values(d.errors).join('; '));}
+      const r = await fetch(
+        `/api/customer-hub/stats?period=${period}&store=${encodeURIComponent(storeFilter)}`,
+        { cache: "no-store" }
+      );
+      const d = await r.json();
+      if (!r.ok) throw Error(d.error || `HTTP ${r.status}`);
       window.dispatchEvent(new Event("cs-mail-refresh"));
-      setSyncedAt(new Date().toISOString());
-      setRefreshNotice("View refreshed. Current queue requires fresh Seller Central screen evidence.");
-    } catch(e) {setRefreshError(e instanceof Error ? e.message : "Refresh failed");} finally {
+      setSyncedAt(String(Date.now()));
+      setRefreshNotice("Queue, KPIs, and cross-check refreshed.");
+    } catch (e) {
+      setRefreshError(e instanceof Error ? e.message : "Refresh failed");
+    } finally {
       setSyncing(false);
     }
   }
 
+  const handleQueueFilterSelect = (filter: QueueFilter) => {
+    setActiveTab("messages");
+    setQueueFilter(filter);
+    if (
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      window.requestAnimationFrame(() => {
+        document
+          .getElementById("open-cases-panel")
+          ?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  };
+
+  const title =
+    typeof stats?.responseNeeded === "number"
+      ? `Customer Hub · ${stats.responseNeeded} awaiting reply`
+      : "Customer Hub";
+
   return (
     <div className="space-y-5">
       <PageHead
-        title={`Ждут ответа: ${stats.responseNeeded ?? "Не проверено"}`}
-        
+        title={title}
         subtitle={
           <>
-            <span>Customer Hub · Seller Central</span>
+            <span>Amazon 24-hour buyer messaging</span>
             <Sep />
             <span className="font-mono text-[10.5px] uppercase tracking-wider text-ink-3">
-              Прямой экранный снимок · без почтовых предположений
+              Mail-driven queue · Seller Central cross-check
             </span>
           </>
         }
@@ -111,43 +163,53 @@ export default function CustomerHubPage() {
             </Btn>
             <WalmartSyncButton />
             <WalmartCaseModal />
-            <Btn variant="primary" icon={<ArrowRight size={13} />} onClick={()=>{setActiveTab("messages");setProcessRequest(n=>n+1);setRefreshNotice("Исполнение приостановлено: нужна проверка ветки на VPS. Ничего не отправлено.");}}>
-              Process next
-            </Btn>
           </>
         }
       />
 
-      {refreshError && <p role="alert" className="text-danger">{refreshError}</p>}
-      {refreshNotice && <p role="status" className="text-sm text-ink-2">{refreshNotice}</p>}
-      <ScreenQueuePanel />
-      <ExecutionPanel />
+      {refreshError && (
+        <p role="alert" className="text-sm text-destructive">
+          {refreshError}
+        </p>
+      )}
+      {refreshNotice && (
+        <p role="status" className="text-sm text-ink-2">
+          {refreshNotice}
+        </p>
+      )}
 
-      {/* KPI row */}
+      {/* KPI tiles: 3 live queue drill-down tiles + 3 plain no-source tiles */}
       <HubStatsCards
         period={period}
         store={storeFilter}
-        onCardClick={(tab: string, history?: boolean) => {setActiveTab(tab); if(history)setPeriod(365);}}
+        stats={stats}
+        activeTab={activeTab}
+        activeQueueFilter={queueFilter}
+        onQueueFilterSelect={handleQueueFilterSelect}
+        onCardClick={(tab: string, history?: boolean) => {
+          setActiveTab(tab);
+          if (history) setPeriod(365);
+        }}
       />
 
-      {/* Losses dashboard — collapsible */}
-      <LossesDashboard
-        key={`${period}-${storeFilter}-${syncedAt}`}
-        period={period}
-        store={storeFilter}
-      />
-
-      {/* Tabs — plaque style from mockup */}
+      {/* Tabs — Messages opens with OpenCasesPanel as primary block */}
       <CustomerHubTabs
         activeTab={activeTab}
         onTabChange={setActiveTab}
         counts={{
-          messages: stats.responseNeeded,
-          atoz: stats.activeAtoz,
-          chargebacks: stats.activeChargebacks,
-          feedback: stats.newFeedback,
+          messages: stats ? stats.responseNeeded : undefined,
+          atoz: stats?.activeAtoz ?? null,
+          chargebacks: stats?.activeChargebacks ?? null,
+          feedback: stats?.newFeedback ?? null,
         }}
-        messagesContent={<MessagesTab period={period} processRequest={processRequest} />}
+        messagesContent={
+          <MessagesTab
+            period={period}
+            storeFilter={storeFilter}
+            queueFilter={queueFilter}
+            onQueueFilterChange={setQueueFilter}
+          />
+        }
         atozContent={
           <AtozTab
             key={`atoz-${period}-${storeFilter}-${syncedAt}`}
@@ -163,6 +225,13 @@ export default function CustomerHubPage() {
           />
         }
         feedbackContent={<FeedbackTab key={syncedAt} />}
+      />
+
+      {/* Collapsible historical losses summary */}
+      <LossesDashboard
+        key={`${period}-${storeFilter}-${syncedAt}`}
+        period={period}
+        store={storeFilter}
       />
     </div>
   );

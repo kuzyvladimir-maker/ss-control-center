@@ -4,7 +4,12 @@ import { MessageSquare, Scale, CreditCard, Star } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface CustomerHubTabsProps {
-  counts: { messages: number | null; atoz: number | null; chargebacks: number | null; feedback: number | null };
+  counts: {
+    messages: number | null | undefined;
+    atoz: number | null;
+    chargebacks: number | null;
+    feedback: number | null;
+  };
   messagesContent: React.ReactNode;
   atozContent: React.ReactNode;
   chargebacksContent: React.ReactNode;
@@ -18,7 +23,8 @@ interface TabDef {
   title: string;
   meta: string;
   icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
-  count: number | null;
+  count: number | null | undefined;
+  showUnknownBadge?: boolean;
   urgent?: boolean;
 }
 
@@ -34,30 +40,31 @@ export default function CustomerHubTabs({
   const tabs: TabDef[] = [
     {
       key: "messages",
-      title: "Переписки",
-      meta: "Число рядом — ждут ответа",
+      title: "Messages",
+      meta: "Open cases · 24h Amazon SLA",
       icon: MessageSquare,
       count: counts.messages,
+      showUnknownBadge: true,
       urgent: (counts.messages ?? 0) > 0,
     },
     {
       key: "atoz",
       title: "A-to-Z claims",
-      meta: "Manual records · import unavailable",
+      meta: "No live source · manual archive",
       icon: Scale,
       count: counts.atoz,
     },
     {
       key: "chargebacks",
       title: "Chargebacks",
-      meta: "Gmail seller-notify",
+      meta: "No live source · mail archive",
       icon: CreditCard,
       count: counts.chargebacks,
     },
     {
       key: "feedback",
       title: "Feedback",
-      meta: "Manual records · import unavailable",
+      meta: "No live source · manual records",
       icon: Star,
       count: counts.feedback,
     },
@@ -70,6 +77,10 @@ export default function CustomerHubTabs({
         {tabs.map((t) => {
           const Icon = t.icon;
           const active = t.key === activeTab;
+          const showBadge =
+            typeof t.count === "number"
+              ? t.count > 0
+              : t.count === null && Boolean(t.showUnknownBadge);
           return (
             <button
               key={t.key}
@@ -105,18 +116,20 @@ export default function CustomerHubTabs({
                   {t.meta}
                 </div>
               </div>
-              {(t.count === null || t.count > 0) && (
+              {showBadge && (
                 <span
                   className={cn(
                     "inline-flex h-[20px] min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-semibold tabular",
                     t.urgent
                       ? "bg-warn-tint text-warn-strong"
-                      : active
-                        ? "bg-green text-green-cream"
-                        : "bg-bg-elev text-ink-2"
+                      : t.count === null
+                        ? "bg-danger-tint text-destructive"
+                        : active
+                          ? "bg-green text-green-cream"
+                          : "bg-bg-elev text-ink-2"
                   )}
                 >
-                  {t.count ?? "?"}
+                  {t.count ?? "!"}
                 </span>
               )}
             </button>

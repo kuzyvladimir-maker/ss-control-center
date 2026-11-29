@@ -473,17 +473,8 @@ export default function MessageDetail({
   const [translatingEn, setTranslatingEn] = useState(false);
   const [translatingRu, setTranslatingRu] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [sending, setSending] = useState(false);
-  // Send-error state — can be a red error (auth/role/config) or a
-  // yellow "messaging closed" hint (Amazon gating the action per-order).
-  // The sender endpoint returns messagingClosed:true when the order is
-  // outside Amazon's buyer-seller-messaging window or the specific
-  // action is not in the allowed list — that's operational, not a bug.
-  const [sendError, setSendError] = useState<{
-    message: string;
-    messagingClosed?: boolean;
-    allowedActions?: string[];
-  } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [transportEnabled, setTransportEnabled] = useState(false);
   const [sentFlash, setSentFlash] = useState(false);
   const [statusUpdating, setStatusUpdating] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -525,7 +516,21 @@ export default function MessageDetail({
   };
 
   useEffect(() => {
+    let active = true;
     fetchDetail();
+    fetch("/api/customer-hub/executions", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d && typeof d.transportEnabled === "boolean") {
+          setTransportEnabled(d.transportEnabled);
+        }
+      })
+      .catch(() => {
+        if (active) setTransportEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messageId]);
 
@@ -549,7 +554,7 @@ export default function MessageDetail({
     const text = editMode
       ? editText
       : message?.editedResponse || message?.suggestedResponse || "";
-    navigator.clipboard.writeText(text);
+    void navigator.clipboard?.writeText?.(text);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -702,6 +707,7 @@ export default function MessageDetail({
 
   const handleFix = async () => {
     setFixing(true);
+    setActionError(null);
     try {
       const res = await fetch(`/api/customer-hub/messages/${messageId}`, {
         method: "POST",
@@ -714,9 +720,7 @@ export default function MessageDetail({
       }
       await fetchDetail();
     } catch (err) {
-      setSendError({
-        message: err instanceof Error ? err.message : "Fix failed",
-      });
+      setActionError(err instanceof Error ? err.message : "Fix failed");
     } finally {
       setFixing(false);
     }
@@ -725,6 +729,7 @@ export default function MessageDetail({
   const handleRewrite = async (style: string) => {
     setRewriting(style);
     setRewriteMenuOpen(false);
+    setActionError(null);
     try {
       const res = await fetch(`/api/customer-hub/messages/${messageId}`, {
         method: "POST",
@@ -737,9 +742,7 @@ export default function MessageDetail({
       }
       await fetchDetail();
     } catch (err) {
-      setSendError({
-        message: err instanceof Error ? err.message : "Rewrite failed",
-      });
+      setActionError(err instanceof Error ? err.message : "Rewrite failed");
     } finally {
       setRewriting(null);
     }
@@ -776,48 +779,6 @@ export default function MessageDetail({
       );
     } finally {
       setStatusUpdating(false);
-    }
-  };
-
-  const handleSend = async () => {
-    if (!message) return;
-    const text = message.editedResponse || message.suggestedResponse || "";
-    if (!text) {
-      setSendError({ message: "No response text to send" });
-      return;
-    }
-    const ok = window.confirm(
-      `Send this response to ${message.customerName || "the customer"} via SP-API Messaging?\n\nThis cannot be undone.`
-    );
-    if (!ok) return;
-
-    setSending(true);
-    setSendError(null);
-    try {
-      const res = await fetch(
-        `/api/customer-hub/messages/${messageId}/send`,
-        { method: "POST" }
-      );
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        setSendError({
-          message: data.error || `HTTP ${res.status}`,
-          messagingClosed: data.messagingClosed === true,
-          allowedActions: Array.isArray(data.allowedActions)
-            ? data.allowedActions
-            : undefined,
-        });
-        return;
-      }
-      setSentFlash(true);
-      setTimeout(() => setSentFlash(false), 3000);
-      await fetchDetail();
-    } catch (err) {
-      setSendError({
-        message: err instanceof Error ? err.message : "Send failed",
-      });
-    } finally {
-      setSending(false);
     }
   };
 
@@ -1240,9 +1201,13 @@ export default function MessageDetail({
             )}
 
             <div className="flex flex-wrap items-center gap-2 mt-2">
-              <Button variant="outline" size="sm" onClick={handleCopy}>
+              <Button
+                size="sm"
+                onClick={handleCopy}
+                className="bg-green text-green-cream hover:bg-green-deep"
+              >
                 <ClipboardCopy size={12} className="mr-1" />
-                {copied ? "Copied!" : "Copy"}
+                {copied ? "Copied!" : "Copy reply"}
               </Button>
               {!editMode && (
                 <Button
@@ -1315,47 +1280,23 @@ export default function MessageDetail({
                   Responded in Seller Central
                 </Button>
               )}
-              <Button
-                size="sm"
-                onClick={handleSend}
-                disabled={sending || m.status === "SENT" || m.status === "RESOLVED"}
-                className={`${m.status !== "SENT" && m.status !== "RESOLVED" ? "" : "ml-auto"} bg-green hover:bg-green-deep`}
-              >
-                {sending ? (
-                  <Loader2 size={12} className="animate-spin mr-1" />
-                ) : null}
-                {m.status === "SENT" || m.status === "RESOLVED"
-                  ? "Already sent"
-                  : "Send to buyer"}
-              </Button>
             </div>
-            {sendError && sendError.messagingClosed && (
-              <div className="mt-2 rounded-md border border-warn/30 bg-warn-tint text-warn-strong text-xs px-3 py-2 flex items-start gap-2">
-                <span className="shrink-0">⚠️</span>
-                <div>
-                  <div className="font-semibold mb-0.5">
-                    Send in Seller Central
-                  </div>
-                  <div className="text-warn-strong">{sendError.message}</div>
-                  <div className="text-[10px] text-warn-strong mt-1">
-                    Next step: reply in Amazon Seller Central manually, then
-                    click <b>&ldquo;Responded in Seller Central&rdquo;</b>{" "}
-                    below to mark this case as sent.
-                  </div>
-                </div>
-              </div>
-            )}
-            {sendError && !sendError.messagingClosed && (
+            <p className="mt-2 text-xs text-ink-2">
+              {transportEnabled
+                ? "After approval the VPS agent sends it and confirms"
+                : "Send this text in Seller Central; the hub closes the case when Amazon's confirmation arrives"}
+            </p>
+            {actionError && (
               <div className="mt-2 rounded-md border border-danger bg-danger-tint text-danger text-xs px-3 py-2 flex items-start gap-2">
                 <span className="shrink-0">❌</span>
                 <div className="font-mono text-[11px] break-all">
-                  {sendError.message}
+                  {actionError}
                 </div>
               </div>
             )}
             {sentFlash && (
               <p className="text-xs text-green mt-2">
-                ✓ Sent to the buyer
+                ✓ Marked as responded in Seller Central
               </p>
             )}
           </div>
