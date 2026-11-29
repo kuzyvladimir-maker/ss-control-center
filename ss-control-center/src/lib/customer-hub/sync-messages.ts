@@ -260,6 +260,9 @@ export async function syncBuyerMessagesFromGmail(
                   amazonOrderId: enriched.amazonOrderId,
                   direction: "incoming",
                   id: { not: saved.id },
+                  // A row read off the Seller Central screen is the same
+                  // message seen twice, not one more complaint.
+                  NOT: { source: "screenshot" },
                 },
               });
               if (previousCount > 0) {

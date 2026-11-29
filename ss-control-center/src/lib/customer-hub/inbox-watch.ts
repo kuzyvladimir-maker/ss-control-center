@@ -74,6 +74,8 @@ export interface OpenCase {
   /** Oldest unanswered message: Amazon's clock starts there. */
   receivedAt: Date;
   newestCreatedAt: Date;
+  /** When the buyer's latest message arrived (Amazon's time, else the hub's). */
+  newestReceivedAt: Date;
   card: { id: string; status: string; version: number; createdAt: Date; publishedAt: Date | null; telegramMessageId: string | null } | null;
   sendTask: { id: string; status: string; createdAt: Date } | null;
   lookupTask: { id: string; status: string; createdAt: Date } | null;
@@ -162,6 +164,7 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
       messageIds: list.map((m) => m.id),
       receivedAt,
       newestCreatedAt: newest.createdAt,
+      newestReceivedAt: newest.receivedAt || newest.createdAt,
       card: card
         ? { id: card.id, status: card.status, version: card.version, createdAt: card.createdAt, publishedAt: card.publishedAt, telegramMessageId: card.telegramMessageId }
         : null,
@@ -451,7 +454,10 @@ export async function reconcileInbox(opts: { now?: Date; budgetMs?: number; dryR
   const built: ReconcileResult["built"] = [];
   let deferred = 0;
   for (const c of cases) {
-    if (c.covered || c.aged || c.receivedAt < since) continue;
+    // The hold is on the NEWEST message: a follow-up that arrived after it gets
+    // its card even when the case began before (2026-11-29: the buyer's second
+    // message sat without a card because the first one predated the hold).
+    if (c.covered || c.aged || c.newestReceivedAt < since) continue;
     if (now.getTime() - c.newestCreatedAt.getTime() < FRESH_SYNC_MIN * 60_000) continue;
     if (opts.dryRun) {
       built.push({ messageId: c.messageId, stage: "WOULD_BUILD" });
