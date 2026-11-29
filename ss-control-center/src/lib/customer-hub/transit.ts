@@ -18,13 +18,30 @@ export interface TransitEvent {
   description?: string | null;
   status?: string | null;
   location?: string | null;
+  /**
+   * The carrier's ORIGINAL timestamp with its UTC offset
+   * ("2026-08-05T01:30:00-04:00"), when the carrier gives one (FedEx). `date`
+   * and `time` stay local to the scan; this is the only field that can be
+   * compared with a deadline in another time zone.
+   */
+  instant?: string | null;
 }
 
 export interface TransitFacts {
   /** First scan where the carrier actually had the package. */
   firstCarrierScan: string | null;
   delivered: string | null;
+  /**
+   * Hours between the first carrier scan and the delivery scan, rounded for
+   * display. Null unless BOTH scans carry a time of day: a missing time is
+   * never replaced by a guessed one (a noon substitute once turned an unknown
+   * trip into "51 hours" and flipped the decision).
+   */
   transitHours: number | null;
+  /** The same figure before rounding — the one every threshold is compared with. */
+  transitHoursExact: number | null;
+  /** The first carrier scan's original timestamp with its UTC offset, when the carrier gave one. */
+  firstCarrierScanInstant: string | null;
   /** Delivered-event wording worth quoting ("Left at front door", "Received by …"). */
   deliveryDetail: string | null;
   /** Most recent scan (any event), "YYYY-MM-DD HH:MM" — the latest known position. */
@@ -47,10 +64,33 @@ export interface TransitFacts {
   daysInTransit: number | null;
 }
 
+const OFFSET_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+/** A timestamp string that carries its own UTC offset, or null. */
+export function instantWithOffset(value: string | null | undefined): string | null {
+  const s = (value || "").trim();
+  return s && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && OFFSET_RE.test(s) && Number.isFinite(Date.parse(s)) ? s : null;
+}
+
+/**
+ * ORDERING key only. An event without a time of day is placed at noon of its
+ * day so the list can be sorted; that noon is never used as a fact.
+ */
 function at(e: TransitEvent): number | null {
+  const instant = instantWithOffset(e.instant);
+  if (instant) return Date.parse(instant);
   if (!e.date) return null;
   const t = Date.parse(`${e.date}T${(e.time || "12:00").slice(0, 5)}:00Z`);
   return Number.isNaN(t) ? null : t;
+}
+
+/** The moment of a scan as a FACT: null when the scan has no time of day. */
+function moment(e: TransitEvent): { t: number; kind: "instant" | "local" } | null {
+  const instant = instantWithOffset(e.instant);
+  if (instant) return { t: Date.parse(instant), kind: "instant" };
+  if (!e.date || !e.time || !/^\d{2}:\d{2}/.test(e.time)) return null;
+  const t = Date.parse(`${e.date}T${e.time.slice(0, 5)}:00Z`);
+  return Number.isNaN(t) ? null : { t, kind: "local" };
 }
 
 const LABEL_ONLY_RE =
@@ -69,11 +109,42 @@ function isCarrierScan(e: TransitEvent): boolean {
  */
 const HANDED_TO_PICKUP_POINT_RE = /access point|for (?:customer )?pick ?-?up|available for pick ?-?up|held for pick ?-?up/i;
 
+const PICKUP_PLACE = "access point|pick ?-?up (?:point|location)|parcel locker|locker|post office|will call|customer center";
+/** "Picked up by customer at UPS Access Point" — the buyer HAS it, whatever the status code says. */
+const COLLECTED_RE =
+  /picked up by (?:the )?(?:customer|recipient|consignee|addressee|receiver)|collected by (?:the )?(?:customer|recipient|consignee|addressee|receiver)|(?:customer|recipient|consignee) (?:has )?(?:picked up|collected)/i;
+/** "Departed UPS Access Point" — the parcel is no longer there; nobody can collect it. */
+const LEFT_POINT_RE = new RegExp(
+  `\\b(?:departed|departing|leaving|removed from|picked up from|collected from|returned from|returning from)\\b[^.]{0,40}\\b(?:${PICKUP_PLACE})\\b` +
+    `|\\b(?:has |have )?left (?!at\\b|in\\b|inside\\b|with\\b|on\\b|by\\b|for\\b)(?:from )?(?:the |a |an )?(?:[A-Za-z]+ ){0,2}?(?:${PICKUP_PLACE})\\b` +
+    `|\\b(?:${PICKUP_PLACE})\\b[^.]{0,40}\\b(?:return(?:ed|ing)? to (?:the )?(?:sender|shipper)|no longer (?:at|available|held)|not (?:collected|picked up)|hold (?:period|time) (?:has )?expired)\\b`,
+  "i"
+);
+
+/**
+ * What ONE scan says about a pickup point. Three different states that used
+ * to be read as one ("waiting"):
+ *   waiting   — the parcel sits at the point for the buyer to collect;
+ *   collected — the buyer picked it up there: that is a delivery;
+ *   left      — the parcel departed the point (returned, moved on): the buyer
+ *               must not be sent there.
+ */
+export type PickupPointState = "waiting" | "collected" | "left";
+
+export function pickupPointState(description: string | null | undefined): PickupPointState | null {
+  const text = description || "";
+  if (COLLECTED_RE.test(text)) return "collected";
+  if (LEFT_POINT_RE.test(text)) return "left";
+  if (PICKUP_HOLD_RE.test(text)) return "waiting";
+  return null;
+}
+
 function isDelivered(e: TransitEvent): boolean {
   const text = e.description || "";
-  // "Picked up by customer at UPS Access Point" — the buyer HAS it: a delivery.
-  const collected = /picked up by (?:the )?(?:customer|recipient|consignee|addressee)|collected by/i.test(text);
-  if (HANDED_TO_PICKUP_POINT_RE.test(text) && !collected) return false;
+  // The buyer collected it: a delivery, with or without the carrier's code "D".
+  if (COLLECTED_RE.test(text)) return true;
+  // Handed to a pickup point, or already gone from it: not with the buyer.
+  if (LEFT_POINT_RE.test(text) || HANDED_TO_PICKUP_POINT_RE.test(text)) return false;
   return (e.status || "").toUpperCase() === "D" || (/\bdelivered\b/i.test(text) && !/not (?:be )?delivered|undelivered|delivery attempt/i.test(text));
 }
 
@@ -92,11 +163,18 @@ export function transitFacts(
   const first = list.find(isCarrierScan) || null;
   const delivered = [...list].reverse().find(isDelivered) || null;
   const last = list.length ? list[list.length - 1] : null;
-  let transitHours: number | null = null;
+  // Hours are a fact only when both scans carry a time of day, measured the
+  // same way (both with a UTC offset, or both local to their scan).
+  let transitHoursExact: number | null = null;
   if (first && delivered) {
-    const h = ((at(delivered) as number) - (at(first) as number)) / 3_600_000;
-    transitHours = h >= 0 ? Math.round(h) : null;
+    const a = moment(first);
+    const b = moment(delivered);
+    if (a && b && a.kind === b.kind) {
+      const h = (b.t - a.t) / 3_600_000;
+      transitHoursExact = h >= 0 ? h : null;
+    }
   }
+  const transitHours = transitHoursExact === null ? null : Math.round(transitHoursExact);
   let daysInTransit: number | null = null;
   if (first) {
     const end = delivered ? (at(delivered) as number) : now.getTime();
@@ -118,6 +196,8 @@ export function transitFacts(
     firstCarrierScan: first ? label(first) : null,
     delivered: delivered ? label(delivered) : null,
     transitHours,
+    transitHoursExact,
+    firstCarrierScanInstant: first ? instantWithOffset(first.instant) : null,
     deliveryDetail: detail || null,
     lastScan: last ? label(last) : null,
     lastLocation: (last?.location || "").trim() || null,
@@ -139,8 +219,16 @@ const PICKUP_HOLD_RE =
   /access point|held (?:at|for)|hold (?:at|for)|holding (?:at|for)|available for pick ?-?up|ready for pick ?-?up|awaiting (?:customer )?pick ?-?up|customer pick ?-?up|notice (?:was )?left|parcel locker|at (?:the )?(?:local )?post office|pick ?-?up location|will call/i;
 
 export interface PickupHold {
+  /** The parcel is at the point NOW, for the buyer to collect. */
   waiting: boolean;
-  /** "YYYY-MM-DD HH:MM" of the hold scan. */
+  /**
+   * waiting / collected (the buyer picked it up — a delivery) / left (the
+   * parcel departed the point). Null when no pickup point is involved.
+   */
+  state: PickupPointState | null;
+  /** Some scan in the history placed the parcel at a pickup point. */
+  everAtPickupPoint: boolean;
+  /** "YYYY-MM-DD HH:MM" of the scan the state is read from. */
   at: string | null;
   /** Carrier wording, quoted as is. */
   wording: string | null;
@@ -148,21 +236,28 @@ export interface PickupHold {
 }
 
 export function pickupHold(events: TransitEvent[] | null | undefined): PickupHold {
-  const none: PickupHold = { waiting: false, at: null, wording: null, location: null };
+  const none: PickupHold = { waiting: false, state: null, everAtPickupPoint: false, at: null, wording: null, location: null };
   const list = (events || []).filter((e) => at(e) !== null);
   if (!list.length) return none;
   list.sort((a, b) => (at(a) as number) - (at(b) as number));
-  if (list.some(isDelivered)) return none;
-  // The hold must be the carrier's latest word: a parcel that moved on after a
+  const everAtPickupPoint = list.some((e) => pickupPointState(e.description) === "waiting" || HANDED_TO_PICKUP_POINT_RE.test(e.description || ""));
+  const describe = (e: TransitEvent, state: PickupPointState, waiting: boolean): PickupHold => ({
+    waiting,
+    state,
+    everAtPickupPoint,
+    at: label(e),
+    wording: (e.description || "").trim() || null,
+    location: (e.location || "").trim() || null,
+  });
+  const delivered = [...list].reverse().find(isDelivered);
+  if (delivered) return pickupPointState(delivered.description) === "collected" ? describe(delivered, "collected", false) : { ...none, everAtPickupPoint };
+  // The state must be the carrier's latest word: a parcel that moved on after a
   // "notice left" scan is no longer waiting anywhere.
   const last = list[list.length - 1];
-  if (!PICKUP_HOLD_RE.test(last.description || "")) return none;
-  return {
-    waiting: true,
-    at: label(last),
-    wording: (last.description || "").trim() || null,
-    location: (last.location || "").trim() || null,
-  };
+  const state = pickupPointState(last.description);
+  if (state === "left") return describe(last, "left", false);
+  if (state !== "waiting") return { ...none, everAtPickupPoint };
+  return describe(last, "waiting", true);
 }
 
 /**

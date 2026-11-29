@@ -34,7 +34,10 @@ test("unverified tracking: drops 'in transit' claim and the carrier ETA", () => 
   const out = scrubBuyerReply(input, false);
   assert.ok(!/in transit/i.test(out), "no in-transit claim");
   assert.ok(!/scheduled for delivery/i.test(out), "no carrier ETA");
-  assert.ok(/has been shipped with UPS/.test(out), "neutral 'has been shipped' kept");
+  // Review of 2026-11-29 (finding 13): with only a label, "has been shipped" is
+  // as unproven as "in transit" — the scrubber states the label fact.
+  assert.ok(!/package (?:is|has been) (?:already )?(?:in transit|shipped)/i.test(out), "the package is not said to be shipped without a carrier scan");
+  assert.ok(/has a shipping label created with UPS/.test(out), "the label fact is stated");
   assert.ok(/unable to cancel it/.test(out), "rest of the sentence survives");
 });
 

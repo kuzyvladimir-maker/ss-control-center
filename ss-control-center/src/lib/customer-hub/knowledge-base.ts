@@ -9,7 +9,7 @@
  */
 
 import { prisma } from "@/lib/prisma";
-import { conflictsWithCurrentRules, predictProblemTypes, rankKnowledgeBase } from "./kb-retrieval";
+import { conflictsWithCurrentRules, exampleConflictsWithDecision, predictProblemTypes, rankKnowledgeBase, type ExampleDecisionContext } from "./kb-retrieval";
 import { REFUND_ACTIONS, refundBasis } from "./refund-rule";
 
 export interface KnowledgeBaseEntryInput {
@@ -69,6 +69,12 @@ export async function findRelevantCases(
     productType?: string | null;
     channel?: string | null;
     shippingMismatch?: boolean;
+    /**
+     * The decision already selected for this order. Examples whose action the
+     * order's proven facts do not lead to are not shown (kb-retrieval.ts →
+     * exampleConflictsWithDecision).
+     */
+    decision?: ExampleDecisionContext | null;
   },
   limit = 4
 ) {
@@ -91,7 +97,8 @@ export async function findRelevantCases(
   const usable = rows.filter(
     (r) =>
       (!REFUND_ACTIONS.has(r.correctAction) || refundBasis({ customerMessage: r.customerSaid }).allowed) &&
-      conflictsWithCurrentRules(r) === null
+      conflictsWithCurrentRules(r) === null &&
+      exampleConflictsWithDecision(r, input.decision) === null
   );
   const ranked = rankKnowledgeBase(
     usable,

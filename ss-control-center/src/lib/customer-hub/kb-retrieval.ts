@@ -190,6 +190,66 @@ export function conflictsWithCurrentRules(row: {
   return null;
 }
 
+/** One canonical action for the many spellings in the examples table. */
+export type ExampleAction = "refund" | "replacement" | "redirect_amazon" | "no_refund" | "clarify" | "investigate" | "cancel" | "info";
+
+export function canonicalExampleAction(action: string | null | undefined): ExampleAction {
+  const a = (action || "").toLowerCase();
+  if (/no_refund|no refund|declin|deny|denied|refus/.test(a)) return "no_refund";
+  if (/refund/.test(a)) return "refund";
+  if (/replac|resend|re-?ship|send_missing/.test(a)) return "replacement";
+  if (/redirect|amazon|atoz|a-to-z|a_to_z/.test(a)) return "redirect_amazon";
+  if (/clarif|photo|ask/.test(a)) return "clarify";
+  if (/investigat|owner|escalat/.test(a)) return "investigate";
+  if (/cancel/.test(a)) return "cancel";
+  return "info";
+}
+
+/** Which example actions agree with one action of the current decision. */
+const EXAMPLE_ACTIONS_FOR: Record<string, ExampleAction[]> = {
+  redirect_amazon: ["redirect_amazon"],
+  clarify: ["clarify"],
+  no_refund: ["no_refund"],
+  investigate: ["investigate"],
+  replacement: ["replacement"],
+  full_refund: ["refund", "cancel"],
+  partial_refund: ["refund"],
+  none: ["info"],
+  reassure: ["info"],
+};
+
+/** The part of a decision the example filter needs (decision-facts.ts → DecisionPlan). */
+export interface ExampleDecisionContext {
+  pattern: string;
+  action: string | null;
+  /** MATRIX_PATTERN only: the actions the proven facts permit. */
+  allowedActions?: string[];
+}
+
+/**
+ * Does an example agree with what the CURRENT decision has proven? An example
+ * is a worked answer to another order: its action is right for this one only
+ * if this order's facts lead to the same action.
+ *   • a preselected action → only examples with that action;
+ *   • the fallback branch (no action preselected) → only examples whose action
+ *     is among the pinned permitted ones.
+ * Until this filter an owner example "thawed → redirect to Amazon" was shown
+ * for a bare thawing complaint whose A-to-z conditions were proven by nothing,
+ * and the fallback branch had no action to check the draft against.
+ * Returns the reason the example is hidden, or null when it may be shown.
+ */
+export function exampleConflictsWithDecision(row: { problemType: string; correctAction: string }, decision: ExampleDecisionContext | null | undefined): string | null {
+  if (!decision) return null;
+  const example = canonicalExampleAction(row.correctAction);
+  const permitted = decision.action
+    ? EXAMPLE_ACTIONS_FOR[decision.action] ?? []
+    : [...new Set((decision.allowedActions ?? []).flatMap((a) => EXAMPLE_ACTIONS_FOR[a] ?? []))];
+  if (!decision.action && !decision.allowedActions) return null;
+  return permitted.includes(example)
+    ? null
+    : `${row.problemType} example chose ${row.correctAction}; the facts of this order ${decision.action ? `lead to ${decision.action}` : `permit only ${(decision.allowedActions ?? []).join(", ")}`} (${decision.pattern})`;
+}
+
 export function ownerPriority(tags?: string | null) {
   const set = new Set((tags || "").split(","));
   return set.has("owner-corrected") ? 2 : set.has("owner-approved") ? 1 : 0;

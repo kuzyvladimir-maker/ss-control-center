@@ -18,8 +18,14 @@ import type { UpsTrackingEvent, UpsTrackingInfo } from "./ups-tracking";
 // Reuse the canonical types from ups-tracking so the enricher can treat
 // both carriers identically. The names stay UPS-prefixed for now to
 // avoid a churn rename — they're shape-compatible carrier-agnostic types.
-export type FedexTrackingEvent = UpsTrackingEvent;
-export type FedexTrackingInfo = UpsTrackingInfo;
+//
+// FedEx is the one carrier whose scan timestamps carry a UTC offset
+// ("2026-08-05T01:30:00-04:00"). `date` / `time` stay local to the scan, as
+// for every carrier; `instant` keeps the original string so a deadline in
+// another time zone (Amazon's Ship by ends at midnight Pacific) can be
+// compared with the real moment instead of being called "unknown".
+export type FedexTrackingEvent = UpsTrackingEvent & { instant?: string | null };
+export type FedexTrackingInfo = Omit<UpsTrackingInfo, "events"> & { events: FedexTrackingEvent[] };
 
 type TokenCache = {
   accessToken: string;
@@ -90,6 +96,14 @@ function normaliseTime(d: unknown): string | null {
   // FedEx returns ISO 8601 datetimes — extract HH:MM
   const m = d.match(/T(\d{2}:\d{2})/);
   return m ? m[1] : null;
+}
+
+/** The original timestamp, only when it carries its own UTC offset. */
+function normaliseInstant(d: unknown): string | null {
+  if (typeof d !== "string") return null;
+  const s = d.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) || !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) return null;
+  return Number.isFinite(Date.parse(s)) ? s : null;
 }
 
 /**
@@ -234,6 +248,7 @@ export function parseFedexTrackingPayload(
   const events: FedexTrackingEvent[] = scanList.map((s) => ({
     date: normaliseDate(s?.date),
     time: normaliseTime(s?.date),
+    instant: normaliseInstant(s?.date),
     description: s?.eventDescription || s?.derivedStatus || null,
     status: s?.eventType || s?.derivedStatusCode || null,
     location:
@@ -247,6 +262,8 @@ export function parseFedexTrackingPayload(
   }));
 
   events.sort((a, b) => {
+    // Real moments when both scans carry an offset; local strings otherwise.
+    if (a.instant && b.instant) return Date.parse(a.instant) - Date.parse(b.instant);
     const ak = `${a.date || ""}${a.time || ""}`;
     const bk = `${b.date || ""}${b.time || ""}`;
     return ak.localeCompare(bk);

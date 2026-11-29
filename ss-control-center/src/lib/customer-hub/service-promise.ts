@@ -129,6 +129,12 @@ export function calendarDaysBetween(from: string | null | undefined, to: string 
 export interface DeliveryAssessmentInput {
   /** "YYYY-MM-DD HH:MM" of the first real carrier scan, or null. */
   firstCarrierScan: string | null;
+  /**
+   * The first scan's original timestamp WITH its UTC offset, when the carrier
+   * gives one (FedEx). With it the Ship by test is exact; without it the scan
+   * is known only as a local calendar day.
+   */
+  firstCarrierScanInstant?: string | null;
   /** "YYYY-MM-DD HH:MM" of the delivery scan, or null. */
   delivered: string | null;
   /** Amazon deadlines as Pacific calendar days. */
@@ -181,18 +187,48 @@ function addDays(iso: string, n: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+const OFFSET_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$/i;
+const withOffset = (v: string | null | undefined) => (v && OFFSET_RE.test(v.trim()) && Number.isFinite(Date.parse(v.trim())) ? v.trim() : null);
+
 /**
- * Did the carrier have the parcel by Ship by? Scan times are local to the scan
- * and carry no offset, while Ship by ends at midnight Pacific — so a scan
- * dated the next calendar day may still be inside the deadline. That one day
- * stays unproven instead of being called either way.
+ * Did the carrier have the parcel by Ship by? Ship by ends at midnight
+ * Pacific.
+ *   • The scan carries its UTC offset (`instant`) → the answer is exact: the
+ *     scan's own moment is turned into a Pacific calendar day and compared.
+ *     A FedEx scan on 5 Aug 01:30 Eastern is 4 Aug 22:30 Pacific — on time for
+ *     Ship by 4 Aug; the same day at 17:48 Eastern is late.
+ *   • The scan is local with no offset (UPS, USPS) → a scan dated the next
+ *     calendar day may still be inside the deadline. That one day stays
+ *     unproven instead of being called either way.
  */
-export function handedOverOnTime(firstCarrierScan: string | null, shipBy: string | null): boolean | null {
+export function handedOverOnTime(firstCarrierScan: string | null, shipBy: string | null, instant?: string | null): boolean | null {
+  if (!shipBy) return null;
+  const exact = withOffset(instant);
+  if (exact) {
+    const pacific = pacificDay(new Date(exact));
+    return pacific ? pacific <= shipBy : null;
+  }
   const scan = day(firstCarrierScan);
-  if (!scan || !shipBy) return null;
+  if (!scan) return null;
   if (scan <= shipBy) return true;
   if (scan > addDays(shipBy, 1)) return false;
   return null;
+}
+
+/**
+ * Did the carrier get the parcel on the day the rate was bought for? That day
+ * is a calendar day of our own plan with no stated time zone, so the exact
+ * timestamp can only settle it one way: on or before the planned day by the
+ * scan's own local date → yes; after it even by the Pacific clock → no; the
+ * hours in between stay unproven.
+ */
+export function handedOverOnPlannedDay(firstCarrierScan: string | null, plannedShipDay: string | null, instant?: string | null): boolean | null {
+  if (!plannedShipDay) return null;
+  const exact = withOffset(instant);
+  if (!exact) return handedOverOnTime(firstCarrierScan, plannedShipDay);
+  if (exact.slice(0, 10) <= plannedShipDay) return true;
+  const pacific = pacificDay(new Date(exact));
+  return pacific && pacific > plannedShipDay ? false : null;
 }
 
 export function assessDelivery(i: DeliveryAssessmentInput): DeliveryAssessment {
@@ -201,9 +237,9 @@ export function assessDelivery(i: DeliveryAssessmentInput): DeliveryAssessment {
   const compare = reached || i.today;
   const lateVsService = promised ? compare > promised : null;
   const lateVsDeliverBy = i.deliverBy ? compare > i.deliverBy : null;
-  const shippedOnTime = handedOverOnTime(i.firstCarrierScan, i.shipBy);
+  const shippedOnTime = handedOverOnTime(i.firstCarrierScan, i.shipBy, i.firstCarrierScanInstant);
   const plannedShipDay = i.label?.plannedShipDay ?? null;
-  const handedOverAsPlanned = handedOverOnTime(i.firstCarrierScan, plannedShipDay);
+  const handedOverAsPlanned = handedOverOnPlannedDay(i.firstCarrierScan, plannedShipDay, i.firstCarrierScanInstant);
   const buyShipping = i.label?.buyShipping ?? null;
   const service = i.label?.service ?? null;
   const speed = serviceClass(service);

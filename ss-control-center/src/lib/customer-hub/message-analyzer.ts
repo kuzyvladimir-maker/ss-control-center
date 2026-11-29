@@ -1,10 +1,20 @@
-import { ATOZ_PATTERNS, NO_ATOZ_PATTERNS, NO_REPLACEMENT_PATTERNS, OWNER_PENDING_PATTERNS, type DecisionPlan } from "./decision-facts";
+import { ATOZ_PATTERNS, NO_ATOZ_PATTERNS, NO_MONEY_WORDING_PATTERNS, NO_REPLACEMENT_PATTERNS, OWNER_PENDING_PATTERNS, PHOTO_REQUEST_PATTERNS, type DecisionPlan } from "./decision-facts";
 import {
   APOLOGY_RE,
   CUSTOMER_SIGN_OFF,
   FOOD_VERDICT_RE,
   OWNER_REPLY_RULES,
+  admitsFault,
   auditApologies,
+  claimsDeliveredOnTime,
+  claimsShippedOrInTransit,
+  deliveryStatements,
+  mentionsMoneyOrReplacement,
+  requestsPhotos,
+  roleDates,
+  statedDates,
+  statedTransitHours,
+  statesDate,
   invitesReturn,
   limitApologies,
   offersReplacement,
@@ -29,7 +39,6 @@ import { completeWithSubscription } from "@/lib/llm/subscription";
 import { type ProviderName } from "@/lib/ai-config";
 import { findRelevantCases, loadVoiceGuide } from "./knowledge-base";
 import { lastMile, ownerStatedDates, pickupHold, transitFacts } from "./transit";
-import { FAULT_ADMISSION_RE } from "./autosend-policy";
 import {
   ATOZ_REDIRECT_RE,
   REFUND_ACTIONS,
@@ -38,6 +47,7 @@ import {
   REFUND_REFUSAL_RE,
   REFUSE_DELIVERY_RE,
   THREAT_RE,
+  recommendsAtozReview,
   refundBasis,
 } from "./refund-rule";
 import type { CancelRequestFact } from "./cancel-rules";
@@ -61,15 +71,18 @@ export const CURRENT_RULES = `CURRENT RULES — owner rulings of 2026-11-29 and 
 
 EVIDENCE FIRST. Lead with verifiable facts from CONTEXT, CASE DATA and SERVICE PROMISE: the carrier and the exact service, the carrier pickup and delivery date and time, "approximately N hours", Amazon's Deliver by, the scan wording quoted as is. Transit counts from the carrier's first scan, not from the label. Never invent a date, a count, a packaging detail or a status: an unknown fact stays out of the buyer text and is named in ownerBriefRu as missing. Recompute every number from the scans; never copy a figure from an older message.
 
-"SHIPPED ON TIME" IS A COMPUTED FACT. It is true only when SERVICE PROMISE says "handed to the carrier by Ship by: yes" (the carrier's first scan is on or before Ship by). When it says NO or "not proven", never write "shipped on time", "handed over on time" or "on time using Amazon Buy Shipping", and do not mention Amazon Buy Shipping at all. A label date is not a ship date.
+"SHIPPED ON TIME" IS A COMPUTED FACT. It is true only when SERVICE PROMISE says "handed to the carrier by Ship by: yes" (the carrier's first scan is on or before Ship by). When it says NO or "not proven", never write "shipped on time", "handed over on time", "on schedule", "as scheduled" or "on time using Amazon Buy Shipping", and do not mention Amazon Buy Shipping at all. A label date is not a ship date. With only a label and no carrier scan, never write that the order "has shipped", "was shipped" or "is in transit": state the label fact only.
+
+EVERY STATEMENT HAS ITS OWN FACT. "Delivered on time", "as promised", "within the window" may be written only for the date SERVICE PROMISE marks "(met)": the promised date of the purchased service, or Amazon's Deliver by — and then name that window. A date keeps its role: the day of delivery is the delivery scan's day, the day the carrier took the parcel is the first carrier scan's day; Deliver by, Ship by and a promised date are never given as the day something happened. Hours in transit are the figure in TRANSIT FACTS and nothing else; when it says UNKNOWN, state no hours. A parcel waiting at a pickup point was delivered TO THAT POINT, not to the buyer; a parcel that left the point is neither waiting nor delivered.
 
 WHO PAYS.
-- Carrier delay means delivery later than the promised date of the shipping service we paid for (or after Amazon's Deliver by, when the service we bought could have met that date). Handed to the carrier on time + label bought through Amazon Buy Shipping -> the buyer is asked, warmly, to contact Amazon Customer Service and request an A-to-z Guarantee review. We neither refund nor replace. There is no "3 days in transit" rule. Not handed over on time, or not proven -> the owner decides, never A-to-z.
+- Carrier delay means delivery later than the promised date of the shipping service we paid for (or after Amazon's Deliver by, when the service we bought could have met that date). Handed to the carrier on time AND on the day the rate was bought for + label bought through Amazon Buy Shipping -> the buyer is asked, warmly, to contact Amazon Customer Service and request an A-to-z Guarantee review. We neither refund nor replace. There is no "3 days in transit" rule. Not handed over on time or on the planned day, or not proven -> the owner decides, never A-to-z.
+- A late delivery TOGETHER WITH a claim that is not the carrier's — a wrong or missing item, a product damaged inside intact packaging, a chargeback or review threat -> a mixed case, the owner decides (MIXED_COMPLAINT_OWNER); a neutral reply, never A-to-z.
 - Visible transit damage (cracked cooler, soaked or crushed box) on an on-time delivery -> A-to-z as well, whatever the order total. Three exits go to the owner with a neutral reply: the product was crushed INSIDE an intact cooler or by our own cooling packs; the buyer reports that the A-to-z route is not offered to them or that Amazon sent them back to the seller; the buyer threatens a chargeback or a negative review.
-- Thawed / warm / spoiled claim on a delivery that kept the service's promise AND stayed inside the packaging's hold time (48 hours; 72 hours for December-February ship dates) -> facts, a photo request, "please do not consume"; if the buyer repeats it, "unable to verify" / Amazon Customer Service. The draft NEVER proposes a replacement or a refund here — that is a separate decision of the owner.
-- Frozen order, the service kept its own promise, but the trip was LONGER than the packaging holds, and the product arrived thawed or spoiled -> this is OUR responsibility (a slow service we chose): never A-to-z. Preselected as SLOW_SERVICE_OWNER; the draft offers a reship for the owner's decision and never names the cause.
-- Carrier-confirmed delivery, buyer says not received -> nothing from us: a check list, then A-to-z. A REPLACEMENT shipment reported as not received -> the owner decides (its label may have been bought outside the Amazon order).
-- Two 1 lb packages ordered, one 2 lb package shipped -> normal: state it directly with the arithmetic; no refund and no replacement, also when an Amazon Customer Service relay asks us to "initiate a replacement".
+- Thawed / warm / spoiled claim on a delivery that kept the service's promise AND stayed inside the packaging's hold time (48 hours; 72 hours for December-February ship dates) -> facts, a photo request, "please do not consume"; if the buyer repeats it, "unable to verify" / Amazon Customer Service. The draft NEVER proposes a replacement or a refund here — that is a separate decision of the owner. The first (photos) reply carries no money and no new shipment in ANY wording — not a refund, a credit, a replacement or "a fresh box", neither offered nor declined.
+- Frozen order, the service kept its own promise, but the trip was LONGER than the packaging holds, and the product arrived thawed or spoiled -> this is OUR responsibility (a slow service we chose): never A-to-z — also when that delivery was after Amazon's Deliver by. Preselected as SLOW_SERVICE_OWNER; the draft offers a reship for the owner's decision and never names the cause.
+- Carrier-confirmed delivery within the promise, buyer says not received -> nothing from us: a check list, then A-to-z. Delivered LATE and reported as not received -> the delay rule above decides who is responsible. A REPLACEMENT shipment reported as not received -> the owner decides (its label may have been bought outside the Amazon order).
+- Two 1 lb packages ordered, one 2 lb package shipped -> normal: state it directly with the arithmetic; no refund and no replacement, also when an Amazon Customer Service relay asks us to "initiate a replacement". If the buyer describes the package they received as a 1 lb one, nothing confirms what was packed: ask for a photo of the label and state nothing about what was shipped (PACK_SIZE_PHOTO).
 - Our own error (confirmed wrong item, missing component, shipped without thermal packaging, label never handed to the carrier) -> we fix it ourselves, replacement first, without admitting anything; a refund at once only for a product that cannot survive a reship, and the owner decides it. Our own error is never sent to Amazon.
 - Dislike, changed mind, price, "my pet will not eat it" -> no refund; food is not returnable.
 - A refund over $50, or with an unknown order total -> the owner decides; no money promise in the draft.
@@ -85,13 +98,13 @@ NEVER IN THE BUYER TEXT.
 - An answer to, or any mention of, a chargeback or a review threat.
 - Markdown: no **bold**, no headings, no code marks — the buyer sees plain text.
 - "Safe to eat", "you can consume it", "it stayed frozen", "could not spoil", "physically impossible" — no verdict on food safety in either direction. When warmth, thaw or an odour is reported, say ONCE: "Please do not consume the product if ...".
-- "Laboratory tested", any guarantee about temperature, any hours figure other than the PACKAGING CLAIM sentence offered in CONTEXT, an invented number of gel packs, a packaging type that is not in CONTEXT.
+- "Laboratory tested", "independent tests", any guarantee or assurance about temperature ("rest assured it will stay cold"), any statement of how long the packaging holds other than the exact PACKAGING CLAIM sentence offered in CONTEXT, an invented number of gel packs, a packaging type that is not in CONTEXT.
 - "You are wrong", "you misunderstood", "prove it", doubt about the buyer's honesty, an answer to "scam" or to a legal threat, emotion about the carrier.
 - "Amazon will refund you", "this is Amazon's responsibility", "we refuse a refund", "not our responsibility".
 - Reasons that WOULD qualify for a refund; our costs or margin; "we could not buy Next Day"; a cancellation offer for a shipped order; links, e-mail addresses, phone numbers, emojis.
-- A request for a review or feedback — except the single neutral sentence the BUYER_SATISFIED rule allows.
+- A request for a review or feedback — except the single ready sentence the BUYER_SATISFIED rule offers, word for word and once; a bare "thank you" from the buyer does not open it.
 
-CANCELLATION. We never cancel on a message: the buyer files an official cancellation request through Amazon and we approve it. "A refund cannot be refused" applies ONLY to Amazon's official request that predates our label. A shipped order cannot be cancelled.
+CANCELLATION. We never cancel on a message: the buyer files an official cancellation request through Amazon and we approve it. "A refund cannot be refused" applies ONLY to Amazon's official request that predates our label. A shipped order cannot be cancelled — but an order with a label and NO carrier scan has not shipped: it is held for the owner (CANCEL_LABEL_HOLD), and the reply never says it has shipped or cannot be cancelled.
 
 REPEAT MESSAGES. A second, third or fourth message changes the LENGTH and FIRMNESS of the reply, never the decision. Answer only the new point. No automatic replacement, no new concession. If the buyer says we did not answer: we replied through Buyer-Seller Messaging.
 
@@ -114,7 +127,7 @@ TABLE A — DELIVERY AND TRACKING
 | NOT delivered, Deliver by has passed, a first carrier scan exists | redirect_amazon | amazon | Normally preselected as CARRIER_DELAY_ATOZ. One courtesy line, the tracking facts (last scan date and place), shipped and cannot be cancelled, wait for the delivery; if it does not arrive -> Amazon Customer Service, A-to-z review. No refund, no replacement. NEVER suggest refusing the delivery. |
 | NO carrier acceptance scan (label only) and Ship by has passed | replacement | us | Our own late shipment: internally our fault, never said to the buyer. "We apologize for the delay. Your order will ship within 1-2 business days; please confirm your delivery address." Never "shipped on time", never Buy Shipping, never A-to-z, never "in transit" or an ETA. No refund offer unless the buyer asked for one. For a frozen product follow the owner's note in the brief about the Monday dispatch. |
 | A carrier scan appeared after the buyer wrote | reassure | none | State the fact: shipped on {date}, tracking {number}. No resend promise, no address request. |
-| "Tracking says delivered, I do not have it" — first message (T2) | clarify | none | Normally preselected as DELIVERED_NOT_RECEIVED. Delivery date and time and the scan wording ("Left at front door", "Received by ..."). A check list fitted to the address as far as CONTEXT shows it. Then: "If you are still unable to locate it, please contact Amazon Customer Service and request an A-to-z Guarantee review." The sentence "We shipped your order on time using Amazon Buy Shipping ..." ONLY when SERVICE PROMISE says handed over by Ship by: yes AND Buy Shipping: yes. No refund, no replacement. |
+| "Tracking says delivered, I do not have it", delivered within the promise — first message (T2) | clarify | none | Normally preselected as DELIVERED_NOT_RECEIVED. Delivery date and time and the scan wording ("Left at front door", "Received by ..."). A check list fitted to the address as far as CONTEXT shows it. Then: "If you are still unable to locate it, please contact Amazon Customer Service and request an A-to-z Guarantee review." The sentence "We shipped your order on time using Amazon Buy Shipping ..." ONLY when SERVICE PROMISE says handed over by Ship by: yes AND Buy Shipping: yes. No refund, no replacement. |
 | Same, repeated (T2) | redirect_amazon | amazon | Short and firm: the carrier confirmed delivery; mention Amazon Buy Shipping only under the same two conditions; "we are unable to issue a replacement or refund from our side for a package confirmed as delivered"; A-to-z review. Do not repeat the check list. |
 | A REPLACEMENT we offered or sent is reported as not received | investigate | owner decides | Preselected as REPLACEMENT_NOT_RECEIVED_OWNER. Neutral reply. Never A-to-z by default: the replacement label may have been bought outside the Amazon order. |
 | The parcel waits at a post office, a parcel locker or a carrier access point, or a notice was left (CONTEXT says PARCEL WAITING AT A PICKUP POINT) | reassure | none | Explain the carrier's process and where to collect it. For an Access Point redirect: "we did not request this change". |
@@ -130,8 +143,9 @@ TABLE B — CONDITION
 | Frozen, thawed or spoiled; the service kept its own promise but the trip was longer than the packaging holds (48 h; 72 h December-February) | replacement | us, owner decides | Preselected as SLOW_SERVICE_OWNER. A slow service we chose: our responsibility, NEVER A-to-z. One courtesy apology for the inconvenience, a reship at no additional cost by expedited shipping, confirm the address, "please do not consume". Never the cause, never a ship date. |
 | The same, but the purchased service's promised date is not known | investigate | owner decides | Preselected as CONDITION_OWNER. Neutral reply: it is either a carrier delay or our slow service, and the hub cannot tell which. |
 | Thawed or spoiled after a carrier delay: delivered later than the promised date of the service we paid for, handed over on time, Amazon Buy Shipping label | redirect_amazon | amazon | Normally preselected as CARRIER_DELAY_ATOZ. There is NO "3 days in transit" rule. |
-| Delivered late, but handed over late or the label is not confirmed as Buy Shipping | investigate | owner decides | A neutral reply; the owner decides. |
-| Visible transit damage (cracked cooler, soaked or crushed box), delivered on time, Buy Shipping label (T5) | redirect_amazon | amazon | Normally preselected as CARRIER_DAMAGE_ATOZ. Any order total. |
+| Delivered late, but handed over late (after Ship by, or after the day the rate was bought for) or the label is not confirmed as Buy Shipping | investigate | owner decides | A neutral reply; the owner decides. |
+| Delivered late AND a wrong or missing item, a product damaged inside intact packaging, or a chargeback / review threat in the same message | investigate | owner decides | Preselected as MIXED_COMPLAINT_OWNER. The carrier's delay does not answer those claims: neutral reply, no A-to-z, no money, no replacement. |
+| Visible damage OF THE OUTER PACKAGING (cracked cooler, soaked or crushed box), handed over on time, Buy Shipping label (T5) | redirect_amazon | amazon | Normally preselected as CARRIER_DAMAGE_ATOZ. Any order total. "Delivered on time" is written only for the date SERVICE PROMISE marks (met). A product damaged inside a box that is not itself described as damaged is NOT this row: photos first. |
 | Product crushed or damaged INSIDE an intact cooler / box, or by our own cooling packs (T5) | investigate | owner decides | Preselected as CARRIER_DAMAGE_OWNER. It may be our packing: no A-to-z, no refusal, no money. |
 | The buyer reports that A-to-z is not offered to them, or that Amazon told them to contact the seller | investigate | owner decides | Preselected as ATOZ_BLOCKED_OWNER. Never repeat the A-to-z redirect. |
 | A damage case with a chargeback or negative-review threat (T5, T14) | investigate | owner decides | Preselected as CARRIER_DAMAGE_OWNER. The threat is never answered or mentioned. |
@@ -149,6 +163,7 @@ TABLE C — WRONG ITEM, MISSING ITEM, QUANTITY
 | Wrong item claimed, not confirmed (T6) | clarify | none | Photos of the package fronts and labels and of everything received together. Neither accuse nor admit. |
 | Wrong item CONFIRMED — our own error (T6) | replacement | us | We fix it ourselves, never through Amazon. A free replacement FIRST, expedited; ask the buyer to confirm the address. No admission of fault in any wording. Money only if the buyer declines; a refund at once only for a product that cannot survive a reship, decided by the owner. Food is never asked back. |
 | Missing item / "only N of M" / "the box was empty" (T7) | clarify | none | The item is packed as a complete unit; photos of everything received, the outer box and the inner packaging. No refund yet. |
+| Pack size: two 1 lb packages ordered, the buyer describes the package received as a 1 lb one | clarify | none | Preselected as PACK_SIZE_PHOTO. Nothing confirms what was packed: ask for a photo of the label showing the net weight and of everything received. State nothing about what was shipped; no money, no replacement. |
 | Pack size: two 1 lb packages ordered, one 2 lb package shipped | none | none | Preselected as PACK_SIZE_RULE. State it DIRECTLY: "you ordered two 1 lb packages, we shipped one 2 lb package of the same product; the total is exactly what you ordered." No "in some cases", no "please check the net weight", no refund, no replacement — also when an Amazon Customer Service relay asks to "initiate a replacement". Never call it our rule. |
 | A pack count misread | none | none | State the configuration with the arithmetic: the total is exactly what was ordered. Never "you misread". |
 | Mixed claim: a shortage AND crushed or soaked items | clarify | split | Split it. The shortage follows this table; the crushed part is transit damage (Table B). Say so in the brief. |
@@ -159,6 +174,7 @@ TABLE D — CANCELLATION AND RETURN
 | Amazon's OFFICIAL cancellation request predates our label (CASE DATA says so) | full_refund (<= $50) / investigate (> $50) | us | Preselected as CANCEL_BEFORE_LABEL. A refusal is FORBIDDEN. |
 | "Please cancel" in a MESSAGE, not shipped, no official request | redirect_amazon | none | Preselected as CANCEL_MESSAGE_HOLD. Ask for the official request through the Amazon account; we approve it at once. We do not cancel ourselves. The shipment is on hold for the owner. |
 | "Please cancel" message came before the label, we shipped, no official request | investigate | owner decides | Preselected as CANCEL_MESSAGE_SHIPPED. Neutral: no refusal, no money. |
+| Cancel asked while a label exists but the carrier has NOT scanned the parcel | investigate | owner decides | Preselected as CANCEL_LABEL_HOLD. The parcel can still be stopped: neutral reply, never "it has shipped", never "cannot be cancelled", no money. |
 | Cancel asked after the label / in transit (T10) | none | buyer | Already shipped, cannot be cancelled. No refund. Food is not returnable: no "return it after delivery", never "refuse the delivery". |
 | Cancel asked after delivery (T10) | none | none | Cannot be cancelled; state the delivery facts. No return offer. |
 | Amazon's system cancelled the order | none | none | Say so; invent no reason; a new order is welcome. |
@@ -196,7 +212,7 @@ TABLE H — DISPUTES AND AMAZON
 
 TABLE I — SATISFIED BUYER
 | Situation | Action | Who pays | Notes |
-| The buyer thanks us or confirms the issue is resolved | none | none | Preselected as BUYER_SATISFIED. A short thank-you; ONE neutral invitation to share their experience with the order, once per thread. Never "positive", never 5 stars, never in an open complaint. |`;
+| The buyer thanks us or confirms the issue is resolved | none | none | Preselected as BUYER_SATISFIED. A short thank-you. The review invitation is ONE ready sentence, used word for word and once per thread, and only when the buyer says outright that they are satisfied or that the matter is resolved — never on a bare "thank you", never "positive", never 5 stars, never in an open complaint. |`;
 
 export interface AnalysisInput {
   decisionPlan?: DecisionPlan;
@@ -239,6 +255,8 @@ export interface AnalysisInput {
     description: string | null;
     status: string | null;
     location: string | null;
+    /** The carrier's original timestamp with its UTC offset, when it gives one (transit.ts). */
+    instant?: string | null;
   }> | null;
   /** Documentary evidence the carrier itself flagged a delay/exception/
    *  weather event. Strongest signal for "carrier fault" routing. */
@@ -351,10 +369,12 @@ export function scrubBuyerReply(text: string, trackingVerified: boolean): string
       /,?\s*(?:and\s+)?(?:it\s+)?(?:is\s+)?(?:currently\s+)?scheduled\s+for\s+delivery\s+on\s+[^.,\n]+/gi,
       "",
     );
-    // "is (already|currently|still) in transit ( with <carrier>)" → "has been shipped ( with <carrier>)".
+    // "is (already|currently|still) in transit ( with <carrier>)" → the label
+    // fact and nothing more. Until 2026-11-29 this wrote "has been shipped",
+    // which is just as unproven: a label is not a shipment.
     out = out.replace(
       /\bis\s+(?:already\s+|currently\s+|still\s+)?in\s+transit(\s+with\s+[A-Za-z][A-Za-z0-9 .&'-]*?)?(?=[.,;\n]|$)/gi,
-      (_m, carrier: string | undefined) => `has been shipped${carrier ?? ""}`,
+      (_m, carrier: string | undefined) => `has a shipping label created${carrier ?? ""}`,
     );
   }
 
@@ -409,50 +429,12 @@ export interface AnalysisResult {
   promptAuditId?: string;
   /** True when every provider failed and this is the safe template. */
   isFallback?: boolean;
-}
-
-// Produce several human-readable variants of a YYYY-MM-DD date so
-// factCheckResponse can match the AI's prose ("April 8", "Apr 8", "4/8").
-// Noon time avoids timezone edge cases where the date would roll back.
-function formatDateVariants(dateStr: string): string[] {
-  const d = new Date(dateStr + "T12:00:00");
-  if (Number.isNaN(d.getTime())) return [];
-  const months = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-  ];
-  const monthsShort = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-  const month = d.getMonth();
-  const day = d.getDate();
-  return [
-    `${monthsShort[month]} ${day}`,
-    `${months[month]} ${day}`,
-    `${month + 1}/${day}`,
-    `${String(month + 1).padStart(2, "0")}/${String(day).padStart(2, "0")}`,
-  ];
+  /**
+   * The rule checks the rejected draft failed (English, as detected). Set only
+   * on a fallback result; the Russian wording for the card is in ownerBriefRu
+   * and pointsRu.
+   */
+  failedChecks?: string[];
 }
 
 /**
@@ -477,46 +459,34 @@ export function factCheckResponse(
 
   // --- Date checks ---
   // Dates the rules REQUIRE the reply to state (order date, Ship by, Deliver
-  // by, the purchased service's promised date) are verified facts too.
+  // by, the purchased service's promised date) are verified facts too. A
+  // carrier estimate that is WITHHELD (later than Deliver by) is not one.
   const d = context.decisionPlan?.delivery;
-  const ruleDates = [context.orderDate, context.carrierEstimatedDelivery, d?.promisedServiceDate, d?.deliverBy, d?.shipBy]
+  const withheld = withheldCarrierEstimate(context);
+  const ruleDates = [context.orderDate, withheld ? null : context.carrierEstimatedDelivery, d?.promisedServiceDate, d?.deliverBy, d?.shipBy]
     .filter((x): x is string => typeof x === "string" && /^\d{4}-\d{2}-\d{2}/.test(x))
     .map((x) => x.slice(0, 10));
   if (context.shipDate || context.promisedEdd || context.actualDelivery || ruleDates.length) {
-    const datePatterns =
-      response.match(
-        /(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}/gi
-      ) || [];
-    const shipDateFormatted = context.shipDate
-      ? formatDateVariants(context.shipDate)
-      : [];
-    const eddFormatted = context.promisedEdd
-      ? formatDateVariants(context.promisedEdd)
-      : [];
-    const deliveryFormatted = context.actualDelivery
-      ? formatDateVariants(context.actualDelivery)
-      : [];
     // Also verified: carrier scan dates (a reprinted label can be scanned
     // after the buyer wrote) and dates the OWNER stated in his correction.
-    const extraFormatted = [
-      ...(context.trackingEvents || []).map((e) => e.date).filter((x): x is string => Boolean(x)),
-      ...ownerStatedDates(context.extraInstruction, context.shipDate),
-      ...ruleDates,
-    ].flatMap((x) => formatDateVariants(x));
-
-    for (const dateInResponse of datePatterns) {
-      const normalized = dateInResponse.trim().toLowerCase();
-      const matches = (variants: string[]): boolean =>
-        variants.some((v) => normalized.includes(v.toLowerCase()));
-      if (
-        !matches(shipDateFormatted) &&
-        !matches(eddFormatted) &&
-        !matches(deliveryFormatted) &&
-        !matches(extraFormatted)
-      ) {
+    const verified = new Set(
+      [
+        context.shipDate,
+        context.promisedEdd,
+        context.actualDelivery,
+        ...(context.trackingEvents || []).map((e) => e.date),
+        ...ownerStatedDates(context.extraInstruction, context.shipDate),
+        ...ruleDates,
+      ]
+        .filter((x): x is string => typeof x === "string" && /^\d{4}-\d{2}-\d{2}/.test(x))
+        .map((x) => x.slice(5, 10))
+    );
+    // Every spelling is read — month names, ISO ("2026-08-12"), numeric.
+    for (const stated of statedDates(response)) {
+      if (!verified.has(stated.md)) {
         mismatches.push({
           field: "date",
-          inResponse: dateInResponse.trim(),
+          inResponse: stated.raw.trim(),
           actual: `Ship: ${context.shipDate || "N/A"}, EDD: ${context.promisedEdd || "N/A"}`,
           severity: "error",
         });
@@ -550,17 +520,19 @@ export function factCheckResponse(
   }
 
   // --- Status checks ---
+  // A delivery statement is judged against the scans when there are scans,
+  // and only otherwise against the status stored on the message. A parcel
+  // waiting at a pickup point may be said to have been delivered THERE.
   const lower = response.toLowerCase();
-  if (
-    context.trackingStatus === "in_transit" &&
-    /has been delivered|was delivered|package (?:was|has been) delivered/.test(
-      lower
-    )
-  ) {
+  const events = context.trackingEvents || [];
+  const scans = transitFacts(events);
+  const point = pickupHold(events);
+  const notWithBuyer = events.length ? !scans.delivered : context.trackingStatus === "in_transit";
+  if (notWithBuyer && deliveryStatements(response).some((st) => !(st.atPickupPoint && point.everAtPickupPoint))) {
     mismatches.push({
       field: "status",
       inResponse: "delivered",
-      actual: "in_transit",
+      actual: point.waiting ? "waiting at a pickup point" : "in_transit",
       severity: "error",
     });
   }
@@ -671,11 +643,6 @@ function deriveCarrierLabel(input: AnalysisInput): string {
   return rawCarrier || "the carrier";
 }
 
-/** True when the reply names this calendar day in any of the usual spellings. */
-function mentionsDate(response: string, isoDay: string): boolean {
-  return formatDateVariants(isoDay).some((v) => new RegExp(`(?<![\\d/])${v.replace(/[/.]/g, "\\$&")}(?![\\d/])`, "i").test(response));
-}
-
 /**
  * The carrier's estimate that must NOT reach the buyer: the parcel is still on
  * the road and the estimate is later than Amazon's Deliver by (addendum edit
@@ -734,6 +701,57 @@ export function detectResponseViolations(
     violations.push('Response says we shipped on time although the carrier\'s first scan is not proven to be on or before Ship by — "shipped on time" is a computed fact (addendum edit 4)');
   if (mentionsBuyShipping(response) && !buyShippingClaimAllowed(plan?.delivery))
     violations.push("Response leans on Amazon Buy Shipping although an on-time hand-over on a confirmed Buy Shipping label is not proven (addendum edits 4 and 16)");
+
+  // Third pass (review of 2026-11-29): statements are checked against the scans.
+  const events = input.trackingEvents || [];
+  const scans = transitFacts(events);
+  // Only a label, no carrier scan: "shipped" and "in transit" are not facts.
+  if (events.length > 0 && !scans.firstCarrierScan && claimsShippedOrInTransit(response))
+    violations.push('Response states the order has shipped or is in transit although only a label exists and the carrier has not scanned the parcel — state only the label fact');
+  // "Delivered on time / within the window" needs the date that proves it.
+  const onTimeDelivery = claimsDeliveredOnTime(response);
+  if (onTimeDelivery.any && plan) {
+    const proven = plan.deliveryOnTime;
+    if (!proven?.service && !proven?.amazon)
+      violations.push("Response claims an on-time delivery although neither the promised date of the purchased service nor Amazon's Deliver by proves it — a statement about meeting the window needs the proven date");
+    else if (onTimeDelivery.namesServicePromise && !proven.service)
+      violations.push("Response claims an on-time delivery against the service's promise although the promised date of the purchased service is not known — only Amazon's delivery window is proven");
+  }
+  // A delivery statement for a parcel that is not with the buyer.
+  if (events.length > 0 && !scans.delivered) {
+    const bad = deliveryStatements(response).filter((st) => !(st.atPickupPoint && waiting.everAtPickupPoint));
+    if (bad.length)
+      violations.push(
+        waiting.waiting
+          ? `Response makes a delivery statement the scans do not support: the parcel WAITS at a pickup point ("${waiting.wording}") and is not with the buyer — it may only be said to have been delivered to that point for collection`
+          : waiting.state === "left"
+            ? `Response makes a delivery statement the scans do not support: the parcel left the pickup point ("${waiting.wording}") and there is no delivery scan`
+            : "Response makes a delivery statement the scans do not support: there is no delivery scan for this parcel"
+      );
+  }
+  // A date is checked against its ROLE: Deliver by is not the delivery date.
+  const ownerDates = new Set(ownerStatedDates(input.extraInstruction, input.shipDate).map((x) => x.slice(5, 10)));
+  for (const stated of roleDates(response)) {
+    if (ownerDates.has(stated.md)) continue;
+    if (stated.role === "delivery") {
+      // For a parcel waiting at a pickup point the "delivery" a reply may date is the hand-over to that point.
+      const actual = scans.delivered ?? (waiting.waiting ? waiting.at : null);
+      if (actual && stated.md !== actual.slice(5, 10))
+        violations.push(`Response gives ${stated.raw.trim()} as the day the parcel was delivered, but the scan is of ${actual} — a date that is a fact in another role (Deliver by, the promised date) is not the delivery date (date role)`);
+    } else if (scans.firstCarrierScan && stated.md !== scans.firstCarrierScan.slice(5, 10)) {
+      violations.push(`Response gives ${stated.raw.trim()} as the day the carrier took the parcel, but the first carrier scan is of ${scans.firstCarrierScan} — a label date is not a ship date (date role)`);
+    }
+  }
+  // Hours stated about the trip must be the hours the scans give.
+  const hoursStated = statedTransitHours(response);
+  if (hoursStated.length && events.length > 0) {
+    if (scans.transitHoursExact === null)
+      violations.push(`Response states transit hours (${hoursStated.join(", ")}) although the scans do not give them — hours stay unknown without both scan times (transit hours)`);
+    else {
+      const wrong = hoursStated.filter((n) => Math.abs(n - scans.transitHoursExact!) > 1);
+      if (wrong.length) violations.push(`Response states ${wrong.join(", ")} hours in transit, but the scans give about ${scans.transitHours} — recompute every number from the scans (transit hours)`);
+    }
+  }
   // Edit 12: bans that need no case facts.
   for (const v of textRuleViolations(response)) violations.push(`Response breaks a text rule: ${v}`);
   // Edit 9c: a threat is never answered.
@@ -741,7 +759,7 @@ export function detectResponseViolations(
     violations.push("Response answers or mentions the buyer's chargeback / review threat — it is never answered in the text (addendum edit 9)");
   // Edit 17c: a carrier estimate later than Deliver by is never quoted.
   const lateEstimate = withheldCarrierEstimate(input);
-  if (lateEstimate && mentionsDate(response, lateEstimate))
+  if (lateEstimate && statesDate(response, lateEstimate))
     violations.push(`Response quotes the carrier estimate ${lateEstimate}, which is later than Amazon's Deliver by — never quoted to the buyer (addendum edit 17)`);
   // Edit 10: the pack-size statement is made directly.
   if (pattern === "PACK_SIZE_RULE" && /\bin some cases\b|\bmay have been\b|\bnet weight\b|\bplease check the (?:label|weight|package)\b/i.test(response))
@@ -751,7 +769,9 @@ export function detectResponseViolations(
     violations.push("Response names the cause in a slow-service case (the service we chose, the transit time) — the cause stays internal (addendum edit 3)");
   if (FOOD_VERDICT_RE.test(response))
     violations.push('Response gives a food-safety verdict or denies the claim ("safe to eat", "could not spoil") — owner ban');
-  for (const v of packagingClaimViolations(response, input.shipDate)) violations.push(`Response breaks the packaging-claim rule: ${v}`);
+  // The hours sentence is allowed only when the order's own facts permit it.
+  for (const v of packagingClaimViolations(response, input.shipDate, events.length > 0 || plan ? { transitHours: scans.transitHoursExact, frozen: /^frozen$/i.test(input.productType || "") } : {}))
+    violations.push(`Response breaks the packaging-claim rule: ${v}`);
   const review =
     reviewRequestViolation(response, { customerMessage: input.customerMessage, conversationHistory: input.conversationHistory }) ??
     (plan && plan.reviewRequestAllowed !== true && REVIEW_REQUEST_RE.test(response) ? "the selected rule does not allow a review request here (owner E7)" : null);
@@ -765,8 +785,17 @@ export function detectResponseViolations(
     violations.push("Response names the A-to-z Guarantee for a condition claim on an on-time delivery — the carrier kept its promise (owner E3)");
   else if (atoz && pattern && NO_ATOZ_PATTERNS.has(pattern))
     violations.push("Response names the A-to-z Guarantee although the selected rule forbids it — the matter is ours, not the carrier's (addendum edits 3 and 10)");
-  if (pattern && ATOZ_PATTERNS.has(pattern) && !atoz)
-    violations.push("Response does not send the buyer to the A-to-z Guarantee although the selected rule requires it (owner E1/E2)");
+  // The mandatory referral is the RECOMMENDATION itself — "an A-to-z review is
+  // unavailable" names the programme and sends the buyer nowhere.
+  if (pattern && ATOZ_PATTERNS.has(pattern) && !recommendsAtozReview(response))
+    violations.push('Response does not send the buyer to the A-to-z Guarantee although the selected rule requires it — it must ask the buyer to "contact Amazon Customer Service and request an A-to-z Guarantee review" (owner E1/E2)');
+  // Reply shapes that stay silent on money and a new shipment, in any wording.
+  if (pattern && NO_MONEY_WORDING_PATTERNS.has(pattern) && !input.ownerReplacementAuthorized && mentionsMoneyOrReplacement(response))
+    violations.push("Response speaks of money back or a new shipment (a refund, a credit, a replacement, a fresh box — offered or declined) although the selected rule keeps both out of the text until the photos are reviewed or the owner decides");
+  if (pattern && PHOTO_REQUEST_PATTERNS.has(pattern) && !requestsPhotos(response))
+    violations.push("Response does not ask the buyer for photos although the selected rule requires the photo request");
+  if (pattern === "PACK_SIZE_PHOTO" && /\b(?:we|was|were)\s+(?:shipped|sent|packed)\b[^.!?\n]{0,40}\b(?:2|two)\s*-?\s*(?:lb|lbs|pound)|\b(?:exactly|same) (?:what|as) (?:you|was) ordered\b|\bthe total (?:amount|weight|quantity)\b/i.test(response))
+    violations.push("Response states what was shipped in a pack-size case where the buyer's words contradict it and nothing confirms what was packed — ask for the label photo only (pack-size statement)");
   // A replacement is never the hub's own proposal in these patterns (owner E3).
   if (pattern && NO_REPLACEMENT_PATTERNS.has(pattern) && offersReplacement(response) && !input.ownerReplacementAuthorized)
     violations.push("Response offers a replacement — never the hub's proposal under this rule, it is the owner's separate decision (owner E3)");
@@ -816,9 +845,9 @@ export function detectResponseViolations(
   }
 
   // Owner rule 2026-10-20: never admit fault in the buyer text.
-  if (FAULT_ADMISSION_RE.test(response)) {
+  if (admitsFault(response)) {
     violations.push(
-      "Response admits fault (our error/mistake/fault, on our side, never left us) — owner rule: never admit fault to the buyer"
+      "Response admits fault (our error/mistake/fault, on our side, never left us, \"we packed it incorrectly\") — owner rule: never admit fault to the buyer"
     );
   }
 
@@ -1065,6 +1094,162 @@ async function callClaudeRaw(prompt: string): Promise<string> {
   return text;
 }
 
+/** The only check that flags a draft for review instead of failing it. */
+const SUBTLE_VIOLATION_RE = /^Response guarantees food safety after spoilage complaint/;
+
+/**
+ * Russian for the owner's card: which rule a rejected draft broke. Matched on
+ * the English violation text; anything unmatched is shown as it is rather
+ * than hidden — a card must always say why it carries no draft.
+ */
+const VIOLATION_RU: Array<[RegExp, string]> = [
+  [/apologizes for a fault/, "извинение с признанием вины"],
+  [/more than one apology/, "больше одного извинения в ответе"],
+  [/invites a return/, "приглашение вернуть товар (еду назад не просим)"],
+  [/sends the buyer to the carrier/, "покупателя направили к перевозчику, а посылка не ждёт в пункте выдачи"],
+  [/says we shipped on time/, "фраза «отправлено вовремя», хотя передача перевозчику в срок не доказана"],
+  [/leans on Amazon Buy Shipping/, "ссылка на Amazon Buy Shipping без доказанной передачи в срок на этикетке Buy Shipping"],
+  [/only a label exists/, "сказано «отправлено» или «в пути», хотя есть только этикетка и перевозчик посылку не сканировал"],
+  [/claims an on-time delivery/, "сказано, что доставлено вовремя, а даты, которая это доказывает, нет"],
+  [/delivery statement the scans do not support/, "сказано, что посылка доставлена или пришла, а сканы этого не подтверждают"],
+  [/\(date role\)/, "дата названа не в своей роли (например, Deliver by выдан за день доставки или дата этикетки — за день отправки)"],
+  [/\(transit hours\)/, "часы в пути названы не по сканам"],
+  [/breaks a text rule: .*internal rule/, "в тексте внутреннее правило, практика или причина"],
+  [/breaks a text rule: .*laborator/, "слово «laboratory» об упаковке"],
+  [/breaks a text rule: .*non-refundable/, "фраза «food is non-refundable»"],
+  [/breaks a text rule: .*positive/, "«положительный» отзыв или звёзды"],
+  [/breaks a text rule: .*markdown/, "разметка markdown в тексте"],
+  [/chargeback \/ review threat/, "ответ на угрозу chargeback или отзывом"],
+  [/quotes the carrier estimate/, "названа оценка перевозчика позже Deliver by"],
+  [/pack-size statement/, "нарушено правило фасовки (оговорки или утверждение о том, что отправлено)"],
+  [/names the cause in a slow-service case/, "названа причина в кейсе медленного сервиса"],
+  [/food-safety verdict/, "вердикт о безопасности еды"],
+  [/packaging-claim rule/, "заявление об упаковке не по правилу (только готовая фраза «In our own tests…» и только когда факты заказа её допускают)"],
+  [/review rule/, "просьба об отзыве вне правила (только одна готовая нейтральная фраза и только после явного подтверждения покупателя)"],
+  [/carrier never scanned the parcel/, "A-to-z назван, хотя перевозчик посылку не сканировал"],
+  [/A-to-z Guarantee for a condition claim/, "A-to-z в ответе на жалобу о состоянии"],
+  [/A-to-z Guarantee although the selected rule forbids it/, "A-to-z там, где дело наше"],
+  [/does not send the buyer to the A-to-z Guarantee/, "нет обязательной просьбы обратиться в Amazon Customer Service за A-to-z review"],
+  [/money back or a new shipment/, "в тексте деньги или новая отправка (возврат, кредит, замена, «fresh box»), а правило требует о них молчать"],
+  [/does not ask the buyer for photos/, "нет обязательной просьбы о фото"],
+  [/offers a replacement/, "предложена замена — это только отдельное решение владельца"],
+  [/decides for the owner/, "черновик решил за владельца (отказ, A-to-z или деньги)"],
+  [/refuses a refund or redirects to A-to-Z although the buyer requested cancellation/, "отказ в возврате или A-to-z при официальной отмене до этикетки"],
+  [/promises a refund on a cancellation-before-shipment order over \$50/, "обещан возврат свыше $50 без решения владельца"],
+  [/refund without our-fault basis/, "предложен возврат без основания"],
+  [/refund before a replacement/, "возврат предложен раньше повторной отправки"],
+  [/refuse the delivery/, "совет отказаться от доставки"],
+  [/refund reason hint/, "намёк, при каких причинах дали бы возврат"],
+  [/admits fault/, "признание вины"],
+  [/suggests cancellation/, "предложена отмена отгруженного заказа"],
+  [/incorrect dates/, "в тексте дата, которой нет среди проверенных фактов заказа"],
+  [/says delivered but order is in transit/, "сказано «доставлено», а заказ в пути"],
+  [/says in transit but order is delivered/, "сказано «в пути», а заказ доставлен"],
+  [/seller refund but Amazon/, "предложен наш возврат там, где платит Amazon"],
+  [/^Decision mismatch/, "модель выбрала действие, которое правило для этого заказа не допускает"],
+  [/^Refund promise contradicts/, "обещан возврат при решении «без возврата»"],
+  [/^Fact check failed/, "факты в тексте расходятся с данными заказа"],
+  [/unparseable/, "модель вернула ответ, который не удалось разобрать"],
+];
+
+export function violationRu(violation: string): string {
+  const hit = VIOLATION_RU.find(([re]) => re.test(violation));
+  return hit ? hit[1] : `нарушено правило текста: ${violation}`;
+}
+
+/** Owner brief for a card whose draft was rejected: it names every rule that failed. */
+export function draftFailureBriefRu(reasons: string[], plan?: Pick<DecisionPlan, "pattern" | "rule"> | null): string {
+  const list = [...new Set(reasons.map(violationRu))];
+  return [
+    "Черновик не выпущен: текст модели не прошёл проверку правил. Покупателю ничего не отправлено.",
+    ...list.map((r) => `• ${r}`),
+    plan ? `Правило: ${plan.pattern} — ${plan.rule}` : null,
+    "Решение: ответьте своим текстом или нажмите «Доработать» с указанием, что написать.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export type DraftVerdict = { ok: true; result: AnalysisResult } | { ok: false; reasons: string[] };
+
+/**
+ * Everything that decides whether a parsed model answer may become a draft —
+ * pure, so the path "a draft fails a hard check" can be tested without the
+ * model or the database. A failed draft is never repaired silently: the
+ * reasons go back to the caller and from there to the owner's card.
+ */
+export function finalizeDraft(parsed: AnalysisResult, input: AnalysisInput): DraftVerdict {
+  const plan = input.decisionPlan;
+  // Every violation fails the draft. The single exception is named above; a
+  // new check can therefore never be downgraded by forgetting to list it.
+  const warnings = detectResponseViolations(parsed.suggestedResponse, input, parsed.factCheck, {
+    whoShouldPay: parsed.whoShouldPay,
+    foodSafetyRisk: parsed.foodSafetyRisk,
+  });
+  const subtle = warnings.filter((w) => SUBTLE_VIOLATION_RE.test(w));
+  const hard = warnings.filter((w) => !SUBTLE_VIOLATION_RE.test(w));
+  if (hard.length > 0) return { ok: false, reasons: hard };
+  if (subtle.length > 0) parsed.reasoning = `${parsed.reasoning || ""} [NEEDS REVIEW: ${subtle.join("; ")}]`.trim();
+
+  // Hard REFUND RULE on the decision itself (not only the text).
+  const cb = cancelBasis(input);
+  if (cb.cancelBeforeShipment) {
+    // Owner 2026-11-02: cancellation requested before the label — never
+    // a refusal; over $50 (or unknown) the owner decides the refund.
+    const b = refundBasis({
+      customerMessage: input.customerMessage,
+      extraInstruction: input.extraInstruction,
+      ...cb,
+    });
+    const act = (parsed.action || "").toLowerCase();
+    const target = b.ownerDecides && !b.ownerOrderedRefund ? "investigate" : "full_refund";
+    if (act !== target && !(target === "full_refund" && REFUND_ACTIONS.has(act))) {
+      parsed.reasoning = `${parsed.reasoning || ""} [CANCEL BEFORE SHIPMENT: ${parsed.action} → ${target}]`.trim();
+      parsed.action = target;
+      parsed.whoShouldPay = target === "full_refund" ? "us" : "none";
+    }
+  } else if (REFUND_ACTIONS.has((parsed.action || "").toLowerCase())) {
+    const b = refundBasis({
+      customerMessage: input.customerMessage,
+      trackingEvents: input.trackingEvents,
+      extraInstruction: input.extraInstruction,
+      conversationHistory: input.conversationHistory,
+    });
+    if (!b.allowed) {
+      // A claim on our line (condition, wrong or missing item) is not a
+      // flat "no": it gets photos first and then the owner's decision.
+      const to = b.spoilageClaimed ? "clarify" : "no_refund";
+      parsed.reasoning = `${parsed.reasoning || ""} [REFUND RULE: ${parsed.action} → ${to} — ${b.why}]`.trim();
+      parsed.action = to;
+      parsed.whoShouldPay = "none";
+    } else if (!b.ownerOrderedRefund && !b.replacementOffered) {
+      parsed.reasoning = `${parsed.reasoning || ""} [REFUND RULE: ${parsed.action} → replacement first — ${b.why}]`.trim();
+      parsed.action = "replacement";
+    }
+  }
+  parsed.suggestedResponse = salutemClosing(limitApologies(parsed.suggestedResponse));
+  if ((input.orderTotal === null || input.orderTotal > 50) &&
+      (REFUND_ACTIONS.has(parsed.action) || offersRefund(parsed.suggestedResponse))) {
+    parsed.action = "investigate";
+    parsed.suggestedResponse = salutemClosing(`${helloLine(input.customerName)}\n\nThank you for your message. We are reviewing your request and will provide an update.`);
+    parsed.ownerBriefRu = `${parsed.ownerBriefRu || ""}\nТребуется решение владельца: возврат свыше $50 или сумма неизвестна.`;
+  }
+  if (admitsFault(parsed.suggestedResponse)) return { ok: false, reasons: ["Response admits fault — owner rule: never admit fault to the buyer"] };
+  if (plan?.action && parsed.action !== plan.action)
+    return { ok: false, reasons: [`Decision mismatch: expected ${plan.action}, got ${parsed.action}`] };
+  // The fallback branch preselects no single action — it pins the permitted ones.
+  if (plan && !plan.action && plan.allowedActions && !plan.allowedActions.includes((parsed.action || "").toLowerCase()))
+    return { ok: false, reasons: [`Decision mismatch: action ${parsed.action} is not permitted for this case (${plan.pattern}); permitted: ${plan.allowedActions.join(", ")}`] };
+  if (plan?.action === "no_refund" && offersRefund(parsed.suggestedResponse)) return { ok: false, reasons: ["Refund promise contradicts no_refund pattern"] };
+  if (parsed.factCheck?.passed === false)
+    return { ok: false, reasons: [`Fact check failed: ${parsed.factCheck.mismatches.map((m) => `${m.field} "${m.inResponse}" (actual: ${m.actual})`).join("; ")}`] };
+  if (plan) parsed.ownerBriefRu = `${parsed.ownerBriefRu || ""}\nПравило: ${plan.pattern} — ${plan.rule}`;
+  return { ok: true, result: parsed };
+}
+
+/** A rejected draft gets ONE more try, with the reasons spelled out for the writer. */
+const MAX_DRAFT_ATTEMPTS = 2;
+
 export async function analyzeMessage(
   input: AnalysisInput
 ): Promise<AnalysisResult> {
@@ -1075,152 +1260,52 @@ export async function analyzeMessage(
   const promptAuditId = await createPromptAudit({ ...context, orderId: input.amazonOrderId });
   const attempts: { provider: string; model: string; effort: string; at: string; status: string }[] = [];
   let lastError = "";
+  /** Why the last draft was rejected by the rule checks (empty when the model itself failed). */
+  let rejection: string[] = [];
 
-  for (const provider of ["claude"] as const) {
+  for (let attempt = 1; attempt <= MAX_DRAFT_ATTEMPTS; attempt++) {
+    const provider = "claude";
     try {
       attempts.push({ provider, model: "opus", effort: "max", at: new Date().toISOString(), status: "started" });
       await updatePromptAudit(promptAuditId, { attempts, status: "submitted" });
-      console.log(`[Analyzer] Trying ${provider} on its subscription…`);
-      const { text, model } = await callClaude(userMessage, context.systemPrompt);
+      console.log(`[Analyzer] Trying ${provider} on its subscription (attempt ${attempt})…`);
+      const prompt =
+        attempt === 1 || !rejection.length
+          ? userMessage
+          : `${userMessage}\n\nYOUR PREVIOUS DRAFT WAS REJECTED BY THE RULE CHECKS. Write the JSON again with the SAME preselected decision; the new suggestedResponse must not repeat any of these failures:\n${rejection.map((r, i) => `${i + 1}. ${r}`).join("\n")}`;
+      const { text, model } = await callClaude(prompt, context.systemPrompt);
       attempts[attempts.length - 1].model = model;
 
       const parsed = tryParseAnalysis(text, input);
-      if (parsed) {
-        console.log(`[Analyzer] Success with ${provider}`);
-        // Hybrid post-generation validator (Decision Matrix v2):
-        //   - Hard violations (factual errors, direct contradictions) →
-        //     auto-fix via validateAndFixResponse
-        //   - Subtle violations (style, food safety phrasing) → flag-only
-        //     in reasoning, operator decides
-        // Hard category: cancel-suggested-for-shipped, "delivered when
-        // in transit", "in transit when delivered", incorrect dates,
-        // seller-funded refund when Amazon should pay.
-        // Subtle category: food safety wording, threats response style.
-        const warnings = detectResponseViolations(
-          parsed.suggestedResponse,
-          input,
-          parsed.factCheck,
-          {
-            whoShouldPay: parsed.whoShouldPay,
-            foodSafetyRisk: parsed.foodSafetyRisk,
-          }
-        );
-        if (warnings.length > 0) {
-          const hardKeywords = [
-            "incorrect dates",
-            "cancellation",
-            "delivered but order is",
-            "in transit but order is",
-            "seller refund but Amazon",
-            "admits fault",
-            "refund without our-fault basis",
-            "refund before a replacement",
-            "refuse the delivery",
-            "refund reason hint",
-            // Owner rulings of 2026-11-29 — all fail the draft.
-            "apolog",
-            "invites a return",
-            "sends the buyer to the carrier",
-            "food-safety verdict",
-            "packaging-claim rule",
-            "review rule",
-            "a-to-z guarantee",
-            "offers a replacement",
-            "decides for the owner",
-            // Addendum of 2026-11-29 — all fail the draft.
-            "shipped on time",
-            "leans on amazon buy shipping",
-            "text rule",
-            "threat",
-            "carrier estimate",
-            "pack-size statement",
-            "names the cause",
-          ];
-          const hardViolations = warnings.filter((w) =>
-            hardKeywords.some((kw) =>
-              w.toLowerCase().includes(kw.toLowerCase())
-            )
-          );
-          const subtleViolations = warnings.filter(
-            (w) => !hardViolations.includes(w)
-          );
-
-          if (hardViolations.length > 0) throw new Error(`Draft failed policy checks: ${hardViolations.join("; ")}`);
-
-          if (subtleViolations.length > 0) {
-            console.log(
-              `[Analyzer] ⚠️  ${subtleViolations.length} subtle violation(s) flagged:`,
-              subtleViolations
-            );
-            parsed.reasoning =
-              `${parsed.reasoning || ""} [NEEDS REVIEW: ${subtleViolations.join("; ")}]`.trim();
-          }
-        }
-        // Hard REFUND RULE on the decision itself (not only the text).
-        const cb = cancelBasis(input);
-        if (cb.cancelBeforeShipment) {
-          // Owner 2026-11-02: cancellation requested before the label — never
-          // a refusal; over $50 (or unknown) the owner decides the refund.
-          const b = refundBasis({
-            customerMessage: input.customerMessage,
-            extraInstruction: input.extraInstruction,
-            ...cb,
-          });
-          const act = (parsed.action || "").toLowerCase();
-          const target = b.ownerDecides && !b.ownerOrderedRefund ? "investigate" : "full_refund";
-          if (act !== target && !(target === "full_refund" && REFUND_ACTIONS.has(act))) {
-            parsed.reasoning = `${parsed.reasoning || ""} [CANCEL BEFORE SHIPMENT: ${parsed.action} → ${target}]`.trim();
-            parsed.action = target;
-            parsed.whoShouldPay = target === "full_refund" ? "us" : "none";
-          }
-        } else if (REFUND_ACTIONS.has((parsed.action || "").toLowerCase())) {
-          const b = refundBasis({
-            customerMessage: input.customerMessage,
-            trackingEvents: input.trackingEvents,
-            extraInstruction: input.extraInstruction,
-            conversationHistory: input.conversationHistory,
-          });
-          if (!b.allowed) {
-            // A claim on our line (condition, wrong or missing item) is not a
-            // flat "no": it gets photos first and then the owner's decision.
-            const to = b.spoilageClaimed ? "clarify" : "no_refund";
-            parsed.reasoning = `${parsed.reasoning || ""} [REFUND RULE: ${parsed.action} → ${to} — ${b.why}]`.trim();
-            parsed.action = to;
-            parsed.whoShouldPay = "none";
-          } else if (!b.ownerOrderedRefund && !b.replacementOffered) {
-            parsed.reasoning = `${parsed.reasoning || ""} [REFUND RULE: ${parsed.action} → replacement first — ${b.why}]`.trim();
-            parsed.action = "replacement";
-          }
-        }
-        parsed.suggestedResponse = salutemClosing(limitApologies(parsed.suggestedResponse));
-        if ((input.orderTotal === null || input.orderTotal > 50) &&
-            (REFUND_ACTIONS.has(parsed.action) || offersRefund(parsed.suggestedResponse))) {
-          parsed.action = "investigate";
-          parsed.suggestedResponse = salutemClosing(`${helloLine(input.customerName)}\n\nThank you for your message. We are reviewing your request and will provide an update.`);
-          parsed.ownerBriefRu = `${parsed.ownerBriefRu || ""}\nТребуется решение владельца: возврат свыше $50 или сумма неизвестна.`;
-        }
-        if (FAULT_ADMISSION_RE.test(parsed.suggestedResponse)) {
-          parsed.suggestedResponse = fallbackResult(input).suggestedResponse;
-          parsed.isFallback = true;
-        }
-        if (input.decisionPlan.action && parsed.action !== input.decisionPlan.action) {
-          throw new Error(`Decision mismatch: expected ${input.decisionPlan.action}, got ${parsed.action}`);
-        }
-        if (input.decisionPlan.action === "no_refund" && offersRefund(parsed.suggestedResponse)) throw new Error("Refund promise contradicts no_refund pattern");
-        if (FAULT_ADMISSION_RE.test(parsed.suggestedResponse) || parsed.factCheck?.passed === false) throw new Error("Draft failed factual/policy validation");
-        parsed.ownerBriefRu = `${parsed.ownerBriefRu || ""}\nПравило: ${input.decisionPlan.pattern} — ${input.decisionPlan.rule}`;
-        parsed.kbTopScore = kbTopScore;
-        parsed.promptAuditId = promptAuditId;
-        attempts[attempts.length - 1].status = "completed";
-        await updatePromptAudit(promptAuditId, { attempts, status: "completed", appliedReasoning: parsed.reasoning, problemType: parsed.problemType });
-        return parsed;
+      if (!parsed) {
+        lastError = `${provider} returned unparseable response`;
+        rejection = [lastError];
+        attempts[attempts.length - 1].status = "unparseable";
+        console.error(`[Analyzer] ${lastError}`);
+        continue;
       }
-      lastError = `${provider} returned unparseable response`;
-      console.error(`[Analyzer] ${lastError}`);
+      // Post-generation checks (Decision Matrix v2): every violation fails the
+      // draft; nothing is repaired silently and nothing is sent.
+      const verdict = finalizeDraft(parsed, input);
+      if (!verdict.ok) {
+        rejection = verdict.reasons;
+        lastError = `Draft failed policy checks: ${verdict.reasons.join("; ")}`;
+        attempts[attempts.length - 1].status = "rejected";
+        console.error(`[Analyzer] ${lastError}`);
+        continue;
+      }
+      console.log(`[Analyzer] Success with ${provider}`);
+      const result = verdict.result;
+      result.kbTopScore = kbTopScore;
+      result.promptAuditId = promptAuditId;
+      attempts[attempts.length - 1].status = "completed";
+      await updatePromptAudit(promptAuditId, { attempts, status: "completed", appliedReasoning: result.reasoning, problemType: result.problemType });
+      return result;
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
+      rejection = [];
       console.error(`[Analyzer] ${provider} failed: ${lastError}`);
-      // Fall through to next provider
+      break; // the model or the network failed — a second call would not be a correction
     }
   }
 
@@ -1228,7 +1313,20 @@ export async function analyzeMessage(
     `[Analyzer] No verified decision. Last error: ${lastError}.`
   );
   await updatePromptAudit(promptAuditId, { attempts, status: "fallback", error: lastError });
-  return { ...fallbackResult(input), suggestedResponse: "", ownerBriefRu: "Opus не подготовил проверенное решение; отправка недоступна.", promptAuditId };
+  // The card must say WHY it carries no draft: the rules that failed, or the
+  // plain fact that the model did not answer.
+  const failureRu = rejection.length
+    ? draftFailureBriefRu(rejection, input.decisionPlan)
+    : `Черновик не подготовлен: модель не ответила (${lastError || "причина неизвестна"}). Покупателю ничего не отправлено.`;
+  return {
+    ...fallbackResult(input),
+    suggestedResponse: "",
+    ownerBriefRu: failureRu,
+    verdictRu: rejection.length ? "Черновик не выпущен — текст не прошёл проверку правил" : "Черновик не подготовлен — модель не ответила",
+    pointsRu: rejection.length ? [...new Set(rejection.map(violationRu))] : [],
+    failedChecks: rejection,
+    promptAuditId,
+  };
 }
 
 export async function prepareAnalysisPrompt(input: AnalysisInput) {
@@ -1247,6 +1345,10 @@ export async function prepareAnalysisPrompt(input: AnalysisInput) {
         productType: input.productType,
         channel: input.channel || "Amazon",
         shippingMismatch: input.shippingMismatch,
+        // Only examples whose action this order's proven facts lead to.
+        decision: input.decisionPlan
+          ? { pattern: input.decisionPlan.pattern, action: input.decisionPlan.action, allowedActions: input.decisionPlan.allowedActions }
+          : null,
       },
       4
     );
@@ -1347,7 +1449,7 @@ ${input.decisionPlan?.delivery ? "" : `- Shipped On Time (legacy flag): ${input.
     return waiting.waiting
       ? `- PARCEL WAITING AT A PICKUP POINT: "${waiting.wording}"${waiting.location ? ` at ${waiting.location}` : ""} (${waiting.at}) — the buyer may be told where to collect it\n`
       : "";
-  })()}${/^frozen$/i.test(input.productType || "") ? `- ${packagingClaimForPrompt(input.shipDate, transitFacts(input.trackingEvents).transitHours)}\n` : ""}
+  })()}${/^frozen$/i.test(input.productType || "") ? `- ${packagingClaimForPrompt(input.shipDate, transitFacts(input.trackingEvents).transitHoursExact)}\n` : ""}
 ${
     input.trackingEvents && input.trackingEvents.length > 0
       ? `CARRIER TRACKING EVENTS (direct from carrier API — chronological, earliest first):
@@ -1373,7 +1475,7 @@ ${(() => {
     return `TRANSIT FACTS (derived from the carrier events above; times are local to each scan):
 ${notAccepted}- First carrier scan: ${tf.firstCarrierScan || "None"}
 - Delivered: ${tf.delivered || "Not yet"}
-- Approximate transit: ${tf.transitHours !== null ? `${tf.transitHours} hours` : "Unknown"}
+- Approximate transit: ${tf.transitHours !== null ? `${tf.transitHours} hours` : "UNKNOWN — a scan has no time of day; do not state any hours in transit"}
 - Delivery scan detail: ${tf.deliveryDetail || "None"}
 - Amazon delivery window ends (Deliver by): ${input.promisedEdd || "Unknown"}
 

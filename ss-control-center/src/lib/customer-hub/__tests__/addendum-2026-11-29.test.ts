@@ -334,9 +334,11 @@ test("edit 9c: a chargeback or negative-review threat is never answered; the car
   assert.equal(answersThreat("Please request a review under the A-to-z Guarantee."), false);
   assert.ok(violations(letter("We understand you are considering a chargeback, but we are reviewing your order."), i).some((v) => /chargeback \/ review threat/.test(v)));
   assert.deepEqual(violations(letter("Thank you for your message. We are reviewing your order and will follow up shortly with a resolution."), i), []);
-  // In a delay case the decision stays; the warning is still on the card.
+  // Review of 2026-11-29 (finding 2): a threat in a delay case no longer rides
+  // along to A-to-z — the case is mixed and goes to the owner; the warning stays.
   const delay = decide(`${THAWED} I will leave a negative review.`, evidence({ deliveredOn: "2026-08-08" }));
-  assert.equal(delay.pattern, "CARRIER_DELAY_ATOZ");
+  assert.equal(delay.pattern, "MIXED_COMPLAINT_OWNER");
+  assert.equal(delay.action, "investigate");
   assert.match(delay.alertRu || "", /В тексте на угрозу не отвечаем/);
 });
 
@@ -423,7 +425,8 @@ test("edit 12: internal rules, root causes, 'food is non-refundable', 'positive'
 test("edit 13: the two-apology reply sent in case N1 is cut to one", () => {
   const n1 = "Hello Dana,\n\nThank you for providing the photo. We sincerely regret that the mushrooms arrived with damaged breading. We appreciate your understanding and sincerely apologize for the inconvenience. We are sorry for the trouble.\n\nBest regards,\nSalutem Solutions";
   const kept = limitApologies(n1);
-  assert.equal((kept.match(/apolog|sorry/gi) || []).length, 1);
+  // "Regret" is an apology too (review of 2026-11-29, finding 17): one stays, whichever came first.
+  assert.equal((kept.match(/apolog|sorry|regret/gi) || []).length, 1);
   assert.throws(() => assertSendPolicy(n1, 42), /more than one apology/);
 });
 
@@ -500,8 +503,13 @@ test("edit 17b: UPS handed to USPS — a notice, then a parcel locker: the buyer
   assert.equal(lastMile(locker).deliveredTo, "locker");
   assert.equal(lastMile([pickup(), dropoff("2026-08-06", "Delivered by Local Post Office")]).deliveredTo, null); // delivered to the address, not at a counter
   assert.equal(lastMile(scans("2026-08-06")).deliveredTo, null);
-  const p = decide("I never got any delivery attempt and my package is not here. It was not delivered.", evidence({ events: locker }));
+  // The service promised 8 Aug and delivered on 8 Aug: the ordinary "delivered, not received" case.
+  const p = decide("I never got any delivery attempt and my package is not here. It was not delivered.", evidence({ events: locker, purchasedLabel: GROUND_SAVER }));
   assert.equal(p.pattern, "DELIVERED_NOT_RECEIVED");
+  // The same parcel on a service that promised 6 Aug was delivered LATE: responsibility is worked out first (finding 3).
+  const lateLocker = decide("I never got any delivery attempt and my package is not here. It was not delivered.", evidence({ events: locker }));
+  assert.equal(lateLocker.pattern, "CARRIER_DELAY_ATOZ");
+  assert.match(lateLocker.guidance || "", /NOT RECEIVED: the buyer also says the parcel is not with them/);
   assert.match(p.guidance || "", /DELIVERED TO A PARCEL LOCKER: the delivery scan says "Delivered, Parcel Locker"/);
   assert.match(p.guidance || "", /transferred to USPS \(the post office\) for final delivery/);
   const toPostOffice = letter("Your package was marked as delivered to a parcel locker on August 8. Please check your parcel locker and any notice left for you. If you are unable to locate it, please contact your local USPS office.");

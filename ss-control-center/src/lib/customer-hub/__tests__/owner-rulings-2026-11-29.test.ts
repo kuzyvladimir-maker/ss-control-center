@@ -283,7 +283,10 @@ test("E4: never 'laboratory tested', never a guarantee, never another hours figu
   // Transit hours and Amazon's programme name are not packaging claims.
   assert.deepEqual(packagingClaimViolations("The total transit time was approximately 44 hours. Please request an A-to-z Guarantee review for your frozen order.", "2026-08-04"), []);
   assert.ok(packagingClaimViolations("It is designed to stay cold for 96 hours.", "2026-08-04").length > 0);
-  assert.deepEqual(packagingClaimViolations("With the extra ice it is designed to stay cold for up to 96 hours.", "2026-08-04", { extraIceConfirmed: true }), []);
+  // Review of 2026-11-29: a hold time is stated in the approved sentence only — also the 96-hour figure.
+  assert.ok(packagingClaimViolations("With the extra ice it is designed to stay cold for up to 96 hours.", "2026-08-04", { extraIceConfirmed: true }).length > 0);
+  assert.deepEqual(packagingClaimViolations(packagingClaimSentence(96), "2026-08-04", { extraIceConfirmed: true }), []);
+  assert.ok(packagingClaimViolations(packagingClaimSentence(96), "2026-08-04").some((v) => /names 96 hours/.test(v)));
   // The writer is offered the sentence only when the trip was no longer than the figure.
   assert.match(packagingClaimForPrompt("2026-08-04", 44), /You MAY use this exact sentence once/);
   assert.match(packagingClaimForPrompt("2026-08-04", 60), /do NOT name any hours figure/);

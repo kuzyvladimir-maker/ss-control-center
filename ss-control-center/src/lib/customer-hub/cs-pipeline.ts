@@ -222,10 +222,13 @@ export async function createCard(
   });
   // Top line: the official-cancellation alert, or what the decision itself
   // needs from the owner (hold the shipment, a cancel message before the label).
+  // Both lines are shown: the cancellation alert used to REPLACE the decision's
+  // own line, which is where the card says that approving the reply commits the
+  // owner to issue the refund in Seller Central himself.
   const alertRu =
-    (snap.decision?.pattern === "CANCEL_BEFORE_LABEL" && snap.cancelRequest ? cancelAlertRu(snap.cancelRequest) : null) ??
-    snap.decision?.alertRu ??
-    null;
+    [snap.decision?.pattern === "CANCEL_BEFORE_LABEL" && snap.cancelRequest ? cancelAlertRu(snap.cancelRequest) : null, snap.decision?.alertRu]
+      .filter(Boolean)
+      .join(" · ") || null;
   const facts = snap.items
     .filter((i) => i.present && i.factRu && i.key !== "M1")
     .map((i) => ({ what: FACT_LABEL_RU[i.key] || i.key, value: `${i.factRu} [источник: ${i.tried.filter(t => t.ok).map(t => t.source).join("; ")}; ${snap.collectedAt}]` }));
@@ -434,8 +437,12 @@ export async function processCase(
   input.decisionPlan = snapshot.decision;
   const a = await analyzeMessage(input);
   if (a.isFallback) {
-    m = await prisma.buyerMessage.update({ where: { id: m.id }, data: { action: "investigate", suggestedResponse: null, suggestedResponseRu: null, editedResponse: null, editedResponseRu: null, ownerBrief: "Решение не подготовлено: Opus недоступен или результат не прошёл проверку." } });
-    const cardId = await createCard(m, snapshot, { ownerBriefRu: m.ownerBrief }, m.ownerBrief);
+    // Never a silent empty card: the brief names the rule checks the rejected
+    // draft failed (message-analyzer.ts → draftFailureBriefRu), or says plainly
+    // that the model did not answer.
+    const brief = a.ownerBriefRu || "Решение не подготовлено: модель недоступна или результат не прошёл проверку.";
+    m = await prisma.buyerMessage.update({ where: { id: m.id }, data: { action: "investigate", suggestedResponse: null, suggestedResponseRu: null, editedResponse: null, editedResponseRu: null, ownerBrief: brief } });
+    const cardId = await createCard(m, snapshot, { ownerBriefRu: brief, verdictRu: a.verdictRu, pointsRu: a.pointsRu, promptAuditId: a.promptAuditId }, brief);
     return { stage: "NEEDS_OWNER_DATA", cardId };
   }
   const suggestedRu = a.draftRu || null;
