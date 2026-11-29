@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Read-only SS screen collector. No DOM/CDP, buyer text entry, or send controls.
 A bounded visible list is supported; overflow/uncertainty fails closed.
+
+Transport ownership (2026-11-29): the RDP unit carries SS_SCREEN_OWNER of whoever ran
+`ss_hands.sh up`. Holding the exclusive lease, the worker stops its own leftover or an
+orphan (starter is not a running queue task, so it holds no lease) and continues;
+otherwise it refuses AND releases the lease. Chrome focus: the Default (Amazon) profile
+window is brought to the front through Win+R `chrome --profile-directory=Default <URL>`
+and proven by the frame colour plus the account switcher OCR. Credentials are never typed.
 """
 import datetime as dt
 import hashlib
@@ -17,6 +24,11 @@ SCRIPTS = ROOT / 'scripts'
 STATE = ROOT / 'data/customer-hub-screen/worker'
 OWNER = 'cs-screen-worker'
 URL = 'https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
+QUEUE = ROOT / 'memory/vps_queue/tasks'
+RDP_UNIT = 'ss-hands-rdp.service'
+ACCOUNT_BOX = (190,120,380,160)
+FOCUS_ACCOUNT_BOX = (150,110,520,170)  # wide enough for 100% and 125% page zoom
+RUN_DIALOG_BOX = (0,380,700,728)
 
 
 def run(args, **kw):
@@ -46,6 +58,68 @@ def session_free():
     if r.status_code or 'USERNAME' not in text or re.search(r'\bActive\b',text,re.I):
         raise ValueError('Windows session active or quser unavailable; no takeover')
     return text
+
+
+def transport_owner():
+    """None when the RDP unit is inactive, else its SS_SCREEN_OWNER ('' when absent)."""
+    import shlex
+    out=subprocess.run(['systemctl','show','-p','ActiveState','-p','Environment',RDP_UNIT],capture_output=True,text=True,timeout=30).stdout
+    props=dict(l.partition('=')[::2] for l in out.splitlines())
+    if props.get('ActiveState')!='active': return None
+    try: env=shlex.split(props.get('Environment',''))
+    except ValueError: return ''
+    return next((e.split('=',1)[1] for e in env if e.startswith('SS_SCREEN_OWNER=')),'')
+
+
+def queue_task_running(owner):
+    if not owner.startswith('vpsq-'): return False
+    task=QUEUE/(owner[5:]+'.md')
+    try: return re.search(r'^status:\s*running\b',task.read_text(),re.M) is not None
+    except OSError: return False
+
+
+def transport_decision(owner):
+    """What the lease holder may do with an active transport: stop (ours/orphan) or refuse."""
+    if owner is None: return 'none'
+    if owner==OWNER: return 'stop-own'
+    if not owner: return 'refuse'  # provenance unknown: never assume
+    # We hold the exclusive lease, so the starter holds none; only a running queue task
+    # can still legitimately be mid-work on it.
+    return 'refuse' if queue_task_running(owner) else 'stop-orphan'
+
+
+def frame_profile(path):
+    """Chrome frame colour of the foreground window: Default = blue, Profile 1 (TikTok) = pink."""
+    from PIL import Image
+    im=Image.open(path).convert('RGB')
+    px=[im.getpixel((x,y)) for x in range(1000,1240,8) for y in (2,3,4)]
+    r=sum(p[0] for p in px)/len(px); b=sum(p[2] for p in px)/len(px)
+    return 'default' if b-r>=20 else 'tiktok' if r-b>=10 else 'unknown'
+
+
+def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3):
+    """Bring the Default (Amazon) Chrome window to the front on `url`; never types credentials."""
+    hands_fn=hands_fn or hands; last='no attempt'; frame='unknown'
+    for i in range(attempts):
+        if frame!='default':
+            hands_fn('key','super+r');time.sleep(2)
+            probe=folder/f'focus-run-{i}.png';hands_fn('shot',probe)
+            # Type only into a proven Run dialog; otherwise text could land in a page field.
+            if re.search(r'name of a program',ocr(probe,RUN_DIALOG_BOX),re.I):
+                hands_fn('type','chrome --profile-directory=Default '+url);hands_fn('key','Return');time.sleep(12)
+            else:
+                hands_fn('key','alt+Tab');time.sleep(2)
+        else:
+            time.sleep(5)  # our Default tab is already in front: let it load, no new tab
+        # OCR boxes assume 100% zoom; Seller Central was found at ~125% on 2026-11-29.
+        hands_fn('key','ctrl+0');time.sleep(2)
+        shot=folder/f'focus-{i}.png';hands_fn('shot',shot)
+        frame=frame_profile(shot);account=ocr(shot,FOCUS_ACCOUNT_BOX)
+        if frame=='default' and 'Salutem Solutions' in account and 'United States' in account: return shot
+        last=f'frame={frame}, account={account.strip()[:60]!r}'
+        if frame=='default' and re.search(r'\bSign[ -]?in\b',ocr(shot,(500,140,870,320)),re.I):
+            raise ValueError('Default profile shows Amazon sign-in; owner must sign in, credentials are never typed')
+    raise ValueError('Default Chrome profile not focused: '+last)
 
 
 def ocr(path, box, psm=6):
@@ -93,8 +167,7 @@ def aggregate_sla(threads, expected):
 
 def collect(folder):
     # Navigation only. A fixed browser address cannot execute a buyer action.
-    hands('key','ctrl+l');hands('type',URL);hands('key','Return')
-    time.sleep(12)
+    focus_default_profile(folder)
     hands('click','1020','265');hands('key','ctrl+Home');time.sleep(2)
     shot=folder/'queue.png';hands('shot',shot)
     account=ocr(shot,(190,120,380,160));metric_text=ocr(shot,(15,315,245,405))
@@ -136,6 +209,8 @@ def collect(folder):
     final=folder/'queue-confirm.png';hands('shot',final)
     again=parse_metrics(ocr(final,(190,120,380,160)),ocr(final,(15,315,245,405)))
     if again!=(count,unresolved): raise ValueError('Queue changed during read; retry next cycle')
+    # Close only the tab this cycle opened, and only while it is proven to be ours.
+    if frame_profile(final)=='default': hands('key','ctrl+w')
     payload={'source':'seller_central_screen','method':'screen_read','storeIndex':1,'account':'Salutem Solutions',
              'observedAt':stamp(),'evidenceRef':str(folder),'collector':'cs-screen-worker',
              'metrics':{'unread':None,'responseNeeded':count,'overSla':aggregate_sla(threads,count),'reportedUnresolved':unresolved},'threads':threads,'threadErrors':errors}
@@ -214,8 +289,14 @@ def main():
         run(['python3',SCRIPTS/'ss_screen_lease.py','acquire','--owner',OWNER,'--mode','worker','--seconds','900']);acquired=True
         phase='direct preflight'
         preflight=run(['python3',SCRIPTS/'ss_direct_preflight.py']);(folder/'preflight.json').write_text(preflight)
-        if subprocess.run(['systemctl','is-active','--quiet','ss-hands-rdp.service']).returncode==0:
-            raise ValueError('Existing RDP transport has no cycle ownership; explicit handoff required')
+        phase='transport ownership'
+        found=transport_owner();decision=transport_decision(found)
+        if decision!='none': (folder/'transport.json').write_text(json.dumps({'owner':found,'decision':decision,'at':stamp()}))
+        if decision=='refuse':
+            raise ValueError('RDP transport owned by '+(found or 'unknown starter')+'; lease released, no takeover')
+        if decision.startswith('stop'):
+            hands('down')
+            if transport_owner() is not None: raise ValueError('Leftover RDP transport did not stop')
         phase='Windows session ownership'
         (folder/'quser.txt').write_text(session_free())
         phase='RDP startup'
@@ -258,9 +339,11 @@ def main():
         return 1
     finally:
         if acquired:
-            if started: hands('down')
-            # A failed startup can leave a live transport: preserve lease for explicit recovery.
-            active=subprocess.run(['systemctl','is-active','--quiet','ss-hands-rdp.service']).returncode==0
-            if not active: run(['python3',SCRIPTS/'ss_screen_lease.py','release','--owner',OWNER])
+            try:
+                if started: hands('down')
+            except Exception as error: print(json.dumps({'transportDown':type(error).__name__}),flush=True)
+            # Keep the lease only for our OWN still-live transport (next cycle stops it);
+            # never sit on a lease for a transport we do not own.
+            if transport_owner()!=OWNER: run(['python3',SCRIPTS/'ss_screen_lease.py','release','--owner',OWNER])
     return 0
 if __name__=='__main__': raise SystemExit(main())

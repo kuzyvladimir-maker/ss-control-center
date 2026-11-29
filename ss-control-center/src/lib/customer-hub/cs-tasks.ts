@@ -32,11 +32,16 @@ export async function enqueueSendTask(
   if (m.responseSentAt) throw new Error(`Already sent ${m.responseSentAt.toISOString()}`);
   const idempotencyKey = `send:${m.id}:${sha(body)}`;
   const existing = await prisma.csTask.findUnique({ where: { idempotencyKey } });
-  // Approving the same text again renews a queued approval (it expires after
-  // SEND_APPROVAL_TTL_H); any other state of that task is returned as is.
-  if (existing?.status === "QUEUED") return prisma.csTask.update({ where: { id: existing.id }, data: { approvedBy: opts.approvedBy, approvedAt: new Date() } });
+  // Approving the same text again renews the approval (it expires after
+  // SEND_APPROVAL_TTL_H) and puts back in the queue an attempt that ended
+  // before anything was sent. Any other state of that task is returned as is.
+  if (existing && (existing.status === "QUEUED" || nothingSent(existing)))
+    return prisma.csTask.update({ where: { id: existing.id }, data: { status: "QUEUED", approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, error: null } });
   if (existing) return existing;
-  const unresolved=await prisma.csTask.findFirst({where:{kind:"SEND",storeIndex:m.storeIndex,amazonOrderId:m.amazonOrderId,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
+  // A new reply for the order waits while an earlier send is live or its
+  // result is unknown. An attempt that provably sent nothing does not block.
+  const prior=await prisma.csTask.findMany({where:{kind:"SEND",storeIndex:m.storeIndex,amazonOrderId:m.amazonOrderId,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
+  const unresolved=prior.find((t)=>!nothingSent(t));
   if(unresolved)throw Error(`Prior send ${unresolved.id} is unresolved; verify the thread before any new attempt`);
   const task = await prisma.csTask.create({
     data: {
@@ -59,6 +64,23 @@ export async function enqueueSendTask(
   });
   await prisma.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
   return task;
+}
+
+/**
+ * The executor's own record says no Send click happened: it gave up before
+ * typing too often (BLOCKED), or stopped at or before the reply field
+ * (FAILED with a phase up to "fill" — dry run, stop-before-send, text already
+ * in the thread). Legacy FAILED rows carry no phase and stay "unresolved".
+ */
+export function nothingSent(t: { status: string; resultJson: string | null }): boolean {
+  if (t.status === "BLOCKED") return true;
+  if (t.status !== "FAILED") return false;
+  try {
+    const r = JSON.parse(t.resultJson || "{}") as { phase?: string; sendClickedAt?: string | null };
+    return [...SAFE_PHASES, "fill"].includes(r.phase || "") && !r.sendClickedAt;
+  } catch {
+    return false;
+  }
 }
 
 /** Tried and refused before anything was typed: allowed this many times, then BLOCKED. */

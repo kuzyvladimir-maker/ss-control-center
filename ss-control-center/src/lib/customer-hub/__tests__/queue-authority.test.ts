@@ -18,7 +18,7 @@ test('proof needs the re-read after reload; clipboard proof also the Send time a
 test('legacy DONE is not verified and disabled transport cannot resume',()=>{assert.equal(executionState({status:'DONE',approvedAt:now,resultJson:null}),'blocked');assert.equal(executionState({status:'CLAIMED',approvedAt:now,resultJson:null}),'pending');assert.equal(executionState({status:'QUEUED',approvedAt:now,resultJson:null}),'approved')});
 
 import {prisma} from '@/lib/prisma';
-import {completeTask,claimTask} from '../cs-tasks';
+import {completeTask,claimTask,nothingSent} from '../cs-tasks';
 test('repeated completion writes one verified reply; repeat claim cannot send',async()=>{
  const at=new Date();const row={...task,id:'test-task',kind:'SEND',status:'CLAIMED',buyerMessageId:'m',cardId:null,claimedAt:new Date(at.getTime()-1000)};
  let writes=0;
@@ -62,4 +62,14 @@ test('a late report from an earlier claim cannot complete or requeue the current
  await assert.rejects(()=>completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'}},db),/claim token/);
  assert.equal(row.status,'CLAIMED');
  await completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'},claimToken:'token-B'},db);assert.equal(row.status,'QUEUED');
+});
+
+test('only an attempt that provably sent nothing lets a new reply through',()=>{
+ assert.equal(nothingSent({status:'BLOCKED',resultJson:null}),true);
+ assert.equal(nothingSent({status:'FAILED',resultJson:JSON.stringify({phase:'fill',held:true})}),true);
+ assert.equal(nothingSent({status:'FAILED',resultJson:JSON.stringify({phase:'precheck',alreadyPresent:true})}),true);
+ assert.equal(nothingSent({status:'FAILED',resultJson:JSON.stringify({phase:'send'})}),false);
+ assert.equal(nothingSent({status:'FAILED',resultJson:JSON.stringify({phase:'fill',sendClickedAt:'2026-11-29T20:00:00Z'})}),false);
+ assert.equal(nothingSent({status:'FAILED',resultJson:null}),false,'legacy row without a phase');
+ assert.equal(nothingSent({status:'UNKNOWN',resultJson:JSON.stringify({phase:'fill'})}),false);
 });
