@@ -11,22 +11,55 @@ import { prisma } from "@/lib/prisma";
 import { replyAnswers } from "./inbox-rules";
 
 const OPEN_STATUS = ["NEW", "ANALYZED"];
+const LIVE_CARD = ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED", "SEND_FAILED"];
+type Via = "SELLER_CENTRAL" | "VPS_AGENT";
+
+/**
+ * Record that ONE buyer message was answered at `sentAt` (reply seen in mail
+ * or reported by the VPS agent). Retires its cards and every pending or
+ * unresolved SEND for it: a queued reply must not go out after a manual one,
+ * and an UNKNOWN attempt that mail now confirms must not block the order's
+ * next reply. A SEND that an executor holds right now (CLAIMED) is left to
+ * report first. Returns false when nothing was closed.
+ */
+export async function closeMessageAnswered(messageId: string, sentAt: Date, via: Via): Promise<boolean> {
+  const note = `Ответ продавца; source=${via}; sentAt=${sentAt.toISOString()}`;
+  return prisma.$transaction(async (tx) => {
+    if (await tx.csTask.findFirst({ where: { buyerMessageId: messageId, kind: "SEND", status: "CLAIMED" } })) return false;
+    const changed = await tx.buyerMessage.updateMany({
+      where: { id: messageId, status: { in: OPEN_STATUS }, responseSentAt: null },
+      data: { status: "SENT", responseSentVia: via, responseSentAt: sentAt, caseStage: "SENT", resolution: note },
+    });
+    if (changed.count !== 1) return false;
+    await tx.csCard.updateMany({ where: { buyerMessageId: messageId, status: { in: LIVE_CARD } }, data: { status: "SENT", ownerComment: note } });
+    await tx.csTask.updateMany({
+      where: { buyerMessageId: messageId, status: { in: ["QUEUED", "UNKNOWN", "FAILED", "BLOCKED"] } },
+      data: { status: "CANCELLED", error: `Already answered via ${via} at ${sentAt.toISOString()}` },
+    });
+    return true;
+  });
+}
 
 /**
  * Close every still-open incoming message of the order that a reply sent at
  * `sentAt` answers (one Seller Central reply answers the whole thread), and
  * supersede their open cards. Messages that arrived after the reply stay open.
+ *
+ * Owner, 2026-11-29: Amazon's "Your e-mail to …" confirmation is the signal
+ * that a case is handled — a reply typed by hand in Seller Central closes it
+ * here. (Between 18.11 and 29.11 only a verified VPS send could.)
+ *
+ * `sentAt` must be on the same clock as the hub's `receivedAt` (the email
+ * Date header). The mail-history path uses exact message evidence instead
+ * (case-queue.ts) and closes one message at a time.
  */
 export async function closeAnsweredByReply(
   storeIndex: number,
   orderId: string,
   sentAt: Date,
-  via: "SELLER_CENTRAL" | "VPS_AGENT",
+  via: Via,
   opts: { exceptId?: string; skip?: (messageId: string) => Promise<boolean> } = {}
 ): Promise<string[]> {
-  // Owner, 2026-11-29: Amazon's "Your e-mail to …" confirmation is the signal
-  // that a case is handled — a reply typed by hand in Seller Central closes it
-  // here. (Between 18.11 and 29.11 only a verified VPS send could.)
   const open = await prisma.buyerMessage.findMany({
     where: {
       storeIndex,
@@ -42,19 +75,7 @@ export async function closeAnsweredByReply(
   for (const m of open) {
     if (!replyAnswers(m.receivedAt || m.createdAt, sentAt)) continue;
     if (opts.skip && (await opts.skip(m.id))) continue;
-    await prisma.$transaction(async (tx) => {
-    if (await tx.csTask.findFirst({ where: { buyerMessageId: m.id, kind: "SEND", status: "CLAIMED" } })) return;
-    await tx.buyerMessage.update({
-      where: { id: m.id },
-      data: { status: "SENT", responseSentVia: via, responseSentAt: sentAt, caseStage: "SENT", resolution: `Ответ продавца; source=${via}; sentAt=${sentAt.toISOString()}` },
-    });
-    await tx.csCard.updateMany({
-      where: { buyerMessageId: m.id, status: { in: ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED", "SEND_FAILED"] } },
-      data: { status: "SENT", ownerComment: `Ответ продавца; source=${via}; sentAt=${sentAt.toISOString()}` },
-    });
-    await tx.csTask.updateMany({ where: { buyerMessageId: m.id, status: "QUEUED" }, data: { status: "CANCELLED", error: `Already answered via ${via} at ${sentAt.toISOString()}` } });
-    closed.push(m.id);
-    });
+    if (await closeMessageAnswered(m.id, sentAt, via)) closed.push(m.id);
   }
   return closed;
 }

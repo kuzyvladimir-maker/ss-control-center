@@ -16,9 +16,9 @@
  */
 import { prisma } from "@/lib/prisma";
 import { ACTIVE_CS_STORES } from "./config";
-import { closeAnsweredByReply } from "./answered";
+import { closeMessageAnswered } from "./answered";
 import { screenInbox } from "./screen-inbox";
-import { caseEvidence, findMailItem, loadQueueSources, type CaseEvidence, type QueueSources } from "./case-queue";
+import { caseEvidence, loadQueueSources, type CaseEvidence, type QueueSources } from "./case-queue";
 import { urgencyOf, type Urgency, type UrgencyLevel } from "./inbox-rules";
 
 export { closeAnsweredByReply } from "./answered";
@@ -37,6 +37,8 @@ export const ACTIVE_DAYS = 7;
 export const LOOKUP_STALE_MIN = 30;
 /** Messages synced less than this ago are still being processed by the sync. */
 const FRESH_SYNC_MIN = 10;
+/** A buyer email mail has seen is given this long to reach the hub before it is reported. */
+const INGEST_GRACE_MIN = 20;
 /** The hub's own Gmail ingest counts as current within this time. */
 const INGEST_FRESH_MIN = 45;
 /** Setting: reconcile builds missing cards only for messages received after this ISO time. */
@@ -87,6 +89,7 @@ const MESSAGE_SELECT = {
   customerName: true,
   amazonOrderId: true,
   gmailThreadId: true,
+  gmailMessageId: true,
   receivedAt: true,
   createdAt: true,
   status: true,
@@ -120,7 +123,8 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
 
   const groups = new Map<string, typeof msgs>();
   for (const m of msgs) {
-    const key = `${m.storeIndex}:${m.amazonOrderId || m.id}`;
+    // One case per order; orderless mail is one case per Gmail thread.
+    const key = `${m.storeIndex}:${m.amazonOrderId || (m.gmailThreadId ? `t:${m.gmailThreadId}` : m.id)}`;
     groups.set(key, [...(groups.get(key) || []), m]);
   }
 
@@ -130,12 +134,14 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
     list.sort((a, b) => at(a) - at(b));
     const oldest = list[0];
     const newest = list[list.length - 1];
-    const mids = new Set(list.map((m) => m.id));
-    const card = cards.find((c) => mids.has(c.buyerMessageId)) || null;
-    const sendTask = tasks.find((t) => mids.has(t.buyerMessageId) && t.kind === "SEND") || null;
-    const lookupTask = tasks.find((t) => mids.has(t.buyerMessageId) && t.kind === "LOOKUP") || null;
+    // Coverage is judged on the NEWEST message: a card built before the
+    // buyer's follow-up does not answer the follow-up.
+    const card = cards.find((c) => c.buyerMessageId === newest.id) || null;
+    const sendTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "SEND") || null;
+    const lookupTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "LOOKUP") || null;
     const lookupLive = Boolean(lookupTask) && now.getTime() - lookupTask!.createdAt.getTime() < LOOKUP_STALE_MIN * 60_000;
     const covered = Boolean(card) || Boolean(sendTask) || lookupLive;
+    // Amazon's clock runs from the OLDEST unanswered message.
     const receivedAt = oldest.receivedAt || oldest.createdAt;
     const evidence = caseEvidence(newest, src);
     out.push({
@@ -156,7 +162,8 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
       covered,
       urgency: urgencyOf({ receivedAt, now, card, sendTask, covered }),
       evidence,
-      aged: now.getTime() - receivedAt.getTime() > ACTIVE_DAYS * 86_400_000,
+      // "Old" means the buyer has been silent that long, not that the case began then.
+      aged: now.getTime() - at(newest) > ACTIVE_DAYS * 86_400_000,
     });
   }
   out.sort((a, b) => a.urgency.hoursLeft - b.urgency.hoursLeft);
@@ -171,49 +178,56 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
  */
 export async function syncMailClosures(now: Date, src: QueueSources): Promise<string[]> {
   const closed: string[] = [];
-  const done = new Set<string>();
   for (const m of await openMessages(now)) {
+    // Each message is judged on its own evidence (case-queue.ts): the mail
+    // conversation must contain this very message and a seller reply after it.
     const ev = caseEvidence(m, src);
     if (ev.mail === "answered" && ev.replyAt) {
-      const sentAt = new Date(ev.replyAt);
-      if (m.amazonOrderId) {
-        const key = `${m.storeIndex}:${m.amazonOrderId}:${ev.replyAt}`;
-        if (done.has(key)) continue;
-        done.add(key);
-        closed.push(...(await closeAnsweredByReply(m.storeIndex, m.amazonOrderId, sentAt, "SELLER_CENTRAL")));
-      } else {
-        const note = `Ответ продавца; source=SELLER_CENTRAL; sentAt=${ev.replyAt}`;
-        await prisma.buyerMessage.update({
-          where: { id: m.id },
-          data: { status: "SENT", responseSentVia: "SELLER_CENTRAL", responseSentAt: sentAt, caseStage: "SENT", resolution: note },
-        });
-        await prisma.csCard.updateMany({ where: { buyerMessageId: m.id, status: { in: [...LIVE_CARD, "SEND_FAILED"] } }, data: { status: "SENT", ownerComment: note } });
-        closed.push(m.id);
-      }
+      if (await closeMessageAnswered(m.id, new Date(ev.replyAt), "SELLER_CENTRAL")) closed.push(m.id);
     } else if (ev.mail === "closed") {
       const note = "Ответ не требуется: ветка в списке cs_mail_ignore (почта)";
-      await prisma.buyerMessage.update({ where: { id: m.id }, data: { status: "RESOLVED", caseStage: "CLOSED", resolution: note } });
-      await prisma.csCard.updateMany({ where: { buyerMessageId: m.id, status: { in: LIVE_CARD } }, data: { status: "SUPERSEDED", ownerComment: note } });
-      await prisma.csTask.updateMany({ where: { buyerMessageId: m.id, status: "QUEUED" }, data: { status: "CANCELLED", error: note } });
-      closed.push(m.id);
+      const done = await prisma.$transaction(async (tx) => {
+        if (await tx.csTask.findFirst({ where: { buyerMessageId: m.id, kind: "SEND", status: "CLAIMED" } })) return false;
+        await tx.buyerMessage.update({ where: { id: m.id }, data: { status: "RESOLVED", caseStage: "CLOSED", resolution: note } });
+        await tx.csCard.updateMany({ where: { buyerMessageId: m.id, status: { in: LIVE_CARD } }, data: { status: "SUPERSEDED", ownerComment: note } });
+        await tx.csTask.updateMany({ where: { buyerMessageId: m.id, status: { in: ["QUEUED", "UNKNOWN", "FAILED", "BLOCKED"] } }, data: { status: "CANCELLED", error: note } });
+        return true;
+      });
+      if (done) closed.push(m.id);
     }
   }
   return closed;
 }
 
-/** Mail shows a buyer waiting, but the hub never ingested the message. */
-async function notIngested(src: QueueSources): Promise<{ order: string | null; buyer: string; lastMessageAt: string | null }[]> {
-  const waiting = src.mail.items.filter((i) => (i.status ?? "awaiting_reply") === "awaiting_reply");
+export interface MailOnlyCase {
+  order: string | null;
+  buyer: string;
+  /** Gmail arrival time of the buyer's newest message. */
+  receivedAt: string;
+  gmailMessageId: string;
+}
+
+/**
+ * Mail shows a buyer waiting, but the hub never ingested THAT message.
+ * Matched by Gmail message id: an older row of the same order (already
+ * answered) is not proof that a new follow-up was imported.
+ */
+async function notIngested(now: Date, src: QueueSources): Promise<MailOnlyCase[]> {
+  const waiting = src.mail.items
+    .filter((i) => i.account === ACTIVE_MAIL_ACCOUNT && (i.status ?? "awaiting_reply") === "awaiting_reply")
+    .map((i) => {
+      const last = [...(i.messages ?? [])].filter((x) => x.sender === "buyer").sort((a, b) => Date.parse(a.date) - Date.parse(b.date)).pop();
+      return last ? { order: i.order ?? null, buyer: i.buyer, receivedAt: last.date, gmailMessageId: last.id } : null;
+    })
+    .filter((x): x is MailOnlyCase => Boolean(x))
+    .filter((x) => now.getTime() - Date.parse(x.receivedAt) > INGEST_GRACE_MIN * 60_000);
   if (!waiting.length) return [];
-  const orders = waiting.map((i) => i.order).filter((x): x is string => Boolean(x));
-  const threads = waiting.flatMap((i) => i.threadIds ?? [i.thread]);
   const known = await prisma.buyerMessage.findMany({
-    where: { direction: "incoming", channel: "Amazon", OR: [{ amazonOrderId: { in: orders } }, { gmailThreadId: { in: threads } }] },
-    select: { storeEmail: true, amazonOrderId: true, gmailThreadId: true },
+    where: { gmailMessageId: { in: waiting.map((x) => x.gmailMessageId) } },
+    select: { gmailMessageId: true },
   });
-  return waiting
-    .filter((i) => !known.some((k) => findMailItem([i], k)))
-    .map((i) => ({ order: i.order ?? null, buyer: i.buyer, lastMessageAt: i.lastMessageAt ?? null }));
+  const have = new Set(known.map((k) => k.gmailMessageId));
+  return waiting.filter((x) => !have.has(x.gmailMessageId));
 }
 
 const LEVEL_RU: Record<UrgencyLevel, string> = {
@@ -251,7 +265,7 @@ async function ingestFresh(now: Date): Promise<boolean> {
 
 async function buildView(now: Date) {
   const src = await loadQueueSources(now);
-  const [cases, missing, ingest] = await Promise.all([loadOpenCases(now, src), notIngested(src), ingestFresh(now)]);
+  const [cases, missing, ingest] = await Promise.all([loadOpenCases(now, src), notIngested(now, src), ingestFresh(now)]);
   const active = cases.filter((c) => !c.aged);
   const aged = cases.filter((c) => c.aged);
   const account = src.mail.accounts.find((a) => a.account === ACTIVE_MAIL_ACCOUNT);
@@ -259,8 +273,12 @@ async function buildView(now: Date) {
   const stale = !mailFresh && !ingest;
   const state = mailFresh ? "fresh" : ingest ? "hub_only" : "unknown";
   const lastScanAt = mailFresh ? account!.lastSuccessfulCheckAt : null;
-  const overdue = active.filter((c) => c.urgency.flags.includes("overdue")).length;
-  const dueSoon = active.filter((c) => c.urgency.flags.includes("due_soon")).length;
+  // Buyers mail shows waiting whose email the hub has not ingested are part
+  // of the queue too: they get Amazon's deadline from the mail timestamp.
+  const mailOnly = missing.map((x) => ({ ...x, urgency: urgencyOf({ receivedAt: new Date(x.receivedAt), now, covered: false }) }));
+  const overdue = active.filter((c) => c.urgency.flags.includes("overdue")).length + mailOnly.filter((x) => x.urgency.flags.includes("overdue")).length;
+  const dueSoon = active.filter((c) => c.urgency.flags.includes("due_soon")).length + mailOnly.filter((x) => x.urgency.flags.includes("due_soon")).length;
+  const waitingCount = active.length + mailOnly.length;
 
   const screenRu = src.screen.stale
     ? "экран Seller Central не проверен"
@@ -272,10 +290,18 @@ async function buildView(now: Date) {
       : "НЕ ПРОВЕРЕНО: почта не читалась больше 45 минут";
   const lines: string[] = [];
   if (active.length || aged.length || missing.length || stale) {
-    lines.push(`Customer Service — ждут ответа: ${active.length}${overdue ? `, просрочено: ${overdue}` : ""}${dueSoon ? `, меньше 6 ч: ${dueSoon}` : ""}`);
+    lines.push(`Customer Service — ждут ответа: ${waitingCount}${overdue ? `, просрочено: ${overdue}` : ""}${dueSoon ? `, меньше 6 ч: ${dueSoon}` : ""}`);
     lines.push(`Источник: ${sourceRu}; ${screenRu}.`);
     if (active.length) lines.push("", ...active.map(digestLine));
-    if (missing.length) lines.push("", ...missing.map((x) => `В почте есть, хаб не принял: ${x.buyer} · ${x.order || "без номера заказа"}`));
+    if (mailOnly.length)
+      lines.push(
+        "",
+        ...mailOnly.map((x) => {
+          const due = new Date(x.urgency.deadline);
+          const when = x.urgency.hoursLeft <= 0 ? `срок был ${etTime(due)} ET` : `до ${etTime(due)} ET (осталось ${Math.max(1, Math.round(x.urgency.hoursLeft))} ч)`;
+          return `ПИСЬМО НЕ ПРИНЯТО ХАБОМ · ${x.buyer} · ${x.order || "без номера заказа"} · ${when} · карточки не будет, ответить вручную`;
+        })
+      );
     if (aged.length) lines.push("", `Старше ${ACTIVE_DAYS} дней без ответа в почте: ${aged.length} (${aged.map((c) => c.orderId || c.buyer || "?").join(", ")}) — проверить в Seller Central.`);
     if (active.some((c) => c.card?.status === "PUBLISHED")) lines.push("", "Ответь под карточкой: «отправляй» / «не так» / «доработать + комментарий».");
   }
@@ -292,17 +318,17 @@ async function buildView(now: Date) {
       lastScanAt,
       lastSuccessfulCheckAt: lastScanAt,
       generatedAt: now.toISOString(),
-      coverage: stale ? null : { expected: active.length, read: active.length },
+      coverage: stale ? null : { expected: waitingCount, read: active.length },
       metrics: {
         unread: null,
-        responseNeeded: stale ? null : active.length,
+        responseNeeded: stale ? null : waitingCount,
         overSla: stale ? null : overdue,
         dueUnder6h: stale ? null : dueSoon,
         reportedUnresolved: null,
         aged: aged.length,
       },
       screen: { state: src.screen.state, lastScanAt: src.screen.lastScanAt, responseNeeded: src.screen.metrics.responseNeeded, reason: src.screen.reason },
-      notIngested: missing,
+      notIngested: mailOnly.map((x) => ({ order: x.order, buyer: x.buyer, lastMessageAt: x.receivedAt, deadline: x.urgency.deadline, hoursLeft: x.urgency.hoursLeft, overSla: x.urgency.flags.includes("overdue") })),
       errors: src.mail.errors,
       threads: cases.map((c) => ({
         order: c.orderId,
@@ -431,7 +457,7 @@ export async function reconcileInbox(opts: { now?: Date; budgetMs?: number; dryR
     }
   }
   if (built.length && !opts.dryRun) cases = await loadOpenCases(now, src);
-  const missing = await notIngested(src);
+  const missing = await notIngested(now, src);
 
   return {
     open: cases.filter((c) => !c.aged).length,

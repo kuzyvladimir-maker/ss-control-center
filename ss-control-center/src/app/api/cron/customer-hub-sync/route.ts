@@ -55,7 +55,9 @@ export async function GET(request: NextRequest) {
         jobName: "customer-hub-sync",
         startedAt,
         completedAt: new Date(),
-        status: result.errors?.length && result.accounts === 0 ? "error" : "done",
+        // A mailbox that could not be read is not a completed ingest (inbox-watch
+        // treats only "done" runs as fresh coverage).
+        status: result.accounts === 0 || result.errors?.some((e) => e.startsWith("Account ")) ? "error" : "done",
         itemsSynced: result.synced,
         error: result.errors?.join(" | ").slice(0, 1000) ?? null,
       },

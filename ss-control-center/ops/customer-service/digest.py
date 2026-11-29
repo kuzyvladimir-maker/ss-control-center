@@ -3,7 +3,10 @@
 
 Owner, 2026-11-29: mail is the signal. The hub builds the queue and the text
 (src/lib/customer-hub/inbox-watch.ts, openThreads().digestRu); this script only
-prints it. An unknown or stale state is said out loud, never shown as "empty".
+prints it. When the source is stale the hub's text already says "НЕ ПРОВЕРЕНО"
+and still lists the buyers it knows are waiting — those are never dropped.
+Only a stale source with nothing to show is reported as a failed check, never
+as an all-clear.
 """
 import os
 
@@ -14,7 +17,9 @@ def render(data):
     if not isinstance(data, dict) or data.get('source') not in ('amazon_mail', 'hub_ingest'):
         return FAILED
     text = data.get('digestRu')
-    if data.get('stale') is not False or not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str) or not text.strip() or not isinstance(data.get('stale'), bool):
+        return FAILED
+    if data['stale'] and text.strip() == 'NO_REPLY':
         return FAILED
     return text.strip()
 

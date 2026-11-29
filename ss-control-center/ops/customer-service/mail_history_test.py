@@ -35,4 +35,24 @@ class HistoryTest(unittest.TestCase):
     def test_missing_order_never_joins_different_threads_by_name(self):
         rows=m.build_threads('a',[msg(order=None),msg('seller',order=None,thread='abcd0022',id='two')],set())
         self.assertEqual(len(rows),2)
+    def test_ignore_decision_does_not_cover_a_later_buyer_message(self):
+        from datetime import datetime, timezone
+        seen=msg(thread='abcd0033',date='2026-11-14T10:00:00+00:00')
+        later=msg(thread='abcd0033',date='2026-11-20T10:00:00+00:00',id='later')
+        cutoff={'abcd0033':datetime(2026,11,15,tzinfo=timezone.utc)}
+        self.assertEqual(m.build_threads('account',[seen],cutoff)[0]['status'],'resolved')
+        self.assertEqual(m.build_threads('account',[seen,later],cutoff)[0]['status'],'awaiting_reply')
+
+    def test_ignore_file_lines_carry_a_cutoff(self):
+        import os, tempfile
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'ignore.txt'
+            path.write_text('# comment\nabcd0011 2026-11-15T14:25:17Z # Diane\nabcd0022 # legacy line\n')
+            os.utime(path,(1700000000,1700000000))
+            got=m.read_ignore(path)
+            self.assertEqual(got['abcd0011'],datetime(2026,11,15,14,25,17,tzinfo=timezone.utc))
+            self.assertEqual(got['abcd0022'],datetime.fromtimestamp(1700000000,timezone.utc))
+            self.assertEqual(m.read_ignore(Path(d)/'missing.txt'),{})
+
 if __name__=='__main__':unittest.main()

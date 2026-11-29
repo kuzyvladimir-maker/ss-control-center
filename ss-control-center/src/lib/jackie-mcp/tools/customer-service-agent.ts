@@ -76,6 +76,7 @@ const cardActionTool: JackieTool = {
       card_id: { type: "string" },
       action: { type: "string", enum: ["approve", "wrong", "rework"] },
       comment: { type: "string", description: "Owner's explanation / how he would answer (Russian is fine)." },
+      owner_message_id: { type: "string", description: "Telegram message id of the owner's own message that carries this decision. Required for approve: an approval is recorded only against a real owner message." },
       refund_authorized: { type: "boolean", description: "True only after the owner explicitly authorizes this refund amount. Required for refund promises over $50 or unknown total." },
       override_text: {
         type: "string",
@@ -89,11 +90,14 @@ const cardActionTool: JackieTool = {
   handler: async (args, ctx) => {
     const action = requireString(args, "action");
     if (!["approve", "wrong", "rework"].includes(action)) throw new Error("action must be approve|wrong|rework");
+    const ownerMessageId = optionalString(args, "owner_message_id");
+    if (action === "approve" && !/^\d{1,12}$/.test(ownerMessageId || ""))
+      throw new Error("approve requires owner_message_id: the Telegram message id of the owner's approving message");
     const res = await cardAction(
       requireString(args, "card_id"),
       action as "approve" | "wrong" | "rework",
       optionalString(args, "comment") ?? null,
-      ctx.actor,
+      ownerMessageId ? `${ctx.actor}; tg:${ownerMessageId}` : ctx.actor,
       optionalString(args, "override_text") ?? null,
       args.refund_authorized === true
     );
@@ -137,7 +141,7 @@ const tasksList: JackieTool = {
 
 const taskClaim: JackieTool = {
   name: "cs_task_claim",
-  description: "Claim a QUEUED task before acting (lock). Fails if someone already claimed it.",
+  description: "Claim a QUEUED task before acting (lock). Fails if someone already claimed it, or — for SEND — if the case was answered meanwhile (the task is then cancelled). Returns claimToken: pass it to cs_task_complete.",
   write: true,
   input_schema: {
     type: "object",
@@ -157,6 +161,7 @@ const taskComplete: JackieTool = {
     type: "object",
     properties: {
       task_id: { type: "string" },
+      claim_token: { type: "string", description: "claimToken returned by cs_task_claim for this claim." },
       outcome: { type: "string", enum: ["DONE", "FAILED", "UNKNOWN", "NOT_ATTEMPTED"] },
       result: { type: "object" },
       screenshot_url: { type: "string" },
@@ -172,6 +177,7 @@ const taskComplete: JackieTool = {
       result: (args.result as Record<string, unknown>) || undefined,
       screenshotUrl: optionalString(args, "screenshot_url"),
       error: optionalString(args, "error"),
+      claimToken: optionalString(args, "claim_token"),
     });
     if ("reprocessMessageId" in res && res.reprocessMessageId) reprocessLater(res.reprocessMessageId);
     if ("reconcile" in res && res.reconcile) reconcileLater();

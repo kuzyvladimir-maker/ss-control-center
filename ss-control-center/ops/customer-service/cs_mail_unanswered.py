@@ -57,6 +57,37 @@ def parse_message(message, thread):
             'subject': subject, 'order': order, 'text': text[:20000], 'truncated': len(text) > 20000,
             'bodyAvailable': bool(text)}
 
+def ignore_covers(ignored, buyer_message):
+    """An ignore decision covers only the buyer messages its author had seen.
+
+    `ignored` maps a Gmail thread id to a cutoff (aware datetime) — or is a
+    plain set of thread ids, which ignores the thread without a cutoff. A
+    buyer message newer than the cutoff is a new question and is NOT ignored.
+    """
+    thread = buyer_message['thread']
+    if thread not in ignored: return False
+    cutoff = ignored[thread] if isinstance(ignored, dict) else None
+    return cutoff is None or datetime.fromisoformat(buyer_message['date']) <= cutoff
+
+def read_ignore(path):
+    """Lines: `<threadId> [<cutoff ISO time>] # comment`. No cutoff = the file's
+    modification time (the moment the decision was written down)."""
+    if not path.exists(): return {}
+    written = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    result = {}
+    for line in path.read_text().splitlines():
+        tokens = line.split('#', 1)[0].split()
+        if not tokens: continue
+        cutoff = written
+        if len(tokens) > 1:
+            try:
+                cutoff = datetime.fromisoformat(tokens[1].replace('Z', '+00:00'))
+                if cutoff.tzinfo is None: cutoff = cutoff.replace(tzinfo=timezone.utc)
+            except ValueError:
+                cutoff = written
+        result[tokens[0]] = cutoff
+    return result
+
 def build_threads(account, messages, ignored, active_since=None):
     groups = {}
     seen = set()
@@ -72,7 +103,7 @@ def build_threads(account, messages, ignored, active_since=None):
         buyers = [m for m in conversation if m['sender'] == 'buyer']
         buyer = buyers[-1] if buyers else conversation[-1]
         last = conversation[-1]
-        ignored_latest = bool(buyers and buyer['thread'] in ignored)
+        ignored_latest = bool(buyers and ignore_covers(ignored, buyer))
         status = 'sent' if last['sender'] == 'seller' else 'resolved' if ignored_latest else 'needs_review' if active_since and last['date'] < active_since else 'awaiting_reply'
         rows.append({'account': account, 'buyer': buyer['buyer'], 'thread': buyer['thread'],
                      'threadIds': sorted(set(m['thread'] for m in conversation)), 'subject': buyer['subject'],
@@ -118,8 +149,7 @@ def main():
     args = parser.parse_args()
     if not args.history_only: parser.error('Mail cannot establish the current queue. Use the screen-only cs_open_threads source; --history-only explicitly requests the archive.')
     if not 1 <= args.days <= 30: parser.error('days must be 1..30')
-    ignore = ROOT / 'memory/cs_mail_ignore.txt'
-    ignored = {line.split()[0] for line in ignore.read_text().splitlines() if line.strip() and not line.lstrip().startswith('#')} if ignore.exists() else set()
+    ignored = read_ignore(ROOT / 'memory/cs_mail_ignore.txt')
     rows, errors = [], []
     active_since = (datetime.now(timezone.utc) - timedelta(days=min(7, args.days))).isoformat()
     for account in ACCOUNTS:

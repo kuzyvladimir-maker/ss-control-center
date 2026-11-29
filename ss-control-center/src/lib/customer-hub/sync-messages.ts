@@ -359,13 +359,11 @@ export async function syncBuyerMessagesFromGmail(
               const dateHeader =
                 headers.find((h) => h?.name?.toLowerCase() === "date")
                   ?.value || null;
-              let sentAt = new Date();
-              if (dateHeader) {
-                const parsed = new Date(dateHeader);
-                if (!Number.isNaN(parsed.getTime())) sentAt = parsed;
-              } else if (fullCm.internalDate) {
-                sentAt = new Date(parseInt(fullCm.internalDate));
-              }
+              // The hub's receivedAt is the buyer email's Date header, so the
+              // reply time must be a Date header too. Without a readable one
+              // the mail-history path (exact message evidence) decides.
+              const sentAt = dateHeader ? new Date(dateHeader) : null;
+              if (!sentAt || Number.isNaN(sentAt.getTime())) continue;
 
               // Only messages that arrived BEFORE this reply are answered by
               // it (answered.ts). Until 2026-11-01 any confirmation of the

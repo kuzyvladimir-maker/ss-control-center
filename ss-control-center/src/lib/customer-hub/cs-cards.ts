@@ -1,4 +1,4 @@
-import { assertCaseOpen, loadQueueSources } from "./case-queue";
+import { assertCaseOpen, loadQueueSources, openSiblings } from "./case-queue";
 import { assertSendPolicy } from "./reply-policy";
 import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
 /**
@@ -53,7 +53,8 @@ export async function pendingCards(limit = 10) {
     } catch {
       continue;
     }
-    const u = urgencyOf({ receivedAt: message.receivedAt || message.createdAt, now, card: r, covered: true });
+    // Same clock as the queue: the oldest unanswered message of the case.
+    const u = urgencyOf({ receivedAt: (await openSiblings(message))[0].at, now, card: r, covered: true });
     out.push({
       ...card,
       urgency: u.level,

@@ -10,11 +10,11 @@ test('2 Response needed plus 1 unresolved is still 2, unread independent',()=>{c
 test('mail history 27 and needs_review cannot establish queue',()=>{const mail={source:'amazon_mail',threads:Array(27).fill({status:'needs_review'}),observedAt:now.toISOString()} as unknown as ScreenSnapshot;assert.equal(queueView(mail,now).state,'unknown');assert.throws(()=>validateScreenSnapshot(mail,now))});
 test('incomplete list and wrong account fail closed',()=>{assert.throws(()=>validateScreenSnapshot({...snapshot,threads:[]},now));assert.throws(()=>validateScreenSnapshot({...snapshot,storeIndex:2},now))});
 const task={storeIndex:1,amazonOrderId:'112-8162702-1044245',payloadJson:JSON.stringify({body:'Approved reply'}),claimedAt:new Date(now.getTime()-1000)};
-const proof={source:'seller_central_screen',method:'screen_read',storeIndex:1,orderId:task.amazonOrderId,bodySha256:createHash('sha256').update('Approved reply').digest('hex'),observedAt:now.toISOString(),sellerMessageVisible:true,evidenceRef:'test-sent-screen.png'};
+const proof={source:'seller_central_screen',method:'screen_read',storeIndex:1,orderId:task.amazonOrderId,bodySha256:createHash('sha256').update('Approved reply').digest('hex'),observedAt:now.toISOString(),sellerMessageVisible:true,evidenceRef:'test-sent-screen.png',processingResponse:false,afterReload:true};
 test('sent needs exact in-thread proof, never just success or screenshot URL',()=>{assert.throws(()=>verifySentEvidence(task,{},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...proof,bodySha256:'wrong'}},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...proof,orderId:'other'}},now));assert.doesNotThrow(()=>verifySentEvidence(task,{sentVerification:proof},now))});
 const settingDb=(value:string|null)=>({setting:{findUnique:async({where}:{where:{key:string}})=>where.key===SEND_TRANSPORT_KEY&&value!==null?{value}:null}});
 test('send switch is off unless the setting names the executor exactly',async()=>{assert.equal(await sendTransportEnabled(settingDb(null)),false);assert.equal(await sendTransportEnabled(settingDb('on')),false);assert.equal(await sendTransportEnabled(settingDb(SEND_TRANSPORT_MODE)),true)});
-test('clipboard proof needs the re-read after reload',()=>{const clip={...proof,method:'clipboard_read'};assert.throws(()=>verifySentEvidence(task,{sentVerification:clip},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...clip,processingResponse:false}},now));assert.doesNotThrow(()=>verifySentEvidence(task,{sentVerification:{...clip,processingResponse:false,afterReload:true}},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...proof,method:'ocr'}},now))});
+test('proof needs the re-read after reload; clipboard proof also the Send time and message order',()=>{const bare={...proof,processingResponse:undefined,afterReload:undefined};assert.throws(()=>verifySentEvidence(task,{sentVerification:bare},now));const clip={...proof,method:'clipboard_read'};assert.throws(()=>verifySentEvidence(task,{sentVerification:clip},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...clip,followsBuyerMessage:true}},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...clip,followsBuyerMessage:true,sentAt:new Date(now.getTime()-5000).toISOString()}},now),'send before the claim');assert.doesNotThrow(()=>verifySentEvidence(task,{sentVerification:{...clip,followsBuyerMessage:true,sentAt:new Date(now.getTime()-500).toISOString()}},now));assert.throws(()=>verifySentEvidence(task,{sentVerification:{...proof,method:'ocr'}},now))});
 test('legacy DONE is not verified and disabled transport cannot resume',()=>{assert.equal(executionState({status:'DONE',approvedAt:now,resultJson:null}),'blocked');assert.equal(executionState({status:'CLAIMED',approvedAt:now,resultJson:null}),'pending');assert.equal(executionState({status:'QUEUED',approvedAt:now,resultJson:null}),'approved')});
 
 import {prisma} from '@/lib/prisma';
@@ -53,4 +53,13 @@ test('a send that backed off before typing returns to the queue, then blocks',as
  assert.equal(first.stage,'requeued');assert.equal(row.status,'QUEUED');
  for(let i=0;i<5;i++){row.status='CLAIMED';await completeTask('t2','NOT_ATTEMPTED',{result:{phase:'locate'}},db);}
  assert.equal(row.status,'BLOCKED');
+});
+
+test('a late report from an earlier claim cannot complete or requeue the current claim',async()=>{
+ const row={id:'t3',kind:'SEND',status:'CLAIMED',storeIndex:1,amazonOrderId:'112-8162702-1044245',buyerMessageId:'m',cardId:null,payloadJson:'{}',claimedAt:new Date(),claimedBy:'salutem-vps#token-B',resultJson:null as string|null};
+ const db={csTask:{findUnique:async()=>row,updateMany:async({where,data}:{where:{claimedBy?:string};data:{status:string}})=>{if(row.status!=='CLAIMED'||where.claimedBy!==row.claimedBy)return {count:0};row.status=data.status;return {count:1}}},buyerMessage:{updateMany:async()=>({count:1})}} as unknown as typeof prisma;
+ await assert.rejects(()=>completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'},claimToken:'token-A'},db),/claim token/);
+ await assert.rejects(()=>completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'}},db),/claim token/);
+ assert.equal(row.status,'CLAIMED');
+ await completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'},claimToken:'token-B'},db);assert.equal(row.status,'QUEUED');
 });

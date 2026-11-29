@@ -2,6 +2,7 @@ import { SEND_APPROVAL_TTL_H, sendTransportEnabled, verifySentEvidence } from ".
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
+import { assertCaseOpen } from "./case-queue";
 /**
  * Customer Hub VPS agent tasks (SEND / LOOKUP / INBOX_SCAN) — queue, claim, complete.
  * One task = one attempt. An UNKNOWN send result is never re-queued; the
@@ -9,7 +10,7 @@ import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
  * returned only when the caller names store N, so the VPS of one Amazon
  * account never sees another account's work.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 
 type Msg = NonNullable<Awaited<ReturnType<typeof prisma.buyerMessage.findUnique>>>;
@@ -31,6 +32,9 @@ export async function enqueueSendTask(
   if (m.responseSentAt) throw new Error(`Already sent ${m.responseSentAt.toISOString()}`);
   const idempotencyKey = `send:${m.id}:${sha(body)}`;
   const existing = await prisma.csTask.findUnique({ where: { idempotencyKey } });
+  // Approving the same text again renews a queued approval (it expires after
+  // SEND_APPROVAL_TTL_H); any other state of that task is returned as is.
+  if (existing?.status === "QUEUED") return prisma.csTask.update({ where: { id: existing.id }, data: { approvedBy: opts.approvedBy, approvedAt: new Date() } });
   if (existing) return existing;
   const unresolved=await prisma.csTask.findFirst({where:{kind:"SEND",storeIndex:m.storeIndex,amazonOrderId:m.amazonOrderId,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
   if(unresolved)throw Error(`Prior send ${unresolved.id} is unresolved; verify the thread before any new attempt`);
@@ -66,13 +70,15 @@ const approvalFresh = (t: { kind: string; approvedAt: Date | null }, now = Date.
 export async function listTasks(storeIndex: number, kind?: string, db = prisma) {
   if (kind === "INBOX_SCAN" || !(await sendTransportEnabled(db))) return [];
   assertActiveCsStore(storeIndex);
-  const rows = await db.csTask.findMany({
-    where: { storeIndex, status: "QUEUED", kind: kind ? kind : { not: "INBOX_SCAN" } },
+  // A stale approval is never executed: the owner approves again. Filtered
+  // in the query, so expired tasks cannot crowd fresh ones out of the page.
+  const cutoff = new Date(Date.now() - SEND_APPROVAL_TTL_H * 3600_000);
+  const send = { kind: "SEND", approvedAt: { gte: cutoff } };
+  return db.csTask.findMany({
+    where: { storeIndex, status: "QUEUED", ...(kind === "SEND" ? send : kind ? { kind } : { OR: [send, { kind: "LOOKUP" }] }) },
     orderBy: { createdAt: "asc" },
     take: 20,
   });
-  // A stale approval is never executed: the owner approves again.
-  return rows.filter((t) => approvalFresh(t));
 }
 
 export async function claimTask(taskId: string, vps: string, db=prisma) {
@@ -80,24 +86,44 @@ export async function claimTask(taskId: string, vps: string, db=prisma) {
   if(!(await sendTransportEnabled(db)))throw Error("Execution blocked: send transport is switched off; work retained, no automatic retry");
   if(!approvalFresh(target))throw Error(`Execution blocked: approval is older than ${SEND_APPROVAL_TTL_H} h; the owner must approve again`);
   if(target.kind==="INBOX_SCAN")throw Error("Legacy inbox scanning is permanently disabled");
+  if (target.kind === "SEND") {
+    // The case may have been answered by hand since the approval: check the
+    // hub record and the mail history again before anyone touches the VPS.
+    const m = await db.buyerMessage.findUnique({ where: { id: target.buyerMessageId } });
+    try {
+      if (!m) throw new Error("buyer message not found");
+      await assertCaseOpen(m);
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      await db.csTask.updateMany({ where: { id: taskId, status: "QUEUED" }, data: { status: "CANCELLED", error: `Not claimed: ${why}` } });
+      throw new Error(`Execution blocked: case is no longer open (${why})`);
+    }
+  }
+  // One token per claim: a late report from an earlier claim of the same task
+  // cannot complete or requeue this one.
+  const claimToken = randomUUID();
   const res = await db.csTask.updateMany({
     where: { id: taskId, kind: { not: "INBOX_SCAN" }, status: "QUEUED", storeIndex: { in: ACTIVE_CS_STORES } },
-    data: { status: "CLAIMED", claimedBy: vps, claimedAt: new Date() },
+    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date() },
   });
   if (res.count !== 1) throw new Error(`Task ${taskId} is not QUEUED (already claimed or finished)`);
-  return db.csTask.findUnique({ where: { id: taskId } });
+  return { ...(await db.csTask.findUnique({ where: { id: taskId } })), claimToken };
 }
 
 export async function completeTask(
   taskId: string,
   outcome: "DONE" | "FAILED" | "UNKNOWN" | "NOT_ATTEMPTED",
-  opts: { result?: Record<string, unknown>; screenshotUrl?: string; error?: string; vps?: string },
+  opts: { result?: Record<string, unknown>; screenshotUrl?: string; error?: string; vps?: string; claimToken?: string },
   db=prisma
 ) {
   const task = await db.csTask.findUnique({ where: { id: taskId } });
   if (!task) throw new Error(`Task ${taskId} not found`);
   if(task.kind==="SEND"&&task.status==="SENT_VERIFIED")return {ok:true,stage:"sent_verified",alreadyRecorded:true};
   if (task.status !== "CLAIMED") throw new Error(`Task ${taskId} is ${task.status}, expected CLAIMED`);
+  // Claims carry a token (claimTask). A report must name the claim it belongs to.
+  if ((task.claimedBy || "").includes("#") && !(opts.claimToken && task.claimedBy!.endsWith(`#${opts.claimToken}`)))
+    throw new Error("Completion refused: claim token does not match the current claim of this task");
+  const mine = { id: taskId, status: "CLAIMED", claimedBy: task.claimedBy };
   assertActiveCsStore(task.storeIndex);
   const now = new Date();
   if (task.kind === "INBOX_SCAN") throw new Error("Chrome inbox scanning permanently disabled; await verified screen evidence");
@@ -114,7 +140,7 @@ export async function completeTask(
     const count = (prior.notAttempted ?? 0) + 1;
     const blocked = count >= MAX_NOT_ATTEMPTED;
     const changed = await db.csTask.updateMany({
-      where: { id: taskId, status: "CLAIMED" },
+      where: mine,
       data: {
         status: blocked ? "BLOCKED" : "QUEUED",
         claimedBy: null,
@@ -130,12 +156,14 @@ export async function completeTask(
   if(task.kind === "SEND") {
     if(outcome === "DONE")verifySentEvidence(task,opts.result,now);
     return db.$transaction(async tx=>{
-      const changed=await tx.csTask.updateMany({where:{id:taskId,status:"CLAIMED"},data:{status:outcome==="DONE"?"SENT_VERIFIED":outcome,completedAt:outcome==="DONE"?now:null,resultJson:JSON.stringify(opts.result||{}),error:opts.error??null}});
+      const changed=await tx.csTask.updateMany({where:mine,data:{status:outcome==="DONE"?"SENT_VERIFIED":outcome,completedAt:outcome==="DONE"?now:null,resultJson:JSON.stringify(opts.result||{}),error:opts.error??null}});
       if(changed.count!==1)throw Error("Completion already recorded; no duplicate action");
       const m=await tx.buyerMessage.findUnique({where:{id:task.buyerMessageId}});
       if(m){
         if(outcome==="DONE"){
-          const sentAt=new Date((opts.result!.sentVerification as {observedAt:string}).observedAt);
+          // When the reply went out — the Send click if the executor recorded it, else the observation.
+          const proof=opts.result!.sentVerification as {observedAt:string;sentAt?:string};
+          const sentAt=new Date(proof.sentAt||proof.observedAt);
           await tx.buyerMessage.update({where:{id:m.id},data:{status:"SENT",responseSentAt:sentAt,responseSentVia:"VPS_SCREEN_VERIFIED",caseStage:"SENT_VERIFIED"}});
           await tx.buyerMessage.upsert({where:{id:`cs-sent:${taskId}`},update:{},create:{id:`cs-sent:${taskId}`,channel:m.channel,source:"vps_screen_verified",storeIndex:m.storeIndex,storeName:m.storeName,storeEmail:m.storeEmail,customerName:m.customerName,amazonOrderId:m.amazonOrderId,direction:"outgoing",customerMessage:JSON.parse(task.payloadJson).body,status:"SENT",responseSentAt:sentAt,responseSentVia:"VPS_SCREEN_VERIFIED"}});
           if(task.cardId)await tx.csCard.update({where:{id:task.cardId},data:{status:"SENT"}});
@@ -144,7 +172,8 @@ export async function completeTask(
       return {ok:true,stage:outcome==="DONE"?"sent_verified":"blocked"};
     });
   }
-  await db.csTask.update({where:{id:taskId},data:{status:outcome,completedAt:now,resultJson:JSON.stringify(opts.result||{}),error:opts.error??null}});
+  const lookupDone=await db.csTask.updateMany({where:mine,data:{status:outcome,completedAt:now,resultJson:JSON.stringify(opts.result||{}),error:opts.error??null}});
+  if(lookupDone.count!==1)throw new Error("Completion already recorded; no duplicate action");
   const m=await db.buyerMessage.findUnique({where:{id:task.buyerMessageId}});
   if(!m)return {ok:true};
 

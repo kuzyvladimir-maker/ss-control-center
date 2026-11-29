@@ -1,4 +1,4 @@
-import { assertCaseOpen } from "./case-queue";
+import { assertCaseOpen, openSiblings } from "./case-queue";
 import { createHash } from "node:crypto";
 import { transitFacts } from "./transit";
 import { decisionPrompt } from "./decision-facts";
@@ -126,8 +126,7 @@ async function enqueueLookupTask(m: Msg, snap: CaseDataSnapshot) {
 
 // ── Cards ─────────────────────────────────────────────────────────────
 
-function deadlineRu(m: Msg): string {
-  const received = m.receivedAt || m.createdAt;
+function deadlineRu(received: Date): string {
   const due = new Date(received.getTime() + 24 * 3600_000);
   const left = Math.round((due.getTime() - Date.now()) / 3600_000);
   const fmt = due.toLocaleString("ru-RU", { timeZone: "America/New_York", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -184,6 +183,16 @@ export async function createCard(
 ) {
   assertActiveCsStore(m.storeIndex);
   const queueEvidence = opts.infoOnly ? null : await assertCaseOpen(m);
+  // The buyer may have written more than once. The deadline counts from the
+  // oldest unanswered message; cards and queued replies prepared for the
+  // earlier ones are retired — they were written before this message.
+  const siblings = await openSiblings(m);
+  const earlier = siblings.filter((s) => s.id !== m.id && s.at.getTime() <= (m.receivedAt || m.createdAt).getTime()).map((s) => s.id);
+  if (!opts.infoOnly && earlier.length) {
+    const note = "Покупатель написал снова; карточка пересобрана по новому сообщению";
+    await prisma.csCard.updateMany({ where: { buyerMessageId: { in: earlier }, status: { in: ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED"] } }, data: { status: "SUPERSEDED", ownerComment: note } });
+    await prisma.csTask.updateMany({ where: { buyerMessageId: { in: earlier }, kind: "SEND", status: "QUEUED" }, data: { status: "CANCELLED", error: note } });
+  }
   const prev = await prisma.csCard.findMany({
     where: { buyerMessageId: m.id },
     orderBy: { version: "desc" },
@@ -228,7 +237,7 @@ export async function createCard(
     store: m.storeName,
     storeIndex: m.storeIndex,
     orderId: m.amazonOrderId,
-    deadlineRu: deadlineRu(m),
+    deadlineRu: deadlineRu(siblings[0].at),
     clientRu,
     clientOriginal: original,
     historyRu: a?.historyRu || null,

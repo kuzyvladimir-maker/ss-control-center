@@ -47,10 +47,12 @@ export function urgencyOf(i: {
   covered: boolean;
 }): Urgency {
   const deadline = new Date(i.receivedAt.getTime() + RESPONSE_WINDOW_H * 3600_000);
-  const hoursLeft = Math.round(((deadline.getTime() - i.now.getTime()) / 3600_000) * 10) / 10;
+  const msLeft = deadline.getTime() - i.now.getTime();
+  const hoursLeft = Math.round((msLeft / 3600_000) * 10) / 10;
   const set = new Set<UrgencyLevel>();
-  if (hoursLeft <= 0) set.add("overdue");
-  else if (hoursLeft < DUE_SOON_H) set.add("due_soon");
+  // Flags use the exact time; hoursLeft is only the rounded figure shown.
+  if (msLeft <= 0) set.add("overdue");
+  else if (msLeft < DUE_SOON_H * 3600_000) set.add("due_soon");
   if (!i.covered) set.add("no_card");
   if (
     i.card &&
