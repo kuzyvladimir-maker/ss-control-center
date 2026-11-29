@@ -325,7 +325,38 @@ export default function OpenCasesPanel({
       : activeCases.length + (data?.notIngested?.length ?? 0);
 
   const renderCaseRows = (rows: OpenCaseItem[]) => (
-    <div className="overflow-x-auto">
+    <>
+      {/* Phone: one tappable block per case — who, how late, whose move. */}
+      <ul className="divide-y divide-rule sm:hidden">
+        {rows.map((item) => {
+          const id = item.id || item.messageId || "";
+          const countdown = formatCountdown(liveHoursLeft(item, nowMs));
+          const status = statusBadge(item, autoSendOn);
+          return (
+            <li key={`${id}:${item.order || "no-order"}`}>
+              <button type="button" onClick={() => handleSelectCase(item)} className={cn("flex w-full items-start justify-between gap-3 px-4 py-3 text-left", id && selectedCaseId === id ? "bg-green-soft" : "active:bg-surface-tint")}>
+                <span className="min-w-0">
+                  <span className="block truncate text-[15px] font-semibold text-ink">{item.buyer || "Unknown buyer"}</span>
+                  <span className="mt-0.5 block font-mono text-[12px] text-ink-2">{item.order || "No order ID"}</span>
+                  <span className={cn("mt-1.5 inline-flex items-center rounded px-2 py-0.5 text-[11.5px] font-medium", status.className)}>{status.label}</span>
+                </span>
+                <span className="shrink-0 text-right">
+                  <span
+                    className={cn(
+                      "inline-flex items-center rounded px-2 py-0.5 text-xs tabular",
+                      countdown.tone === "overdue" ? "bg-danger-tint text-destructive font-semibold" : countdown.tone === "due_soon" ? "bg-warn-tint text-warn-strong font-semibold" : "bg-bg-elev text-ink-2 font-medium"
+                    )}
+                  >
+                    {countdown.label}
+                  </span>
+                  <span className="mt-1 block text-[11px] text-ink-3 tabular">Due {formatEt(item.deadline)}</span>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    <div className="hidden overflow-x-auto sm:block">
       <table className="w-full text-left text-sm">
         <thead>
           <tr className="border-b border-rule bg-surface-tint text-[11px] font-mono uppercase tracking-wider text-ink-3">
@@ -428,6 +459,7 @@ export default function OpenCasesPanel({
         </tbody>
       </table>
     </div>
+    </>
   );
 
   return (
