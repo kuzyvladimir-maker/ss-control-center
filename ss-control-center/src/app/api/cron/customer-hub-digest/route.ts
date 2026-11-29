@@ -18,11 +18,14 @@ export async function GET(request: NextRequest) {
   const sp = request.nextUrl.searchParams;
   if (sp.get("probe") === "1") return NextResponse.json(await probeBot());
   const hour = etHour();
-  if (sp.get("force") !== "1" && !DIGEST_HOURS_ET.includes(hour)) return NextResponse.json({ ok: true, sent: false, reason: `not a reminder hour (${hour} ET)` });
+  const force = sp.get("force") === "1";
+  if (!force && !DIGEST_HOURS_ET.includes(hour)) return NextResponse.json({ ok: true, sent: false, reason: `not a reminder hour (${hour} ET)` });
   const startedAt = new Date();
-  const result = await sendDigest();
+  // If the hub's own bot cannot post, the reminder stays owed and the relay
+  // on the agent server delivers it (GET /api/customer-hub/owner-notes).
+  const result = await sendDigest(force);
   await prisma.syncLog
-    .create({ data: { jobName: "customer-hub-digest", startedAt, completedAt: new Date(), status: result.sent || result.reason === "nobody waiting" ? "done" : "error", itemsSynced: result.sent ? 1 : 0, error: result.sent ? null : result.reason ?? null } })
+    .create({ data: { jobName: "customer-hub-digest", startedAt, completedAt: new Date(), status: "done", itemsSynced: result.sent ? 1 : 0, error: result.sent ? null : result.reason ?? null } })
     .catch(() => undefined);
   return NextResponse.json({ ok: true, hour, ...result });
 }

@@ -80,18 +80,68 @@ export async function notifyPendingCards(limit = 10): Promise<{ notified: string
   return { notified, errors };
 }
 
+/** The same note without markup, for a relay that posts plain text. Pure. */
+export function cardNoteText(card: PendingCard, buyer: string | null, now = new Date()): string {
+  return cardNoteHtml(card, buyer, now)
+    .replace(/<a href="([^"]+)">([^<]*)<\/a>/g, "$2: $1")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * Notes that are ready but not yet delivered, as plain text — for the relay
+ * on the agent server (ops/customer-service/owner-notify.py), which posts
+ * them when the hub's own bot cannot. No model is involved on either path.
+ */
+export async function pendingNotes(limit = 10): Promise<{ cardId: string; text: string }[]> {
+  const cards = (await pendingCards(limit)) as PendingCard[];
+  if (!cards.length) return [];
+  const messages = await prisma.buyerMessage.findMany({ where: { id: { in: cards.map((c) => c.buyerMessageId) } }, select: { id: true, customerName: true } });
+  return cards.map((c) => ({ cardId: c.cardId, text: cardNoteText(c, messages.find((m) => m.id === c.buyerMessageId)?.customerName ?? null) }));
+}
+
+const DIGEST_SENT_KEY = "cs_digest_sent_v1";
+/** "2026-11-29 17" — one reminder per Eastern reminder hour. */
+export function digestKey(now = new Date()): string {
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+  return `${day} ${String(etHour(now)).padStart(2, "0")}`;
+}
+
+/** Is a reminder owed right now? Returns its text, or null (wrong hour, already sent, nobody waiting). */
+export async function digestDue(now = new Date(), force = false): Promise<{ key: string; text: string } | null> {
+  if (!force && !DIGEST_HOURS_ET.includes(etHour(now))) return null;
+  const key = digestKey(now);
+  if (!force) {
+    const row = await prisma.setting.findUnique({ where: { key: DIGEST_SENT_KEY } });
+    if (row?.value === key) return null;
+  }
+  const view = await openThreads(now);
+  if (view.digestRu === "NO_REPLY") return null;
+  return { key, text: `${view.digestRu}\n\nОткрыть командный центр: ${HUB_URL}/customer-hub` };
+}
+
+export async function markDigestSent(key: string): Promise<void> {
+  await prisma.setting.upsert({ where: { key: DIGEST_SENT_KEY }, create: { key: DIGEST_SENT_KEY, value: key }, update: { value: key } });
+}
+
 /** Hour of day in America/New_York, DST-proof. */
 export function etHour(now = new Date()): number {
   return Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false }).format(now)) % 24;
 }
 
-/** The reminder: who is still waiting. Silent when nobody is. */
-export async function sendDigest(): Promise<{ sent: boolean; reason?: string }> {
-  const view = await openThreads();
-  if (view.digestRu === "NO_REPLY") return { sent: false, reason: "nobody waiting" };
-  const text = `${esc(view.digestRu)}\n\n<a href="${HUB_URL}/customer-hub">Открыть командный центр</a>`;
-  const res = await sendTelegramMessageTo(CS_CHAT_ID, text, { messageThreadId: CS_THREAD_ID });
-  return res.sent ? { sent: true } : { sent: false, reason: "error" in res && res.error ? String(res.error).slice(0, 200) : res.reason };
+/**
+ * The reminder: who is still waiting. Silent when nobody is, and sent once
+ * per reminder hour whichever path delivers it (this one or the relay).
+ */
+export async function sendDigest(force = false): Promise<{ sent: boolean; reason?: string }> {
+  const due = await digestDue(new Date(), force);
+  if (!due) return { sent: false, reason: "not due, already sent or nobody waiting" };
+  const res = await sendTelegramMessageTo(CS_CHAT_ID, esc(due.text), { messageThreadId: CS_THREAD_ID });
+  if (!res.sent) return { sent: false, reason: "error" in res && res.error ? String(res.error).slice(0, 200) : res.reason };
+  await markDigestSent(due.key);
+  return { sent: true };
 }
 
 /** Can the hub's bot post into the Customer Hub topic? For the cron's ?probe=1. No secrets returned. */
