@@ -1,3 +1,4 @@
+import { shippingGiftDetails } from "@/lib/shipping/still-frozen-label";
 /**
  * GET /api/shipping/dashboard
  *
@@ -814,6 +815,11 @@ export async function GET() {
       a.storeName.localeCompare(b.storeName)
     );
 
+    const rawOrdersById = new Map(veeqoOrders.map((order) => [String(order.id), order]));
+    const enrichedOrders = await Promise.all(orders.map(async (order) => ({
+      ...order,
+      ...await shippingGiftDetails(rawOrdersById.get(order.orderId)),
+    })));
     mark("total", t0);
     console.log(`[timing] /api/shipping/dashboard ${JSON.stringify(timing)} orders=${orders.length}`);
     const serverTiming = Object.entries(timing)
@@ -824,7 +830,7 @@ export async function GET() {
       refreshedAt,
       storeBreakdown,
       timeBuckets,
-      orders,
+      orders: enrichedOrders,
       // Commit the server runs — the page reloads itself when its own bundle
       // is older (see next.config.ts NEXT_PUBLIC_BUILD_SHA).
       buildSha: process.env.VERCEL_GIT_COMMIT_SHA ?? null,

@@ -1,6 +1,19 @@
 import { veeqoFetch } from "./client";
+import {
+  getStillFrozenOrder,
+  type StillFrozenOrderDetails,
+} from "@/lib/still-frozen/order";
 import { parsePackSize } from "@/lib/procurement/pack-size";
 import { shouldIncludeOrderInProcurement } from "@/lib/procurement/filter-rules";
+import { allLinesBoughtInNotes } from "@/lib/procurement/placed";
+import {
+  buildProcurementStillFrozenInfo,
+  isStillFrozenChannelOrder,
+  parseStillFrozenVariantPack,
+  partitionStillFrozenOrderLines,
+  type ProcurementPackSize,
+  type ProcurementStillFrozenInfo,
+} from "@/lib/procurement/still-frozen";
 import { isHiddenVeeqoOrder } from "./hidden-orders";
 import { hasTag, PROCUREMENT_TAGS } from "./tags";
 import { getInternalNotes } from "./notes";
@@ -35,7 +48,13 @@ export interface ProcurementCard {
 
   // Quantities
   quantityOrdered: number;
-  remaining: number; // = quantityOrdered if untouched, N if remain:N, 0 if bought (filtered out)
+  remaining: number; // = quantityOrdered (or totalPhysical for Still Frozen) if untouched, N if remain:N, 0 if bought (filtered out)
+  /** Authoritative variant pack multiplier when resolved from channel variant
+   *  metadata (Still Frozen `variantTitle`, e.g. `Multipack of 3`). Defined
+   *  only for Still Frozen cards; prevents re-multiplying via title regex/AI. */
+  packSize?: ProcurementPackSize | null;
+  /** Precomputed physical units for the full line (`quantityOrdered × packSize`). */
+  totalPhysical?: number;
 
   // Status from [PROCUREMENT] block
   status: LineItemStatus | null;
@@ -46,9 +65,12 @@ export interface ProcurementCard {
   // no "Bought everything") so Vladimir doesn't re-purchase what Mike already has.
   fromMike: boolean;
 
-  // Deadlines (ISO strings as Veeqo returns them)
+  // Deadlines (ISO strings as Veeqo returns them, or YYYY-MM-DD for Still Frozen shipDate)
   shipBy: string | null;
   expectedDispatchDate: string | null;
+
+  // Still Frozen Shopify schedule & variant metadata (present on Still Frozen orders only)
+  stillFrozen?: ProcurementStillFrozenInfo | null;
 
   // Priority hints
   isPremium: boolean;
@@ -68,7 +90,8 @@ export interface ProcurementCard {
 export type VeeqoOrder = Record<string, unknown> & {
   id?: string | number;
   number?: string;
-  channel?: { type_code?: string; name?: string };
+  channel?: { id?: string | number; type_code?: string; name?: string };
+  channel_id?: string | number;
   delivery_method?: { name?: string };
   // Veeqo exposes a small zoo of date fields. Names + meanings observed live:
   //   dispatch_date           — when the seller must ship out (THIS is what
@@ -94,6 +117,8 @@ export type VeeqoOrder = Record<string, unknown> & {
 
 type VeeqoLineItem = {
   id?: string | number;
+  remote_id?: string | number | null;
+  sku?: string;
   quantity?: number;
   sellable?: VeeqoSellable;
 };
@@ -122,6 +147,23 @@ type VeeqoProduct = {
     src_thumbnail?: string;
   }>;
 };
+
+export type StillFrozenOrderResolution =
+  | { ok: true; details: StillFrozenOrderDetails }
+  | { ok: false; error: string };
+
+export interface BuildProcurementCardsOptions {
+  stillFrozenByOrderId?: ReadonlyMap<string, StillFrozenOrderResolution>;
+  now?: Date;
+}
+
+export interface BuildProcurementCardsFromOrdersOptions {
+  loadStillFrozenOrder?: (
+    rawVeeqoOrder: unknown,
+  ) => Promise<StillFrozenOrderDetails | null>;
+  anchorAmazon?: boolean;
+  now?: Date;
+}
 
 // Try a long list of field paths Veeqo has been observed to use for product
 // images across channels. First non-empty wins. Returning `null` means "no
@@ -278,15 +320,6 @@ async function anchorAmazonCardsOnLiveListing(
   );
 }
 
-/**
- * Top-level fetcher for the Procurement page.
- *   1. Page through all `awaiting_fulfillment` orders
- *   2. Drop orders excluded by tag rules
- *   3. Expand into per-line-item cards
- *   4. Apply the [PROCUREMENT] note block (skip already-bought lines,
- *      adjust `remaining` for partial buys)
- *   5. Anchor Amazon cards' title + image on the live marketplace listing
- */
 /** An order Procurement could not turn into cards — shown as a banner. */
 export interface ProcurementWarning {
   orderId: string;
@@ -297,6 +330,62 @@ export interface ProcurementWarning {
 
 export async function fetchProcurementCards(): Promise<ProcurementCard[]> {
   return (await fetchProcurementCardsWithWarnings()).cards;
+}
+
+/**
+ * Resolve channel metadata (Still Frozen order details, optional Amazon live
+ * listing enrichment) for an in-memory batch of Veeqo orders and build
+ * Procurement cards + warnings.
+ *
+ * Non-Still-Frozen orders return `null` from `loadStillFrozenOrder` with zero
+ * network calls. If `loadStillFrozenOrder` throws on a Still Frozen order,
+ * only that order is hidden with a `ProcurementWarning` — other channels load
+ * normally.
+ */
+export async function buildProcurementCardsFromOrders(
+  allOrders: VeeqoOrder[],
+  options: BuildProcurementCardsFromOrdersOptions = {},
+): Promise<{
+  cards: ProcurementCard[];
+  warnings: ProcurementWarning[];
+}> {
+  const loadStillFrozen = options.loadStillFrozenOrder ?? getStillFrozenOrder;
+  const stillFrozenByOrderId = new Map<string, StillFrozenOrderResolution>();
+
+  const candidates = allOrders.filter((order) => {
+    if (isHiddenVeeqoOrder(order)) return false;
+    if (!shouldIncludeOrderInProcurement(order)) return false;
+    if (isMalformedVeeqoOrder(order, ITEM_FIELDS)) return false;
+    if (allLinesBoughtInNotes(order)) return false;
+    return true;
+  });
+
+  await Promise.all(
+    candidates.map(async (order) => {
+      const orderId = String(order.id ?? "");
+      if (!orderId) return;
+      try {
+        const details = await loadStillFrozen(order);
+        if (details !== null) {
+          stillFrozenByOrderId.set(orderId, { ok: true, details });
+        }
+      } catch (e: unknown) {
+        const error = e instanceof Error ? e.message : String(e);
+        stillFrozenByOrderId.set(orderId, { ok: false, error });
+      }
+    }),
+  );
+
+  const built = buildProcurementCards(allOrders, {
+    stillFrozenByOrderId,
+    now: options.now,
+  });
+
+  if (options.anchorAmazon) {
+    await anchorAmazonCardsOnLiveListing(built.enrichable);
+  }
+
+  return { cards: built.cards, warnings: built.warnings };
 }
 
 export async function fetchProcurementCardsWithWarnings(): Promise<{
@@ -317,26 +406,26 @@ export async function fetchProcurementCardsWithWarnings(): Promise<{
     if (page > 50) break; // safety cap
   }
 
-  const built = buildProcurementCards(allOrders);
-
-  // Override title + image on Amazon cards from the live listing (best-effort).
-  await anchorAmazonCardsOnLiveListing(built.enrichable);
-
-  return { cards: built.cards, warnings: built.warnings };
+  return buildProcurementCardsFromOrders(allOrders, { anchorAmazon: true });
 }
 
 /**
  * Pure part of the fetcher: orders → per-line cards + warnings.
  *
- * Two guards against Veeqo sending broken data (2026-11-17, see
- * normalize.ts):
+ * Guards against broken/incomplete data:
  *   - an order whose item list Veeqo sent unreadable gives NO cards (never a
  *     guessed product) and a warning instead;
+ *   - a Still Frozen order whose Shopify details could not be loaded or whose
+ *     lines do not match Shopify gives NO cards (never under-buying a
+ *     multipack as 1 or exposing the virtual cooler) and a warning instead;
  *   - a line item id that shows up on two different orders is impossible in
  *     healthy data — those cards are dropped and both orders warned, so one
  *     "Bought" can never act on someone else's line.
  */
-export function buildProcurementCards(allOrders: VeeqoOrder[]): {
+export function buildProcurementCards(
+  allOrders: VeeqoOrder[],
+  options: BuildProcurementCardsOptions = {},
+): {
   cards: ProcurementCard[];
   warnings: ProcurementWarning[];
   enrichable: Array<{ card: ProcurementCard; storeIndex: number }>;
@@ -359,10 +448,119 @@ export function buildProcurementCards(allOrders: VeeqoOrder[]): {
       continue;
     }
 
+    const orderId = String(order.id ?? "");
     const notes = getInternalNotes(order);
     const block = parseProcurementBlock(notes);
     const fromMike = hasTag(order as never, PROCUREMENT_TAGS.ORDERED_BY_MIKE);
 
+    // ── Still Frozen Shopify channel branch ──────────────────────────────
+    const sfResolution = options.stillFrozenByOrderId?.get(orderId);
+    const isStillFrozen =
+      isStillFrozenChannelOrder(order) || sfResolution !== undefined;
+
+    if (isStillFrozen) {
+      // Notes-only Placed: every procurable non-SF-DLV line is already bought
+      // in [PROCUREMENT] notes; virtual cooler does not require `bought`.
+      if (
+        allLinesBoughtInNotes(
+          order,
+          sfResolution?.ok ? sfResolution.details : null,
+        )
+      ) {
+        continue;
+      }
+
+      if (!sfResolution || !sfResolution.ok) {
+        const reason = sfResolution ? sfResolution.error : "Still Frozen order details not loaded.";
+        warnings.push({
+          orderId,
+          orderNumber: order.number ?? orderId,
+          customerName: pickCustomerName(order),
+          message: `Still Frozen order details unavailable (${reason}) — its items are hidden so the wrong pack quantity or delivery code is not bought. Refresh when Still Frozen is reachable.`,
+        });
+        continue;
+      }
+
+      const partitioned = partitionStillFrozenOrderLines(
+        order.line_items ?? [],
+        sfResolution.details,
+      );
+      if (!partitioned.ok) {
+        warnings.push({
+          orderId,
+          orderNumber: order.number ?? orderId,
+          customerName: pickCustomerName(order),
+          message: `${partitioned.error} Its items are hidden until order lines match Still Frozen.`,
+        });
+        continue;
+      }
+
+      const details = sfResolution.details;
+      for (const { rawLine: li, lineItemId, sfLine } of partitioned.procurable) {
+        const status = block.items.get(lineItemId) ?? null;
+        if (status?.kind === "bought") continue;
+
+        const quantityOrdered = li.quantity ?? 0;
+        const packSize = parseStillFrozenVariantPack(sfLine.variantTitle);
+        const totalPhysical = quantityOrdered * (packSize?.size ?? 1);
+        const remaining =
+          status?.kind === "remain" ? status.remaining : totalPhysical;
+
+        const sellable = li.sellable ?? {};
+        const product = sellable.product ?? {};
+        const lineTitle = sellable.product_title ?? sellable.title ?? null;
+        const masterTitle = product.title ?? product.name ?? null;
+        const productTitle =
+          sfLine.title.trim() || lineTitle || masterTitle || "?";
+        const sku =
+          sfLine.sku.trim() || sellable.sku_code || sellable.sku || li.sku || "";
+
+        const card: ProcurementCard = {
+          lineItemId,
+          orderId,
+          orderNumber: order.number ?? orderId,
+          channel:
+            order.channel?.type_code ?? order.channel?.name ?? "shopify",
+          storeName: order.channel?.name ?? "Still Frozen",
+          customerName: pickCustomerName(order),
+          productId: String(product.id ?? ""),
+          productTitle,
+          packSizeWarning: null,
+          productImageUrl: pickImageUrl(li),
+          sku,
+          quantityOrdered,
+          remaining,
+          packSize,
+          totalPhysical,
+          status,
+          fromMike,
+          shipBy:
+            details.shipDate ??
+            order.dispatch_date ??
+            order.expected_dispatch_date ??
+            order.due_date ??
+            order.deliver_by ??
+            null,
+          expectedDispatchDate: order.expected_dispatch_date ?? null,
+          stillFrozen: buildProcurementStillFrozenInfo(
+            details,
+            sfLine,
+            options.now,
+          ),
+          isPremium: Boolean(
+            order.is_premium ?? order.priority === "premium",
+          ),
+          shippingMethod: order.delivery_method?.name ?? null,
+          orderTotal: pickOrderTotal(order),
+          currency: pickCurrency(order),
+        };
+
+        cards.push(card);
+      }
+      continue;
+    }
+
+    // ── All other channels (unchanged) ───────────────────────────────────
     for (const li of order.line_items ?? []) {
       const lineItemId = String(li.id ?? "");
       if (!lineItemId) continue;
@@ -403,8 +601,8 @@ export function buildProcurementCards(allOrders: VeeqoOrder[]): {
 
       const card: ProcurementCard = {
         lineItemId,
-        orderId: String(order.id ?? ""),
-        orderNumber: order.number ?? String(order.id ?? ""),
+        orderId,
+        orderNumber: order.number ?? orderId,
         channel: order.channel?.type_code ?? order.channel?.name ?? "Unknown",
         storeName: order.channel?.name ?? "Unknown",
         customerName: pickCustomerName(order),

@@ -1,3 +1,5 @@
+import { shippingSearchKey } from "@/lib/shipping/order-search-identity";
+import { loadShippingOrder, shippingGiftDetails, type ShippingGiftSummary } from "@/lib/shipping/still-frozen-label";
 /**
  * GET /api/shipping/search?q=<free text>
  *
@@ -72,6 +74,8 @@ type HitItem = {
 };
 
 type SearchHit = {
+  stillFrozen?: ShippingGiftSummary | null;
+  stillFrozenUnavailable?: boolean;
   /** Dedupe key — normalised order number. */
   key: string;
   sources: string[];
@@ -248,7 +252,9 @@ function fromVeeqo(o: any): SearchHit {
  * the Walmart PO — without overwriting a good address with a partial one.
  */
 function mergeHit(acc: Map<string, SearchHit>, hit: SearchHit) {
-  const existing = acc.get(hit.key);
+  const key = shippingSearchKey(hit);
+  hit.key = key;
+  const existing = acc.get(key);
   if (!existing) {
     // Dedupe on the way IN, not only when merging: a single source can
     // already carry the same number twice — AmazonOrderShipment stores one
@@ -276,6 +282,8 @@ function mergeHit(acc: Map<string, SearchHit>, hit: SearchHit) {
   (
     [
       "veeqoOrderId",
+      "stillFrozen",
+      "stillFrozenUnavailable",
       "channel",
       "channelKind",
       "orderDate",
@@ -513,7 +521,11 @@ export async function GET(request: NextRequest) {
 
   // Veeqo first — richest record, so it seeds identity for each order.
   if (veeqoRes.status === "fulfilled") {
-    for (const o of veeqoRes.value) mergeHit(acc, fromVeeqo(o));
+    const enriched = await Promise.all(veeqoRes.value.map(async (order) => ({
+      ...fromVeeqo(order),
+      ...await shippingGiftDetails(order),
+    })));
+    for (const hit of enriched) mergeHit(acc, hit);
   } else {
     degraded.push("veeqo");
     console.warn(
@@ -842,6 +854,18 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  for (const [key, hit] of acc) {
+    if (!key.startsWith("source:") || hit.tracking.length === 0) continue;
+    const matches = [...acc.values()].filter((other) =>
+      other.key.startsWith("veeqo:") && norm(other.orderNumber) === norm(hit.orderNumber) &&
+      other.channelKind === hit.channelKind &&
+      other.tracking.some((entry) => hit.tracking.some((candidate) => candidate.number === entry.number)),
+    );
+    if (matches.length !== 1) continue;
+    acc.delete(key);
+    mergeHit(acc, { ...hit, veeqoOrderId: matches[0].veeqoOrderId });
+  }
+
   const hits = [...acc.values()]
     .sort((a, b) => {
       const at = a.orderDate ? new Date(a.orderDate).getTime() : 0;
@@ -849,6 +873,17 @@ export async function GET(request: NextRequest) {
       return bt - at;
     })
     .slice(0, MAX_HITS);
+
+  await Promise.all(hits.map(async (hit) => {
+    if (hit.stillFrozen !== undefined || !hit.veeqoOrderId || !/^\d+$/.test(hit.veeqoOrderId)) return;
+    const isShopify = hit.channelKind === "shopify" || /shopify|still[ -]?frozen/i.test(hit.channel ?? "");
+    if (!isShopify) return;
+    try {
+      Object.assign(hit, await shippingGiftDetails(await loadShippingOrder(hit.veeqoOrderId)));
+    } catch {
+      hit.stillFrozenUnavailable = true;
+    }
+  }));
 
   // Discard state per label — one indexed lookup for every tracking shown,
   // so a label cancelled from this page says so instead of offering the

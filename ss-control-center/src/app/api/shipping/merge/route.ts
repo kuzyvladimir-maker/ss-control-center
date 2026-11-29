@@ -1,3 +1,5 @@
+import { getStillFrozenOrder } from "@/lib/still-frozen/order";
+import { stillFrozenLabelBlock } from "@/lib/shipping/still-frozen-label";
 // Merge Orders — combine same-address orders into one shipment, here rather
 // than in Veeqo.
 //
@@ -147,6 +149,11 @@ export async function POST(request: NextRequest) {
     )) as VeeqoOrderLite[];
     const byId = new Map(orders.map((o) => [String(o.id ?? ""), o]));
     const picked = orderIds.map((id) => byId.get(id)).filter(Boolean) as VeeqoOrderLite[];
+
+    for (const order of picked) {
+      const block = stillFrozenLabelBlock(await getStillFrozenOrder(order), true);
+      if (block) return NextResponse.json({ error: block }, { status: 409 });
+    }
 
     if (picked.length !== orderIds.length) {
       return NextResponse.json(

@@ -21,6 +21,12 @@ import {
 import { cn } from "@/lib/utils";
 import { Btn } from "@/components/kit";
 import { parsePackSize } from "@/lib/procurement/pack-size";
+import {
+  resolveRemainingPhysicalUnits,
+  resolveTotalPhysicalUnits,
+  type ProcurementPackSize,
+  type ProcurementStillFrozenInfo,
+} from "@/lib/procurement/still-frozen";
 import { cleanProductTitleForSearch } from "@/lib/procurement/clean-product-query";
 import { isQuantityAnomaly } from "@/lib/procurement/quantity-inquiry";
 import { PhotoLightbox } from "./PhotoLightbox";
@@ -51,6 +57,13 @@ export interface ProcurementCardData {
   sku: string;
   quantityOrdered: number;
   remaining: number;
+  /** Authoritative variant pack multiplier when known from channel metadata
+   *  (e.g. Still Frozen `variantTitle: "Multipack of 3"`). When defined,
+   *  title regex and AI pack-size lookup are skipped to prevent double
+   *  multiplication. */
+  packSize?: ProcurementPackSize | null;
+  totalPhysical?: number;
+  stillFrozen?: ProcurementStillFrozenInfo | null;
   status: { kind: string; remaining?: number } | null;
   shippingMethod: string | null;
   isPremium: boolean;
@@ -174,10 +187,18 @@ export function ProcurementCard({
   // no bulk-select so it can't be accidentally re-purchased online.
   const fromMike = card.fromMike ?? false;
 
+  // When a channel provides an authoritative variant pack multiplier (Still
+  // Frozen `variantTitle`, e.g. "Multipack of 3"), lock to it directly and
+  // never re-parse or call AI on `productTitle` (prevents double-multiplying).
+  const hasAuthoritativePack = card.packSize !== undefined;
+
   // Sync-regex pack size — instant, no API. Covers ~80% of titles.
   const syncPack = useMemo(
-    () => parsePackSize(card.productTitle),
-    [card.productTitle]
+    () =>
+      hasAuthoritativePack
+        ? (card.packSize ?? null)
+        : parsePackSize(card.productTitle),
+    [hasAuthoritativePack, card.packSize, card.productTitle]
   );
   // Async refinement via /api/procurement/pack-size. Hits a DB cache first,
   // then Claude Haiku 4.5 for compound or unrecognised titles
@@ -188,6 +209,7 @@ export function ProcurementCard({
     null,
   );
   useEffect(() => {
+    if (hasAuthoritativePack) return; // Still Frozen pack is authoritative from variantTitle
     if (syncPack && !syncPack.ambiguous) return; // confident regex — no need
     let cancelled = false;
     (async () => {
@@ -209,20 +231,22 @@ export function ProcurementCard({
     return () => {
       cancelled = true;
     };
-  }, [card.productTitle, syncPack]);
-  const pack = aiPack ?? syncPack;
+  }, [hasAuthoritativePack, card.productTitle, syncPack]);
+  const pack = hasAuthoritativePack
+    ? (card.packSize ?? null)
+    : (aiPack ?? syncPack);
 
   // Total physical units required for this line:
   //   listings × packSize  (or just listings when no pack pattern in title).
   // For Del Monte ordered ×1 with "Pack of 6" in title → 6 cans.
-  // For Wings ordered ×5 with no pack pattern → 5.
-  const totalPhysical = card.quantityOrdered * (pack?.size ?? 1);
+  // For Still Frozen #1004 ordered ×1 with "Multipack of 3" → 3 pcs.
+  const totalPhysical = resolveTotalPhysicalUnits(card, pack);
 
   // remain:N in the [PROCUREMENT] notes block stores PHYSICAL UNITS still
   // needed (so Vladimir can mark "bought 4 of 6 cans, 2 to go" even when the
   // listing-level qty is just 1). When there's no status yet, "remaining"
   // displays as the full physical total.
-  const remainingPhysical = isPartial ? card.remaining : totalPhysical;
+  const remainingPhysical = resolveRemainingPhysicalUnits(card, pack);
 
   // Multipack mis-order signal: a multipack listing (Pack of N) ordered 2+
   // times → likely the buyer read the quantity selector as "number of units".
@@ -432,6 +456,15 @@ export function ProcurementCard({
 
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] tabular text-ink-3">
             <span>SKU: {card.sku || "—"}</span>
+            {pack === null &&
+              card.stillFrozen?.variantTitle &&
+              card.stillFrozen.variantTitle.trim().toLowerCase() !==
+                "default title" && (
+                <>
+                  <span className="text-ink-4">·</span>
+                  <span>Variant: {card.stillFrozen.variantTitle}</span>
+                </>
+              )}
             {card.shippingMethod && (
               <>
                 <span className="text-ink-4">·</span>

@@ -1,3 +1,7 @@
+import {
+  getStillFrozenOrder,
+  type StillFrozenOrderDetails,
+} from "@/lib/still-frozen/order";
 import { isVeeqoTransientError, veeqoFetch } from "@/lib/veeqo/client";
 import { isMalformedVeeqoOrder, WRITE_FIELDS } from "@/lib/veeqo/normalize";
 import {
@@ -15,6 +19,7 @@ import {
   type ProcurementBlock,
 } from "@/lib/veeqo/procurement-notes-parser";
 import { decideOrderTags } from "./multi-item-status";
+import { partitionStillFrozenOrderLines } from "./still-frozen";
 
 export type ProcurementAction =
   | { kind: "bought" }
@@ -26,9 +31,28 @@ interface VeeqoOrder {
   tags?: unknown;
   line_items?: Array<{
     id?: string | number;
-    sellable?: { title?: string; product?: { title?: string; name?: string } };
+    remote_id?: string | number | null;
+    sku?: string;
+    sellable?: {
+      sku_code?: string;
+      sku?: string;
+      title?: string;
+      product_title?: string;
+      product?: { title?: string; name?: string };
+    };
   }>;
   [k: string]: unknown;
+}
+
+export interface ProcurementActionDeps {
+  fetchVeeqo?: (path: string, init?: RequestInit) => Promise<unknown>;
+  loadStillFrozenOrder?: (
+    rawVeeqoOrder: unknown,
+  ) => Promise<StillFrozenOrderDetails | null>;
+  resolveTagId?: (name: string) => Promise<number | null>;
+  addOrderTags?: (orderIds: string[], tagIds: number[]) => Promise<unknown>;
+  removeOrderTags?: (orderIds: string[], tagIds: number[]) => Promise<unknown>;
+  verifyRetryDelayMs?: number;
 }
 
 /**
@@ -58,11 +82,19 @@ const MANAGED_TAGS: ReadonlyArray<string> = [
 ];
 
 /** Short, human-readable name to put inside the [PROCUREMENT] block line. */
-function shortNameFor(li: NonNullable<VeeqoOrder["line_items"]>[number]): string {
+function shortNameFor(
+  li: NonNullable<VeeqoOrder["line_items"]>[number],
+  overrideTitle?: string | null,
+): string {
   const sellable = li.sellable ?? {};
   const product = sellable.product ?? {};
   const raw =
-    product.title ?? product.name ?? sellable.title ?? `li-${li.id ?? "?"}`;
+    (overrideTitle?.trim() || null) ??
+    product.title ??
+    product.name ??
+    sellable.product_title ??
+    sellable.title ??
+    `li-${li.id ?? "?"}`;
   return raw.length > 40 ? raw.slice(0, 37).trimEnd() + "…" : raw;
 }
 
@@ -86,7 +118,8 @@ function shortNameFor(li: NonNullable<VeeqoOrder["line_items"]>[number]): string
 export async function applyProcurementAction(
   orderId: string,
   lineItemId: string,
-  action: ProcurementAction
+  action: ProcurementAction,
+  deps: ProcurementActionDeps = {},
 ): Promise<{
   lineItemId: string;
   newStatus: LineItemStatus | null;
@@ -94,8 +127,15 @@ export async function applyProcurementAction(
   tagsVerified: boolean;
   veeqoResponse?: unknown;
 }> {
+  const fetchVeeqo = deps.fetchVeeqo ?? veeqoFetch;
+  const loadStillFrozen = deps.loadStillFrozenOrder ?? getStillFrozenOrder;
+  const resolveTagId = deps.resolveTagId ?? getTagId;
+  const addOrderTags = deps.addOrderTags ?? bulkTagOrders;
+  const removeOrderTags = deps.removeOrderTags ?? bulkUntagOrders;
+  const verifyRetryDelayMs = deps.verifyRetryDelayMs ?? 1000;
+
   // --- 1. Fetch current order state ---------------------------------------
-  const order = (await veeqoFetch(`/orders/${orderId}`)) as VeeqoOrder;
+  const order = (await fetchVeeqo(`/orders/${orderId}`)) as VeeqoOrder;
   assertOrderReadable(order, orderId);
   const lineItems = Array.isArray(order.line_items) ? order.line_items : [];
   const allLineItemIds = lineItems
@@ -106,6 +146,35 @@ export async function applyProcurementAction(
     throw new Error(
       `Line item ${lineItemId} not found on order ${orderId}`
     );
+  }
+
+  // For Still Frozen orders, load Shopify line metadata BEFORE mutating notes
+  // or tags. If Still Frozen is unreachable, `loadStillFrozen` throws and we
+  // fail closed without touching Veeqo. Excluded `SF-DLV-*` / `SF delivery code`
+  // lines are omitted from `procurableLineItemIds` so buying the real item(s)
+  // transitions the order cleanly to `Placed` instead of sticking on `Need More`.
+  const stillFrozen = await loadStillFrozen(order);
+  let procurableLineItemIds = allLineItemIds;
+  const sfTitleByLineId = new Map<string, string>();
+  if (stillFrozen !== null) {
+    const partitioned = partitionStillFrozenOrderLines(lineItems, stillFrozen);
+    if (!partitioned.ok) {
+      throw new Error(`${partitioned.error} Nothing was saved.`);
+    }
+    if (
+      action.kind !== "undo" &&
+      partitioned.excludedServiceLineIds.has(lineItemId)
+    ) {
+      throw new Error(
+        `Line item ${lineItemId} is a Still Frozen delivery code on order ${orderId} and does not require procurement.`,
+      );
+    }
+    procurableLineItemIds = partitioned.procurable.map((p) => p.lineItemId);
+    for (const p of partitioned.procurable) {
+      if (p.sfLine.title.trim()) {
+        sfTitleByLineId.set(p.lineItemId, p.sfLine.title.trim());
+      }
+    }
   }
 
   const currentNotes = getInternalNotes(order as Record<string, unknown>);
@@ -139,14 +208,14 @@ export async function applyProcurementAction(
   for (const li of lineItems) {
     const id = String(li.id ?? "");
     if (!id) continue;
-    shortNames.set(id, shortNameFor(li));
+    shortNames.set(id, shortNameFor(li, sfTitleByLineId.get(id)));
   }
 
   const newBlockText = serializeProcurementBlock(newBlock, shortNames);
 
   // --- 3. Decide the order-level managed tags -----------------------------
   const { addPlaced, addNeedMore } = decideOrderTags(
-    allLineItemIds,
+    procurableLineItemIds,
     newStatuses
   );
   const desiredManagedTags = new Set<string>();
@@ -185,7 +254,12 @@ export async function applyProcurementAction(
 
   let veeqoResponse: unknown = undefined;
   if (Object.keys(notesPayload).length > 0) {
-    veeqoResponse = await putNotesOnce(orderId, notesPayload, newStatuses);
+    veeqoResponse = await putNotesOnce(
+      orderId,
+      notesPayload,
+      newStatuses,
+      fetchVeeqo,
+    );
   }
 
   // --- 5. Persist managed tags via /bulk_tagging --------------------------
@@ -195,18 +269,18 @@ export async function applyProcurementAction(
   if (tagsToAdd.length > 0) {
     const ids: number[] = [];
     for (const name of tagsToAdd) {
-      const id = await getTagId(name);
+      const id = await resolveTagId(name);
       if (id != null) ids.push(id);
     }
-    if (ids.length > 0) await bulkTagOrders([orderId], ids);
+    if (ids.length > 0) await addOrderTags([orderId], ids);
   }
   if (tagsToRemove.length > 0) {
     const ids: number[] = [];
     for (const name of tagsToRemove) {
-      const id = await getTagId(name);
+      const id = await resolveTagId(name);
       if (id != null) ids.push(id);
     }
-    if (ids.length > 0) await bulkUntagOrders([orderId], ids);
+    if (ids.length > 0) await removeOrderTags([orderId], ids);
   }
 
   // --- 6. Verify the tags actually landed --------------------------------
@@ -218,7 +292,15 @@ export async function applyProcurementAction(
   // logged, not thrown.
   let tagsVerified = true;
   if (tagsToAdd.length > 0 || tagsToRemove.length > 0) {
-    tagsVerified = await verifyManagedTags(orderId, desiredManagedTags);
+    tagsVerified = await verifyManagedTags(
+      orderId,
+      desiredManagedTags,
+      fetchVeeqo,
+      resolveTagId,
+      addOrderTags,
+      removeOrderTags,
+      verifyRetryDelayMs,
+    );
   }
 
   return {
@@ -253,18 +335,19 @@ export async function putNotesOnce(
   orderId: string,
   notesPayload: Record<string, unknown>,
   desired: ReadonlyMap<string, LineItemStatus>,
+  fetchVeeqo: (path: string, init?: RequestInit) => Promise<unknown> = veeqoFetch,
 ): Promise<unknown> {
   const MAX_ATTEMPTS = 3;
   for (let attempt = 1; ; attempt++) {
     try {
-      return await veeqoFetch(`/orders/${orderId}`, {
+      return await fetchVeeqo(`/orders/${orderId}`, {
         method: "PUT",
         body: JSON.stringify({ order: notesPayload }),
       });
     } catch (e) {
       if (!isVeeqoTransientError(e) || attempt >= MAX_ATTEMPTS) throw e;
       await new Promise((r) => setTimeout(r, 1000 * attempt));
-      const order = (await veeqoFetch(`/orders/${orderId}`)) as VeeqoOrder;
+      const order = (await fetchVeeqo(`/orders/${orderId}`)) as VeeqoOrder;
       const landed = parseProcurementBlock(
         getInternalNotes(order as Record<string, unknown>),
       ).items;
@@ -293,10 +376,13 @@ function managedDiff(
   };
 }
 
-async function tagIdsFor(names: string[]): Promise<number[]> {
+async function tagIdsFor(
+  names: string[],
+  resolveTagId: (name: string) => Promise<number | null>,
+): Promise<number[]> {
   const ids: number[] = [];
   for (const name of names) {
-    const id = await getTagId(name);
+    const id = await resolveTagId(name);
     if (id != null) ids.push(id);
   }
   return ids;
@@ -308,9 +394,14 @@ async function tagIdsFor(names: string[]): Promise<number[]> {
 async function verifyManagedTags(
   orderId: string,
   desired: ReadonlySet<string>,
+  fetchVeeqo: (path: string, init?: RequestInit) => Promise<unknown>,
+  resolveTagId: (name: string) => Promise<number | null>,
+  addOrderTags: (orderIds: string[], tagIds: number[]) => Promise<unknown>,
+  removeOrderTags: (orderIds: string[], tagIds: number[]) => Promise<unknown>,
+  retryDelayMs: number,
 ): Promise<boolean> {
   try {
-    const first = (await veeqoFetch(`/orders/${orderId}`)) as VeeqoOrder;
+    const first = (await fetchVeeqo(`/orders/${orderId}`)) as VeeqoOrder;
     const diff = managedDiff(first, desired);
     if (diff.add.length === 0 && diff.remove.length === 0) return true;
 
@@ -318,13 +409,15 @@ async function verifyManagedTags(
       orderId,
       ...diff,
     });
-    const addIds = await tagIdsFor(diff.add);
-    if (addIds.length > 0) await bulkTagOrders([orderId], addIds);
-    const removeIds = await tagIdsFor(diff.remove);
-    if (removeIds.length > 0) await bulkUntagOrders([orderId], removeIds);
+    const addIds = await tagIdsFor(diff.add, resolveTagId);
+    if (addIds.length > 0) await addOrderTags([orderId], addIds);
+    const removeIds = await tagIdsFor(diff.remove, resolveTagId);
+    if (removeIds.length > 0) await removeOrderTags([orderId], removeIds);
 
-    await new Promise((r) => setTimeout(r, 1000));
-    const second = (await veeqoFetch(`/orders/${orderId}`)) as VeeqoOrder;
+    if (retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
+    const second = (await fetchVeeqo(`/orders/${orderId}`)) as VeeqoOrder;
     const left = managedDiff(second, desired);
     const ok = left.add.length === 0 && left.remove.length === 0;
     if (!ok) {

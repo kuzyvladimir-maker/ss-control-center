@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { procurementShipBySortKey } from "@/lib/procurement/still-frozen";
 import {
   isVeeqoAuthError,
   VEEQO_KEY_REJECTED_MESSAGE,
@@ -13,15 +14,10 @@ export async function GET() {
 
     // Default sort: most-urgent ship-by first; orders with no ship-by date
     // sink to the bottom.
-    cards.sort((a, b) => {
-      const aDate = a.shipBy
-        ? new Date(a.shipBy).getTime()
-        : Number.POSITIVE_INFINITY;
-      const bDate = b.shipBy
-        ? new Date(b.shipBy).getTime()
-        : Number.POSITIVE_INFINITY;
-      return aDate - bDate;
-    });
+    cards.sort(
+      (a, b) =>
+        procurementShipBySortKey(a.shipBy) - procurementShipBySortKey(b.shipBy),
+    );
 
     return NextResponse.json({ cards, total: cards.length, warnings });
   } catch (e: unknown) {

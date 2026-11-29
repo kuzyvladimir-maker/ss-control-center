@@ -11,6 +11,7 @@ import {
 } from "react";
 import {
   RefreshCw,
+  Gift,
   AlertTriangle,
   CheckCircle,
   Snowflake,
@@ -36,8 +37,10 @@ import {
   storeKeyFor,
   TypeTag,
 } from "@/components/kit";
+import { isShownShippingOrder } from "@/lib/shipping/order-search-identity";
 import { cn } from "@/lib/utils";
-import { utcToPacificYMD, effectiveBusinessDay } from "@/lib/shipping/dates";
+import type { ShippingGiftSummary } from "@/lib/shipping/still-frozen-label";
+import { utcToPacificYMD, effectiveBusinessDay, todayNY } from "@/lib/shipping/dates";
 import {
   Dialog,
   DialogContent,
@@ -54,7 +57,6 @@ import {
   buildBuyOverrideWithDates,
   hasRateFields,
   retainFailedOrderKeys,
-  retainFailedOverrides,
   type BuyOverride,
 } from "@/lib/shipping/buy-override";
 import {
@@ -125,6 +127,8 @@ interface DashboardItem {
 }
 
 interface DashboardOrder {
+  stillFrozen?: ShippingGiftSummary | null;
+  stillFrozenUnavailable?: boolean;
   orderId: string;
   orderNumber: string;
   storeId: string;
@@ -174,6 +178,7 @@ interface DashboardOrder {
 
 interface PlanItem {
   id: string;
+  orderId?: string;
   orderNumber: string;
   // Set when Veeqo ignored the ship day: the pickup day the carrier's
   // (unchanged) EDD counts from. The card counts transit from it and says so.
@@ -427,6 +432,7 @@ const ATTENTION_LABELS: Record<NonNullable<AttentionReason>, string> = {
 // /api/shipping/buy response shape — mirrored from buy/route.ts so the
 // post-buy modal can render an itemised report.
 interface BuyReportSuccess {
+  orderId: string;
   orderNumber: string;
   tracking: string;
   itemId: string;
@@ -444,6 +450,7 @@ interface BuyReportSuccess {
   // Both fields are optional — older buys / non-Drive-saved labels
   // won't have them, and the toggle silently skips printing in that case.
   pdfBase64?: string | null;
+  giftOrderId?: string;
   driveFileId?: string | null;
   labelDate?: string | null;
   physicalShipDate?: string | null;
@@ -491,6 +498,8 @@ interface ArchiveHit {
     imageUrl: string | null;
   }[];
   tracking: ArchiveTracking[];
+  stillFrozen?: ShippingGiftSummary | null;
+  stillFrozenUnavailable?: boolean;
   labelPdfUrl: string | null;
   walmartPurchaseOrderId: string | null;
   storeName: string | null;
@@ -596,22 +605,12 @@ function openPdfInTab(bytes: Uint8Array<ArrayBuffer>): void {
   document.body.removeChild(a);
 }
 
-// Concatenate several label PDFs (base64) into a single multi-page PDF so
-// the operator prints one continuous strip on the DYMO instead of clicking
-// through N separate tabs. pdf-lib is dynamic-imported to keep it out of
-// the initial page bundle — it's only needed at buy time.
-async function mergePdfsFromBase64(
-  base64List: string[],
-): Promise<Uint8Array<ArrayBuffer>> {
-  const { PDFDocument } = await import("pdf-lib");
-  const merged = await PDFDocument.create();
-  for (const b64 of base64List) {
-    const src = await PDFDocument.load(base64ToBytes(b64));
-    const pages = await merged.copyPages(src, src.getPageIndices());
-    for (const p of pages) merged.addPage(p);
-  }
-  // Copy into a plain ArrayBuffer-backed view so it's a valid Blob part.
-  return new Uint8Array(await merged.save());
+// Each paid order keeps its own receipt even when a large print packet fails.
+async function loadPrintPacket(order: BuyReportSuccess): Promise<Uint8Array<ArrayBuffer> | null> {
+  const carrier = order.pdfBase64 ? base64ToBytes(order.pdfBase64) : null;
+  if (!order.giftOrderId) return carrier;
+  const { loadGiftPrintPacket } = await import("@/lib/shipping/gift-print-packet");
+  return loadGiftPrintPacket(order.giftOrderId, order.tracking, carrier);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -1162,7 +1161,7 @@ export default function ShippingLabelsPage() {
       shipDate?: string,
     ): Promise<boolean> => {
       const num = normOrderNumber(o.orderNumber);
-      setRequoting((p) => ({ ...p, [o.orderNumber]: true }));
+      setRequoting((p) => ({ ...p, [o.orderId]: true }));
       try {
         const res = await fetch("/api/shipping/nan-rates/refresh", {
           method: "POST",
@@ -1230,7 +1229,7 @@ export default function ShippingLabelsPage() {
         toast.error(`${o.orderNumber}: Shopify re-quote failed — ${errMsg(e)}`);
         return false;
       } finally {
-        setRequoting((p) => ({ ...p, [o.orderNumber]: false }));
+        setRequoting((p) => ({ ...p, [o.orderId]: false }));
       }
     },
     [rateSnapshots],
@@ -1258,12 +1257,12 @@ export default function ShippingLabelsPage() {
       // /walmart/rates probe here avoids spurious labelLookupFailed
       // errors that would block the Buy button.
       if (walmartBuySource !== "api") return;
-      setRequoting((p) => ({ ...p, [o.orderNumber]: true }));
+      setRequoting((p) => ({ ...p, [o.orderId]: true }));
       // A rate-less placeholder that carries ONLY the package we just saved.
       // status "stop" with no notes renders as a plain "Awaiting rate" row —
       // it can never look buyable (Buy is gated on a pending rate + buy info).
       const packageOnlyRate = (box: SavedPackage): PlanItem => ({
-        id: `wm-${o.orderNumber}`,
+        id: `wm-${o.orderId}`,
         orderNumber: o.orderNumber,
         carrier: null,
         service: null,
@@ -1284,7 +1283,7 @@ export default function ShippingLabelsPage() {
       if (savedBox) {
         setWalmartRates((p) => ({
           ...p,
-          [o.orderNumber]: packageOnlyRate(savedBox),
+          [o.orderId]: packageOnlyRate(savedBox),
         }));
       }
       // Clearing the buy info is never optional on a failure — it is what
@@ -1294,26 +1293,26 @@ export default function ShippingLabelsPage() {
       const dropBuyInfo = () =>
         setWalmartBuyInfo((p) => {
           const n = { ...p };
-          delete n[o.orderNumber];
+          delete n[o.orderId];
           return n;
         });
       const dropMaps = () => {
         setWalmartRates((p) => {
           if (savedBox) {
             // Keep showing the saved package instead of blanking the cell.
-            return { ...p, [o.orderNumber]: packageOnlyRate(savedBox) };
+            return { ...p, [o.orderId]: packageOnlyRate(savedBox) };
           }
           const n = { ...p };
-          delete n[o.orderNumber];
+          delete n[o.orderId];
           return n;
         });
         dropBuyInfo();
       };
       const clearError = () =>
         setWalmartRateErrors((p) => {
-          if (!p[o.orderNumber]) return p;
+          if (!p[o.orderId]) return p;
           const n = { ...p };
-          delete n[o.orderNumber];
+          delete n[o.orderId];
           return n;
         });
       try {
@@ -1350,13 +1349,13 @@ export default function ShippingLabelsPage() {
             typeof j?.error === "string" && j.error
               ? j.error
               : `Rate failed (HTTP ${res.status})`;
-          setWalmartRateErrors((p) => ({ ...p, [o.orderNumber]: msg }));
+          setWalmartRateErrors((p) => ({ ...p, [o.orderId]: msg }));
           return;
         }
         clearError();
         setWalmartStatus((p) => ({
           ...p,
-          [o.orderNumber]: {
+          [o.orderId]: {
             alreadyBought: !!j.alreadyBought,
             orderStatus: j.orderStatus ?? null,
             existingLabel: j.existingLabel ?? null,
@@ -1381,7 +1380,7 @@ export default function ShippingLabelsPage() {
           clearError();
           setWalmartBuyInfo((p) => {
             const n = { ...p };
-            delete n[o.orderNumber];
+            delete n[o.orderId];
             return n;
           });
           const overdue =
@@ -1395,8 +1394,8 @@ export default function ShippingLabelsPage() {
           const wb = j.box;
           setWalmartRates((p) => ({
             ...p,
-            [o.orderNumber]: {
-              id: `wm-${o.orderNumber}`,
+            [o.orderId]: {
+              id: `wm-${o.orderId}`,
               orderNumber: o.orderNumber,
               carrier: null,
               service: null,
@@ -1427,7 +1426,7 @@ export default function ShippingLabelsPage() {
           if (savedBox) {
             setWalmartRateErrors((p) => ({
               ...p,
-              [o.orderNumber]:
+              [o.orderId]:
                 j.labelLookupError ||
                 "Walmart didn't return a rate for this package — press Refresh to try again. The box and weight ARE saved.",
             }));
@@ -1439,8 +1438,8 @@ export default function ShippingLabelsPage() {
         const usedShipDate = j.shipByDate ?? shipByDate;
         setWalmartRates((p) => ({
           ...p,
-          [o.orderNumber]: {
-            id: `wm-${o.orderNumber}`,
+          [o.orderId]: {
+            id: `wm-${o.orderId}`,
             orderNumber: o.orderNumber,
             carrier: s.carrierName ?? null,
             service: s.displayName ?? s.serviceType ?? null,
@@ -1464,7 +1463,7 @@ export default function ShippingLabelsPage() {
         }));
         setWalmartBuyInfo((p) => ({
           ...p,
-          [o.orderNumber]: {
+          [o.orderId]: {
             purchaseOrderId: o.walmartPurchaseOrderId!,
             carrierName: s.carrierName,
             serviceType: s.serviceType,
@@ -1486,12 +1485,12 @@ export default function ShippingLabelsPage() {
         dropBuyInfo();
         setWalmartRateErrors((p) => ({
           ...p,
-          [o.orderNumber]: savedBox
+          [o.orderId]: savedBox
             ? "The box and weight are saved, but Walmart didn't answer the rate request (timeout). Press Refresh to re-quote."
             : "Walmart didn't answer the rate request (timeout). Press Refresh to re-quote.",
         }));
       } finally {
-        setRequoting((p) => ({ ...p, [o.orderNumber]: false }));
+        setRequoting((p) => ({ ...p, [o.orderId]: false }));
       }
     },
     [walmartBuySource],
@@ -1520,7 +1519,7 @@ export default function ShippingLabelsPage() {
         // gets hidden entirely by the isWalmartShipped channelOrders prune).
         setWalmartStatus((p) => ({
           ...p,
-          [o.orderNumber]: {
+          [o.orderId]: {
             alreadyBought: true,
             orderStatus: j.orderStatus ?? null,
             existingLabel: {
@@ -1804,7 +1803,7 @@ export default function ShippingLabelsPage() {
 
   // The ship date in effect for an order — its own override, else the global.
   const effectiveShipDate = useCallback(
-    (orderNumber: string) => shipDateByOrder[orderNumber] ?? shipDateGlobal,
+    (orderId: string) => shipDateByOrder[orderId] ?? shipDateGlobal,
     [shipDateByOrder, shipDateGlobal],
   );
 
@@ -1831,7 +1830,7 @@ export default function ShippingLabelsPage() {
   // and returns the recommendation; here we just persist it as the override.
   const requoteAmazonOrder = useCallback(
     async (o: DashboardOrder, shipDate?: string, savedBox?: SavedPackage | null) => {
-      setRequoting((p) => ({ ...p, [o.orderNumber]: true }));
+      setRequoting((p) => ({ ...p, [o.orderId]: true }));
       // The row reads its weight / box / rate out of `plan` — the batch
       // response from the last full load. This per-card re-quote used to
       // update ONLY rateOverrides, so after saving a new box the PACKAGE cell
@@ -1843,13 +1842,13 @@ export default function ShippingLabelsPage() {
         setPlan((prev) => {
           if (!prev) return prev;
           const has = prev.orders.some(
-            (x) => x.orderNumber === item.orderNumber,
+            (x) => x.orderId === item.orderId,
           );
           return {
             ...prev,
             orders: has
               ? prev.orders.map((x) =>
-                  x.orderNumber === item.orderNumber ? item : x,
+                  x.orderId === item.orderId ? item : x,
                 )
               : [...prev.orders, item],
           };
@@ -1892,7 +1891,7 @@ export default function ShippingLabelsPage() {
         const j = (await r.json()) as PlanResponse & { error?: string };
         if (!r.ok) throw new Error(j?.error || `HTTP ${r.status}`);
         const item = (j.orders ?? []).find(
-          (it) => it.orderNumber === o.orderNumber,
+          (it) => it.orderId === o.orderId,
         );
         // Whatever came back — rate or stop — is newer than what the row is
         // showing, so put it on the row.
@@ -1952,7 +1951,7 @@ export default function ShippingLabelsPage() {
             return {
               ...prev,
               orders: prev.orders.map((x) =>
-                x.orderNumber === o.orderNumber ? forceSavedBox(x) : x,
+                x.orderId === o.orderId ? forceSavedBox(x) : x,
               ),
             };
           });
@@ -1967,7 +1966,7 @@ export default function ShippingLabelsPage() {
             return {
               ...prev,
               orders: prev.orders.map((x) =>
-                x.orderNumber === o.orderNumber ? forceSavedBox(x) : x,
+                x.orderId === o.orderId ? forceSavedBox(x) : x,
               ),
             };
           });
@@ -1978,7 +1977,7 @@ export default function ShippingLabelsPage() {
           }));
         }
       } finally {
-        setRequoting((p) => ({ ...p, [o.orderNumber]: false }));
+        setRequoting((p) => ({ ...p, [o.orderId]: false }));
       }
     },
     [],
@@ -1993,7 +1992,7 @@ export default function ShippingLabelsPage() {
   function changeOrderShipDate(o: DashboardOrder, date: string) {
     if (!date) return;
     const safe = effectiveBusinessDay(date);
-    setShipDateByOrder((p) => ({ ...p, [o.orderNumber]: safe }));
+    setShipDateByOrder((p) => ({ ...p, [o.orderId]: safe }));
     // NAN Health in Shopify mode: Shopify has ONE ship date — re-quote the
     // Shopify rates live with the current package. Never Veeqo.
     if (nanShopifyMode(o)) {
@@ -2024,7 +2023,7 @@ export default function ShippingLabelsPage() {
   // Rates are NOT re-quoted — they depend on the physical ship day only.
   function changeOrderLabelDate(o: DashboardOrder, date: string) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
-    setLabelDateByOrder((p) => ({ ...p, [o.orderNumber]: date }));
+    setLabelDateByOrder((p) => ({ ...p, [o.orderId]: date }));
     setRateOverrides((prev) => {
       const cur = prev[o.orderId];
       if (!cur) return prev;
@@ -2044,7 +2043,7 @@ export default function ShippingLabelsPage() {
   const channelOrders = useMemo(() => {
     const live = orders.filter((o) => {
       if (!o.isWalmart) return true;
-      const ws = walmartStatus[o.orderNumber];
+      const ws = walmartStatus[o.orderId];
       return !(ws && ws.orderStatus === "Shipped");
     });
     if (!channelFilter) return live;
@@ -2126,7 +2125,7 @@ export default function ShippingLabelsPage() {
       // working in the instant they printed it. Hold it in place until the next
       // reload — item 4 is precisely about not losing that context.
       if (o.orderId in justBought) return false;
-      const ws = walmartStatus[o.orderNumber];
+      const ws = walmartStatus[o.orderId];
       if (!ws) return false;
       return ws.alreadyBought === true && ws.orderStatus !== "Shipped";
     },
@@ -2244,7 +2243,7 @@ export default function ShippingLabelsPage() {
   // Index plan rows by orderNumber so the OrderRow can pick up carrier /
   // price / EDD without an extra lookup at render time. Plan keys on
   // orderNumber (Amazon-format), same as dashboard, so the merge is clean.
-  const planByOrderNumber = useMemo(() => {
+  const planByOrderId = useMemo(() => {
     // In the default "api" mode, a Walmart row must reflect the WALMART quote
     // ONLY — never the Veeqo plan rate. The plan route quotes Walmart orders
     // through Veeqo too (a different carrier pool, against an UNVERIFIED
@@ -2256,18 +2255,21 @@ export default function ShippingLabelsPage() {
     // skip the Veeqo plan for Walmart rows here. When the operator has flipped
     // the toggle to "veeqo", Walmart DOES buy through Veeqo, so keep it.
     const skipVeeqoForWalmart = walmartBuySource === "api";
-    const walmartNums = skipVeeqoForWalmart
-      ? new Set(orders.filter((o) => o.isWalmart).map((o) => o.orderNumber))
+    const walmartIds = skipVeeqoForWalmart
+      ? new Set(orders.filter((o) => o.isWalmart).map((o) => o.orderId))
       : new Set<string>();
     const m = new Map<string, PlanItem>();
     if (plan)
       for (const p of plan.orders) {
-        if (walmartNums.has(p.orderNumber)) continue;
-        m.set(p.orderNumber, p);
+        if (!p.orderId || walmartIds.has(p.orderId)) continue;
+        m.set(p.orderId, p);
       }
     // Walmart rate entries overlay/extend the plan so Walmart rows show
     // carrier / cost / EDD / package through the same rendering path.
-    for (const [num, p] of Object.entries(walmartRates)) m.set(num, p);
+    for (const order of orders) {
+      const rate = order.isWalmart ? walmartRates[order.orderId] : undefined;
+      if (rate) m.set(order.orderId, rate);
+    }
     return m;
   }, [plan, walmartRates, orders, walmartBuySource]);
   // Orders the plan resolved to the CHILLED temperature class (topic 135).
@@ -2286,7 +2288,7 @@ export default function ShippingLabelsPage() {
   const deferredShipNums = useMemo(() => {
     const s = new Set<string>();
     for (const o of orders) {
-      const p = planByOrderNumber.get(o.orderNumber);
+      const p = planByOrderId.get(o.orderId);
       if (!p) continue;
       const labelDate = p.labelDate ?? p.actualShipDay;
       const overridePhysical = rateOverrides[o.orderId]?.physicalShipDate ?? null;
@@ -2296,7 +2298,7 @@ export default function ShippingLabelsPage() {
       if (deferred) s.add(o.orderNumber);
     }
     return s;
-  }, [orders, planByOrderNumber, rateOverrides]);
+  }, [orders, planByOrderId, rateOverrides]);
 
   const deferredCount = useMemo(
     () => scopedOrders.filter((o) => deferredShipNums.has(o.orderNumber)).length,
@@ -2494,7 +2496,7 @@ export default function ShippingLabelsPage() {
             // Tracking of a label already bought in this session — so the
             // operator can paste a tracking number and land on the live row
             // instead of only on the archive copy of it.
-            planByOrderNumber.get(o.orderNumber)?.trackingNumber,
+            planByOrderId.get(o.orderId)?.trackingNumber,
             ...o.items.map((i) => `${i.sku} ${i.productTitle}`),
           ]
             .filter(Boolean)
@@ -2521,7 +2523,7 @@ export default function ShippingLabelsPage() {
   }, [
     orders,
     channelOrders,
-    planByOrderNumber,
+    planByOrderId,
     bucketFilter,
     deferredOnly,
     deferredShipNums,
@@ -2556,7 +2558,7 @@ export default function ShippingLabelsPage() {
             // aren't purchased yet is still tickable — the API refuses the
             // merge and says which order is blocking, which is more useful than
             // a checkbox that silently won't tick.
-            if (mergeMode) return mergeCandidateIds.has(o.orderId);
+            if (mergeMode) return !o.stillFrozen?.gift && !shippingDateBlocked(o) && mergeCandidateIds.has(o.orderId);
             // In the awaiting-ship-confirm tab, selectable = bought Walmart
             // rows waiting to be flipped to Shipped (the bulk Mark-shipped
             // target). Everywhere else, selectable = ready_to_buy (the
@@ -2564,7 +2566,7 @@ export default function ShippingLabelsPage() {
             // column does both jobs cleanly.
             if (viewScope === "awaiting") return isAwaitingShipConfirm(o);
             // NAN in Shopify mode is bought in Shopify — never in a Veeqo bulk buy.
-            if (nanShopifyMode(o)) return false;
+            if (nanShopifyMode(o) || shippingDateBlocked(o)) return false;
             return o.state === "ready_to_buy";
           })
           .map((o) => o.orderId)
@@ -2628,14 +2630,14 @@ export default function ShippingLabelsPage() {
       if (dp !== 0) return dp;
       if (sortBy === "cost") {
         return (
-          num(planByOrderNumber.get(a.orderNumber)?.price) -
-          num(planByOrderNumber.get(b.orderNumber)?.price)
+          num(planByOrderId.get(a.orderId)?.price) -
+          num(planByOrderId.get(b.orderId)?.price)
         );
       }
       if (sortBy === "edd") {
         return (
-          time(planByOrderNumber.get(a.orderNumber)?.edd) -
-          time(planByOrderNumber.get(b.orderNumber)?.edd)
+          time(planByOrderId.get(a.orderId)?.edd) -
+          time(planByOrderId.get(b.orderId)?.edd)
         );
       }
       if (sortBy === "product") {
@@ -2650,7 +2652,7 @@ export default function ShippingLabelsPage() {
       return time(a.deliverBy) - time(b.deliverBy);
     });
     return rows;
-  }, [filteredOrders, sortBy, planByOrderNumber, pinRank]);
+  }, [filteredOrders, sortBy, planByOrderId, pinRank]);
 
   // ── Search mode ───────────────────────────────────────────────────────
   // `searchActive` = there is a query, so the filters are bypassed and the
@@ -2666,25 +2668,25 @@ export default function ShippingLabelsPage() {
   const archiveOnlyHits = useMemo(() => {
     if (!archiveEnabled) return [];
     const shown = new Set(
-      displayedOrders.map((o) => o.orderNumber.trim().toUpperCase()),
+      displayedOrders.map((o) => o.orderId),
     );
     return archive.hits.filter(
-      (h) => !shown.has(h.orderNumber.trim().toUpperCase()),
+      (h) => !isShownShippingOrder(h, shown),
     );
   }, [archive.hits, archiveEnabled, displayedOrders]);
 
   // Sum of the label cost across selected orders (Veeqo plan price + Walmart
-  // quote price both live in planByOrderNumber). Shown in the Buy-selected
+  // quote price both live in planByOrderId). Shown in the Buy-selected
   // button — "Buy selected (N): $XX.XX" — like Veeqo's bulk-buy button.
   const selectedTotal = useMemo(() => {
     let sum = 0;
     for (const o of filteredOrders) {
       if (!selected.has(o.orderId)) continue;
-      const price = planByOrderNumber.get(o.orderNumber)?.price;
+      const price = planByOrderId.get(o.orderId)?.price;
       if (typeof price === "number") sum += price;
     }
     return sum;
-  }, [filteredOrders, selected, planByOrderNumber]);
+  }, [filteredOrders, selected, planByOrderId]);
 
   // ── Actions ─────────────────────────────────────────────────────────
   function toggleAll() {
@@ -2743,8 +2745,8 @@ export default function ShippingLabelsPage() {
           // order status from Walmart.
           setWalmartStatus((prev) => ({
             ...prev,
-            [o.orderNumber]: {
-              ...(prev[o.orderNumber] ?? { alreadyBought: true, existingLabel: null }),
+            [o.orderId]: {
+              ...(prev[o.orderId] ?? { alreadyBought: true, existingLabel: null }),
               orderStatus: "Shipped",
             },
           }));
@@ -2795,44 +2797,32 @@ export default function ShippingLabelsPage() {
     [],
   );
 
-  const printAndMark = useCallback(
-    async (success: BuyReportSuccess): Promise<void> => {
-      if (!printMode) return;
-      if (!success.pdfBase64) return;
-      openPdfInTab(base64ToBytes(success.pdfBase64));
-      await markLabelPrintedOnDrive(success.driveFileId);
-    },
-    [printMode, markLabelPrintedOnDrive],
-  );
-
-  // Print step for a bulk buy. With Print mode ON and two or more labels
-  // bought, all label PDFs are concatenated into ONE multi-page PDF that
-  // opens in a single tab — the operator prints one continuous strip on the
-  // DYMO instead of clicking through a tab per order. A single label (or a
-  // merge failure) falls back to opening labels individually. Either way,
-  // each Drive file is moved to Printed/.
   const printBought = useCallback(
     async (successes: BuyReportSuccess[]): Promise<void> => {
       if (!printMode) return;
-      const withPdf = successes.filter((s) => s.pdfBase64);
-      if (withPdf.length === 0) return;
-      if (withPdf.length === 1) {
-        await printAndMark(withPdf[0]);
-        return;
+      const ready: Array<{ order: BuyReportSuccess; bytes: Uint8Array<ArrayBuffer> }> = [];
+      for (const order of successes) {
+        try {
+          const bytes = await loadPrintPacket(order);
+          if (bytes) ready.push({ order, bytes });
+        } catch {
+          toast.error(`Label bought for ${order.orderNumber}. Reopen its shipping and gift labels to print.`);
+        }
       }
-      try {
-        const merged = await mergePdfsFromBase64(
-          withPdf.map((s) => s.pdfBase64 as string),
-        );
-        openPdfInTab(merged);
-      } catch {
-        // Merge failed — still give the operator every label, one tab each.
-        for (const s of withPdf) await printAndMark(s);
-        return;
+      if (!ready.length) return;
+      if (ready.length === 1) {
+        openPdfInTab(ready[0].bytes);
+      } else {
+        try {
+          const { combineLabelPages } = await import("@/lib/shipping/gift-print-packet");
+          openPdfInTab(await combineLabelPages(ready.map(({ bytes }) => bytes)));
+        } catch {
+          for (const { bytes } of ready) openPdfInTab(bytes);
+        }
       }
-      for (const s of withPdf) await markLabelPrintedOnDrive(s.driveFileId);
+      for (const { order } of ready) await markLabelPrintedOnDrive(order.driveFileId);
     },
-    [printMode, printAndMark, markLabelPrintedOnDrive],
+    [printMode, markLabelPrintedOnDrive],
   );
 
   // Optimistic local mutation after a successful Buy. Replaces the
@@ -2849,8 +2839,8 @@ export default function ShippingLabelsPage() {
   const applyBoughtLocally = useCallback(
     (boughtList: BuyReportSuccess[]) => {
       if (boughtList.length === 0) return;
-      const boughtByNumber = new Map(
-        boughtList.map((b) => [b.orderNumber, b]),
+      const boughtById = new Map(
+        boughtList.map((b) => [b.orderId, b]),
       );
 
       // Remember what each row was BEFORE the purchase, so it keeps ranking
@@ -2859,7 +2849,7 @@ export default function ShippingLabelsPage() {
         if (!prev) return prev;
         const preStates: Record<string, State> = {};
         for (const o of prev.orders) {
-          if (boughtByNumber.has(o.orderNumber)) preStates[o.orderId] = o.state;
+          if (boughtById.has(o.orderId)) preStates[o.orderId] = o.state;
         }
         if (Object.keys(preStates).length > 0) {
           setJustBought((p) => ({ ...p, ...preStates }));
@@ -2872,7 +2862,7 @@ export default function ShippingLabelsPage() {
         return {
           ...prev,
           orders: prev.orders.map((o) =>
-            boughtByNumber.has(o.orderNumber)
+            boughtById.has(o.orderId)
               ? { ...o, state: "bought" as const }
               : o,
           ),
@@ -2886,7 +2876,7 @@ export default function ShippingLabelsPage() {
         if (!prev) return prev;
         let touched = false;
         const nextOrders = prev.orders.map((p) => {
-          const b = boughtByNumber.get(p.orderNumber);
+          const b = p.orderId ? boughtById.get(p.orderId) : undefined;
           if (!b) return p;
           if (!b.labelDate && !b.physicalShipDate) return p;
           touched = true;
@@ -2909,9 +2899,9 @@ export default function ShippingLabelsPage() {
         if (!prev) return prev;
         const walmartUpdates: typeof walmartStatus = {};
         for (const o of prev.orders) {
-          const b = boughtByNumber.get(o.orderNumber);
+          const b = boughtById.get(o.orderId);
           if (!b || !o.isWalmart) continue;
-          walmartUpdates[o.orderNumber] = {
+          walmartUpdates[o.orderId] = {
             alreadyBought: true,
             orderStatus: "Acknowledged",
             existingLabel: {
@@ -3042,7 +3032,7 @@ export default function ShippingLabelsPage() {
       if (walmartOrders.length > 0) {
         setBuyMsg(`Buying ${walmartOrders.length} Walmart label(s)…`);
         for (const o of walmartOrders) {
-          const info = walmartBuyInfo[o.orderNumber];
+          const info = walmartBuyInfo[o.orderId];
           if (!info) {
             errors.push({
               orderNumber: o.orderNumber,
@@ -3057,7 +3047,7 @@ export default function ShippingLabelsPage() {
           // row in a bulk buy. Server-side /walmart/buy will also
           // refuse, but skipping here gives the operator a clearer
           // per-row reason in the bulk report.
-          const ws = walmartStatus[o.orderNumber];
+          const ws = walmartStatus[o.orderId];
           if (ws?.labelLookupFailed) {
             errors.push({
               orderNumber: o.orderNumber,
@@ -3080,7 +3070,7 @@ export default function ShippingLabelsPage() {
                 weight: info.weight,
                 edd: info.edd,
                 shipByDate:
-                  info.shipByDate ?? effectiveShipDate(o.orderNumber),
+                  info.shipByDate ?? effectiveShipDate(o.orderId),
               }),
             });
             const j = await r.json();
@@ -3093,6 +3083,7 @@ export default function ShippingLabelsPage() {
               continue;
             }
             const success: BuyReportSuccess = {
+              orderId: o.orderId,
               orderNumber: o.orderNumber,
               tracking: j.trackingNumber ?? "",
               itemId: o.orderId,
@@ -3134,16 +3125,11 @@ export default function ShippingLabelsPage() {
         // allocation package before it purchases and refuses outright if the
         // chosen service no longer matches, so a stale plan item can only
         // produce a refused buy the operator retries — never a wrong label.
-        const orderIdByNumber = new Map<string, string>();
-        for (const id of amazonIds) {
-          const o = orderById.get(id);
-          if (o) orderIdByNumber.set(o.orderNumber, id);
-        }
         // Same buyability rule the single-row Buy uses: normally "pending",
         // plus an algorithm-stopped row rescued by a manual rate override.
-        const isBuyable = (p: { orderNumber: string; status: string }) => {
-          const oid = orderIdByNumber.get(p.orderNumber);
-          if (!oid) return false;
+        const isBuyable = (p: Pick<PlanItem, "orderId" | "orderNumber" | "status">) => {
+          const oid = p.orderId;
+          if (!oid || !amazonIds.includes(oid)) return false;
           // A stopped row is rescued only by a real rate pick — a date-only
           // override carries no rate to buy.
           return (
@@ -3156,7 +3142,7 @@ export default function ShippingLabelsPage() {
         let planOrders = (plan?.orders ?? []).filter(isBuyable);
         // Only pay for a fresh plan when the loaded one doesn't cover
         // everything selected (e.g. a row that just left need_attention).
-        if (!planId || planOrders.length < orderIdByNumber.size) {
+        if (!planId || planOrders.length < amazonIds.length) {
           setBuyMsg(`Generating plan for ${amazonIds.length} Amazon order(s)…`);
           const ids = amazonIds.join(",");
           const planRes = await fetch(`/api/shipping/plan?orderIds=${ids}`);
@@ -3181,12 +3167,12 @@ export default function ShippingLabelsPage() {
           // Label / Ship dates, if any.
           const overridesByItemId: Record<string, BuyOverride> = {};
           for (const planOrder of group.items) {
-            const oid = orderIdByNumber.get(planOrder.orderNumber);
+            const oid = planOrder.orderId;
             const ov = buildBuyOverrideWithDates(
               oid ? rateOverrides[oid] : undefined,
               {
-                labelDate: labelDateByOrder[planOrder.orderNumber],
-                physicalShipDate: shipDateByOrder[planOrder.orderNumber],
+                labelDate: oid ? labelDateByOrder[oid] : undefined,
+                physicalShipDate: oid ? shipDateByOrder[oid] : undefined,
               },
             );
             if (ov) overridesByItemId[planOrder.id] = ov;
@@ -3240,21 +3226,10 @@ export default function ShippingLabelsPage() {
       setSelected(new Set());
       // Keep the operator's rate pick when a purchase fails.
       if (bought.length > 0) {
-        const boughtOrderNumbers = new Set(bought.map((order) => order.orderNumber));
-        const orderNumberByOrderId = new Map(
-          selectedOrders.map((order) => [order.orderId, order.orderNumber]),
-        );
-        setRateOverrides((prev) =>
-          retainFailedOverrides(prev, boughtOrderNumbers, orderNumberByOrderId),
-        );
-        // Manual Label / Ship dates are keyed by orderNumber — drop them only
-        // for the orders actually bought; failed rows keep their picks.
-        setLabelDateByOrder((prev) =>
-          retainFailedOrderKeys(prev, boughtOrderNumbers),
-        );
-        setShipDateByOrder((prev) =>
-          retainFailedOrderKeys(prev, boughtOrderNumbers),
-        );
+        const boughtOrderIds = new Set(bought.map((order) => order.orderId));
+        setRateOverrides((prev) => retainFailedOrderKeys(prev, boughtOrderIds));
+        setLabelDateByOrder((prev) => retainFailedOrderKeys(prev, boughtOrderIds));
+        setShipDateByOrder((prev) => retainFailedOrderKeys(prev, boughtOrderIds));
       }
       // Optimistic local update — bought rows stay visible with their
       // tracking + Mark-as-Shipped (Walmart) / "Label already purchased"
@@ -3335,7 +3310,7 @@ export default function ShippingLabelsPage() {
       // path then fails with "No Walmart label found" while the UI is
       // already showing the tracking. With the fallback the server can
       // discard directly by carrier+tracking.
-      const ws = walmartStatus[o.orderNumber];
+      const ws = walmartStatus[o.orderId];
       const fallbackTracking = ws?.existingLabel?.trackingNumber ?? null;
       const fallbackCarrier = ws?.existingLabel?.carrierName ?? null;
       const r = await fetch("/api/shipping/discard-label", {
@@ -3393,8 +3368,8 @@ export default function ShippingLabelsPage() {
       // re-fetches the order status from Walmart.
       setWalmartStatus((prev) => ({
         ...prev,
-        [o.orderNumber]: {
-          ...(prev[o.orderNumber] ?? { alreadyBought: true, existingLabel: null }),
+        [o.orderId]: {
+          ...(prev[o.orderId] ?? { alreadyBought: true, existingLabel: null }),
           orderStatus: "Shipped",
         },
       }));
@@ -3449,6 +3424,7 @@ export default function ShippingLabelsPage() {
   }
 
   async function buyOne(o: DashboardOrder) {
+    if (shippingDateBlocked(o)) return;
     setBuyingRow(o.orderId);
     setBuyMsg(`Buying label for ${o.orderNumber}…`);
     // Clear any previous error for this row so the spinner replaces it.
@@ -3486,7 +3462,7 @@ export default function ShippingLabelsPage() {
             pkg: snap.pkg,
             // Label ship date (+ Drive folder) — the same day the rates were
             // quoted for on the card / in the rate dialog.
-            shipDate: shipDateByOrder[o.orderNumber] ?? shipDateGlobal,
+            shipDate: shipDateByOrder[o.orderId] ?? shipDateGlobal,
             destCountry: snap.dest?.country ?? undefined,
             product: o.items[0]?.productTitle,
             qty: o.items.reduce((n, i) => n + (i.quantity || 0), 0) || 1,
@@ -3503,6 +3479,7 @@ export default function ShippingLabelsPage() {
           throw new Error(j?.error || `NAN label purchase failed (HTTP ${res.status})`);
         }
         const success: BuyReportSuccess = {
+          orderId: o.orderId,
           orderNumber: o.orderNumber,
           tracking: j.tracking ?? "",
           itemId: o.orderId,
@@ -3520,11 +3497,11 @@ export default function ShippingLabelsPage() {
         setBuyMsg(`Bought ${o.orderNumber} (Shopify)`);
         // The manual Ship date was consumed by this purchase.
         setShipDateByOrder((prev) =>
-          retainFailedOrderKeys(prev, new Set([o.orderNumber])),
+          retainFailedOrderKeys(prev, new Set([o.orderId])),
         );
         applyBoughtLocally([success]);
         try {
-          await printAndMark(success);
+          await printBought([success]);
         } catch (printErr) {
           console.warn("[buy] print after NAN buy failed (non-fatal — label IS bought):", printErr);
         }
@@ -3548,7 +3525,7 @@ export default function ShippingLabelsPage() {
     // Amazon-style /api/shipping/buy flow that uses Veeqo's rates.
     if (o.isWalmart && walmartBuySource === "api") {
       try {
-        const info = walmartBuyInfo[o.orderNumber];
+        const info = walmartBuyInfo[o.orderId];
         if (!info) {
           throw new Error(
             "No Walmart rate yet — set the package size/weight, then Refresh.",
@@ -3568,7 +3545,7 @@ export default function ShippingLabelsPage() {
             edd: info.edd,
             // Ship date the rate was quoted at → label is filed under the day
             // it actually ships (falls back to this order's effective date).
-            shipByDate: info.shipByDate ?? effectiveShipDate(o.orderNumber),
+            shipByDate: info.shipByDate ?? effectiveShipDate(o.orderId),
           }),
         });
         const j = await buyRes.json();
@@ -3576,6 +3553,7 @@ export default function ShippingLabelsPage() {
           throw new Error(j?.error || "Walmart label purchase failed");
         }
         const success: BuyReportSuccess = {
+          orderId: o.orderId,
           orderNumber: o.orderNumber,
           tracking: j.trackingNumber ?? "",
           itemId: o.orderId,
@@ -3604,7 +3582,7 @@ export default function ShippingLabelsPage() {
         // hiccup here is exactly what showed "Buy failed — [object Object]" on
         // an order whose Walmart label was already bought. Swallow it.
         try {
-          await printAndMark(success);
+          await printBought([success]);
         } catch (printErr) {
           console.warn(
             "[buy] print after Walmart buy failed (non-fatal — label IS bought):",
@@ -3630,13 +3608,13 @@ export default function ShippingLabelsPage() {
       const rateOv = rateOverrides[o.orderId];
       // Rate pick merged with the card's manual Label / Ship dates.
       const ov = buildBuyOverrideWithDates(rateOv, {
-        labelDate: labelDateByOrder[o.orderNumber],
-        physicalShipDate: shipDateByOrder[o.orderNumber],
+        labelDate: labelDateByOrder[o.orderId],
+        physicalShipDate: shipDateByOrder[o.orderId],
       });
       // A stopped row is rescued only by a real rate pick — a date-only
       // override carries no rate to buy.
-      const buyable = (p: { orderNumber: string; status: string }) =>
-        p.orderNumber === o.orderNumber &&
+      const buyable = (p: Pick<PlanItem, "orderId" | "orderNumber" | "status">) =>
+        p.orderId === o.orderId &&
         (p.status === "pending" || (hasRateFields(rateOv) && p.status === "stop"));
       // The item's OWN plan when it came from a per-order re-quote (after a
       // package Save or ship-date change) — sending the batch planId with
@@ -3701,7 +3679,7 @@ export default function ShippingLabelsPage() {
         delete next[o.orderId];
         return next;
       });
-      const boughtNum = new Set([o.orderNumber]);
+      const boughtNum = new Set([o.orderId]);
       setLabelDateByOrder((prev) => retainFailedOrderKeys(prev, boughtNum));
       setShipDateByOrder((prev) => retainFailedOrderKeys(prev, boughtNum));
       // Optimistic local update — row stays visible until manual refresh
@@ -3711,7 +3689,7 @@ export default function ShippingLabelsPage() {
       // failure here must NOT mark a completed buy as failed.
       try {
         for (const b of bought) {
-          await printAndMark(b);
+          await printBought([b]);
         }
       } catch (printErr) {
         console.warn(
@@ -3743,14 +3721,14 @@ export default function ShippingLabelsPage() {
       groupRole={groupRole}
       overdue={o.timeBucket === "overdue"}
       printedInSession={o.orderId in justBought}
-      plan={planByOrderNumber.get(o.orderNumber) ?? null}
+      plan={planByOrderId.get(o.orderId) ?? null}
       planLoading={planLoading}
       selected={selected.has(o.orderId)}
       selectable={selectableIds.has(o.orderId)}
       buying={buyingRow === o.orderId}
       buyError={buyErrors[o.orderId] ?? null}
-      walmartStatus={walmartStatus[o.orderNumber] ?? null}
-      walmartRateError={walmartRateErrors[o.orderNumber] ?? null}
+      walmartStatus={walmartStatus[o.orderId] ?? null}
+      walmartRateError={walmartRateErrors[o.orderId] ?? null}
       markingShipped={markingShipped === o.orderId}
       onMarkShipped={() => markShipped(o)}
       markingPlaced={markingPlaced === o.orderId}
@@ -3759,11 +3737,11 @@ export default function ShippingLabelsPage() {
       onRollback={() => rollbackProcurement(o)}
       discardingLabel={discardingLabel === o.orderId}
       onDiscardLabel={() => setDiscardConfirm(o)}
-      shipDate={effectiveShipDate(o.orderNumber)}
+      shipDate={effectiveShipDate(o.orderId)}
       shipDateOverridden={o.orderNumber in shipDateByOrder}
-      requoting={!!requoting[o.orderNumber]}
+      requoting={!!requoting[o.orderId]}
       onShipDateChange={(d) => changeOrderShipDate(o, d)}
-      labelDateOverride={labelDateByOrder[o.orderNumber] ?? null}
+      labelDateOverride={labelDateByOrder[o.orderId] ?? null}
       onLabelDateChange={(d) => changeOrderLabelDate(o, d)}
       frozenAlert={frozenAlertByOrder.get(o.orderNumber) ?? null}
       onToggleSelected={() => toggleOne(o.orderId)}
@@ -3838,7 +3816,7 @@ export default function ShippingLabelsPage() {
       onPickRate={() => setPickRateModal(o)}
       rateOverride={rateOverrides[o.orderId] ?? null}
       onClearOverride={() => {
-        const hadForcedShipDate = Boolean(shipDateByOrder[o.orderNumber]);
+        const hadForcedShipDate = Boolean(shipDateByOrder[o.orderId]);
         setRateOverrides((prev) => {
           const next = { ...prev };
           delete next[o.orderId];
@@ -3847,15 +3825,15 @@ export default function ShippingLabelsPage() {
         // Clearing the override also drops the manual Label date (no
         // re-quote needed — rates don't depend on the label date).
         setLabelDateByOrder((prev) => {
-          if (!(o.orderNumber in prev)) return prev;
+          if (!(o.orderId in prev)) return prev;
           const next = { ...prev };
-          delete next[o.orderNumber];
+          delete next[o.orderId];
           return next;
         });
         if (hadForcedShipDate) {
           setShipDateByOrder((prev) => {
             const next = { ...prev };
-            delete next[o.orderNumber];
+            delete next[o.orderId];
             return next;
           });
           // Re-run the automatic plan (incl. Monday-shift) without the forced
@@ -4748,18 +4726,17 @@ export default function ShippingLabelsPage() {
         <BuyReportDialog
           report={buyReport}
           orders={orders}
-          plans={planByOrderNumber}
+          plans={planByOrderId}
           onClose={() => setBuyReport(null)}
         />
       )}
       {editPackageModal && (
         <EditPackageDialog
           order={editPackageModal}
-          plan={planByOrderNumber.get(editPackageModal.orderNumber) ?? null}
+          plan={planByOrderId.get(editPackageModal.orderId) ?? null}
           planLoading={planLoading}
           onClose={(refresh, saved) => {
             const ord = editPackageModal;
-            const num = ord.orderNumber;
             setEditPackageModal(null);
             // NAN in Shopify mode: re-quote Shopify live with the new
             // box/weight at the order's ship date. Shopify is the only rate
@@ -4773,7 +4750,7 @@ export default function ShippingLabelsPage() {
                   h: saved.height,
                   weight_lb: saved.weight,
                 },
-                shipDateByOrder[num] ?? shipDateGlobal,
+                shipDateByOrder[ord.orderId] ?? shipDateGlobal,
               );
               return;
             }
@@ -4789,16 +4766,16 @@ export default function ShippingLabelsPage() {
               // against exactly those numbers — a slow or failed re-quote can
               // no longer make a successful Save look like it did nothing.
               if (ord.isWalmart) {
-                setRequoting((p) => ({ ...p, [num]: true }));
+                setRequoting((p) => ({ ...p, [ord.orderId]: true }));
                 quoteWalmartOrder(
                   ord,
-                  effectiveShipDate(num),
+                  effectiveShipDate(ord.orderId),
                   saved ?? null,
-                ).finally(() => setRequoting((p) => ({ ...p, [num]: false })));
+                ).finally(() => setRequoting((p) => ({ ...p, [ord.orderId]: false })));
               } else {
                 // Pass the manually-forced ship date if one is set; otherwise
                 // let the engine decide (incl. the Frozen Monday-shift).
-                void requoteAmazonOrder(ord, shipDateByOrder[num], saved ?? null);
+                void requoteAmazonOrder(ord, shipDateByOrder[ord.orderId], saved ?? null);
               }
             }
           }}
@@ -4828,12 +4805,12 @@ export default function ShippingLabelsPage() {
                     weight_lb: Number(pk.weight_lb),
                   }
                 : undefined,
-              shipDateByOrder[nanPicker.orderNumber] ?? shipDateGlobal,
+              shipDateByOrder[nanPicker.orderId] ?? shipDateGlobal,
             );
           }}
-          shipDate={shipDateByOrder[nanPicker.orderNumber] ?? shipDateGlobal}
+          shipDate={shipDateByOrder[nanPicker.orderId] ?? shipDateGlobal}
           onShipDateChange={(d) => changeOrderShipDate(nanPicker, d)}
-          refreshing={!!requoting[nanPicker.orderNumber]}
+          refreshing={!!requoting[nanPicker.orderId]}
           supportsAllCarriers={nanSupportsAllCarriers}
           shopifyUrl={nanAdminOrderUrl(
             rateSnapshots[normOrderNumber(nanPicker.orderNumber)]?.shopifyOrderId,
@@ -4846,27 +4823,26 @@ export default function ShippingLabelsPage() {
         <WalmartPickRateDialog
           order={pickRateModal}
           currentServiceType={
-            walmartBuyInfo[pickRateModal.orderNumber]?.serviceType ?? null
+            walmartBuyInfo[pickRateModal.orderId]?.serviceType ?? null
           }
-          initialShipDate={effectiveShipDate(pickRateModal.orderNumber)}
+          initialShipDate={effectiveShipDate(pickRateModal.orderId)}
           deadlineBy={pickRateModal.deliverBy}
           onShipDateChange={(d) => {
-            const num = pickRateModal.orderNumber;
             setShipDateByOrder((p) => ({
               ...p,
-              [num]: effectiveBusinessDay(d),
+              [pickRateModal.orderId]: effectiveBusinessDay(d),
             }));
           }}
           onClose={() => setPickRateModal(null)}
           onPick={(rate, pickedShipDate) => {
-            const num = pickRateModal.orderNumber;
+            const orderId = pickRateModal.orderId;
             // Update what the row shows AND what Buy will purchase.
             setWalmartRates((prev) => {
-              const base = prev[num];
+              const base = prev[orderId];
               if (!base) return prev;
               return {
                 ...prev,
-                [num]: {
+                [orderId]: {
                   ...base,
                   carrier: rate.carrierName,
                   service: rate.displayName,
@@ -4878,11 +4854,11 @@ export default function ShippingLabelsPage() {
               };
             });
             setWalmartBuyInfo((prev) => {
-              const base = prev[num];
+              const base = prev[orderId];
               if (!base) return prev;
               return {
                 ...prev,
-                [num]: {
+                [orderId]: {
                   ...base,
                   carrierName: rate.carrierName,
                   serviceType: rate.serviceType,
@@ -4895,22 +4871,22 @@ export default function ShippingLabelsPage() {
             });
             setShipDateByOrder((p) => ({
               ...p,
-              [num]: effectiveBusinessDay(pickedShipDate),
+              [pickRateModal.orderId]: effectiveBusinessDay(pickedShipDate),
             }));
             setPickRateModal(null);
           }}
         />
       )}
       {pickRateModal && !pickRateModal.isWalmart && (() => {
-        const modalPlan = planByOrderNumber.get(pickRateModal.orderNumber) ?? null;
+        const modalPlan = planByOrderId.get(pickRateModal.orderId) ?? null;
         const modalShipDate =
-          shipDateByOrder[pickRateModal.orderNumber] ??
+          shipDateByOrder[pickRateModal.orderId] ??
           rateOverrides[pickRateModal.orderId]?.physicalShipDate ??
           modalPlan?.actualShipDay ??
           modalPlan?.physicalShipDate ??
           shipDateGlobal;
         const modalLabelDate =
-          labelDateByOrder[pickRateModal.orderNumber] ??
+          labelDateByOrder[pickRateModal.orderId] ??
           rateOverrides[pickRateModal.orderId]?.labelDate ??
           modalPlan?.labelDate ??
           todayInET();
@@ -4924,7 +4900,7 @@ export default function ShippingLabelsPage() {
           onShipDateChange={(d) =>
             setShipDateByOrder((p) => ({
               ...p,
-              [pickRateModal.orderNumber]: d,
+              [pickRateModal.orderId]: d,
             }))
           }
           onClose={() => setPickRateModal(null)}
@@ -4937,7 +4913,7 @@ export default function ShippingLabelsPage() {
             if (override.physicalShipDate) {
               setShipDateByOrder((p) => ({
                 ...p,
-                [pickRateModal.orderNumber]: override.physicalShipDate as string,
+                [pickRateModal.orderId]: override.physicalShipDate as string,
               }));
             }
             // Only a label date the operator actually changed counts as a
@@ -4948,7 +4924,7 @@ export default function ShippingLabelsPage() {
             ) {
               setLabelDateByOrder((p) => ({
                 ...p,
-                [pickRateModal.orderNumber]: override.labelDate as string,
+                [pickRateModal.orderId]: override.labelDate as string,
               }));
             }
             setPickRateModal(null);
@@ -5339,8 +5315,17 @@ function ArchiveRow({
                 rel="noreferrer"
                 className="ml-auto text-[length:var(--ship-button)] text-[#0071dc] underline-offset-2 hover:underline"
               >
-                Label PDF
+                {hit.stillFrozen?.gift ? "Carrier PDF" : "Label PDF"}
               </a>
+            )}
+            {hit.veeqoOrderId && (
+              <ShippingGiftInfo
+                orderId={hit.veeqoOrderId}
+                details={hit.stillFrozen}
+                unavailable={hit.stillFrozenUnavailable}
+                canReprint={hit.tracking.length <= 1 && (!!hit.labelPdfUrl || hit.tracking.length === 1)}
+                tracking={hit.tracking[0]?.number}
+              />
             )}
           </div>
 
@@ -5429,6 +5414,9 @@ function ArchiveRow({
                       )}
                       {t.number}
                     </span>
+                    {hit.stillFrozen?.gift && hit.veeqoOrderId && hit.tracking.length > 1 && !discarded && !unclear && (
+                      <GiftLabelLink orderId={hit.veeqoOrderId} packet tracking={t.number} />
+                    )}
                     {nanUrl ? null : discarded ? (
                       <span
                         className="rounded bg-bg-elev px-1.5 py-0.5 text-[length:var(--ship-sub)] text-ink-2"
@@ -5813,6 +5801,49 @@ function ArchiveDiscardDialog({
 // ─────────────────────────────────────────────────────────────────────────
 // Order row
 // ─────────────────────────────────────────────────────────────────────────
+
+function shippingDateBlocked(order: Pick<DashboardOrder, "stillFrozen" | "stillFrozenUnavailable">) {
+  return !!order.stillFrozenUnavailable || (order.stillFrozen?.shipDate ?? "") > todayNY();
+}
+
+function GiftLabelLink({ orderId, packet, tracking }: { orderId: string; packet?: boolean; tracking?: string }) {
+  const params = new URLSearchParams({ orderId });
+  if (packet) {
+    params.set("mode", "packet");
+    if (tracking && tracking !== "N/A") params.set("tracking", tracking);
+  }
+  return (
+    <a href={`/api/shipping/gift-label?${params}`} target="_blank" rel="noreferrer" className="text-info underline">
+      {packet ? "Print Shipping + Gift Labels" : "Preview / Reprint Gift Label"}
+    </a>
+  );
+}
+
+function ShippingGiftInfo({ orderId, details, unavailable, canReprint, tracking }: {
+  orderId: string;
+  details?: ShippingGiftSummary | null;
+  unavailable?: boolean;
+  canReprint?: boolean;
+  tracking?: string;
+}) {
+  if (unavailable) return <span className="text-warn-strong">Still Frozen order details unavailable</span>;
+  if (!details) return null;
+  return (
+    <aside className="ml-auto mt-2 w-fit rounded border border-info/40 bg-bg-elev px-3 py-2 text-right">
+      {details.gift && <div className="flex items-center justify-end gap-1 text-base font-bold"><Gift size={18} aria-hidden /> Gift</div>}
+      {details.hidePrices && <div className="font-semibold">Hide prices on the packing slip.</div>}
+      {details.shipDate && <div>Ship date {details.shipDate}</div>}
+      {details.arrivalDate && <div>Arrival date {details.arrivalDate}</div>}
+      {(details.shipDate ?? "") > todayNY() && <div className="text-warn-strong">Label purchase opens on {details.shipDate} (ET).</div>}
+      {details.gift && (
+        <div className="flex flex-wrap justify-end gap-2">
+          {canReprint && <GiftLabelLink orderId={orderId} packet tracking={tracking} />}
+          <GiftLabelLink orderId={orderId} />
+        </div>
+      )}
+    </aside>
+  );
+}
 
 function OrderRow({
   order,
@@ -6537,6 +6568,11 @@ function OrderRow({
         </div>
       </div>
 
+      <div className="flex justify-end">
+        <ShippingGiftInfo orderId={order.orderId} details={order.stillFrozen}
+          unavailable={order.stillFrozenUnavailable} canReprint={isBought} />
+      </div>
+
       {/* Frozen Analytics v2 risk badge — only when a pending alert exists
           for this order. Clicking expands the destination weather +
           recommendations. Agree marks the alert applied; Disagree marks it
@@ -7079,6 +7115,7 @@ function OrderRow({
             onClick={onBuy}
             disabled={
               buying ||
+              shippingDateBlocked(order) ||
               (nanMode
                 ? !!nanBuyBlock
                 : // Buyable when the algorithm has a pending rate, OR the
@@ -8442,23 +8479,23 @@ function BuyReportDialog({
 }: {
   report: BuyReport;
   orders: DashboardOrder[];
-  /** orderNumber → plan item, the source of package dims, weight and EDD.
+  /** orderId → plan item, the source of package dims, weight and EDD.
    *  Covers Amazon (Veeqo plan) and Walmart (its own quote) alike. */
   plans: Map<string, PlanItem>;
   onClose: () => void;
 }) {
-  // orderNumber → its line items, so each purchased row can show WHAT was in
+  // orderId → its line items, so each purchased row can show WHAT was in
   // the box. Vladimir wants to recall what he bought a label for without
   // leaving the result modal.
   const itemsByOrder = useMemo(() => {
     const m = new Map<string, DashboardItem[]>();
-    for (const o of orders) m.set(o.orderNumber, o.items);
+    for (const o of orders) m.set(o.orderId, o.items);
     return m;
   }, [orders]);
-  // orderNumber → the order itself, for recipient and destination state.
-  const orderByNumber = useMemo(() => {
+  // orderId → the order itself, for recipient and destination state.
+  const orderById = useMemo(() => {
     const m = new Map<string, DashboardOrder>();
-    for (const o of orders) m.set(o.orderNumber, o);
+    for (const o of orders) m.set(o.orderId, o);
     return m;
   }, [orders]);
   const okCount = report.bought.length;
@@ -8573,9 +8610,9 @@ function BuyReportDialog({
                 // Everything the operator wants to confirm at a glance: what
                 // was printed, how big it is, who it goes to, by whom, and
                 // when it lands — without leaving this window (item 3).
-                const order = orderByNumber.get(b.orderNumber) ?? null;
-                const items = itemsByOrder.get(b.orderNumber) ?? [];
-                const plan = plans.get(b.orderNumber) ?? null;
+                const order = orderById.get(b.orderId) ?? null;
+                const items = itemsByOrder.get(b.orderId) ?? [];
+                const plan = plans.get(b.orderId) ?? null;
                 const hero = items.find((i) => i.imageUrl) ?? items[0] ?? null;
                 const destination = [order?.customerName, order?.shipToState]
                   .filter(Boolean)
@@ -8675,6 +8712,12 @@ function BuyReportDialog({
                             {b.tracking}
                           </span>
                         </span>
+                        {b.giftOrderId && (
+                          <>
+                            <GiftLabelLink orderId={b.giftOrderId} packet tracking={b.tracking} />
+                            <GiftLabelLink orderId={b.giftOrderId} />
+                          </>
+                        )}
                         {b.pdfSaved && b.labelPath ? (
                           <a
                             href={b.labelPath}
@@ -8682,7 +8725,7 @@ function BuyReportDialog({
                             rel="noreferrer"
                             className="text-info underline"
                           >
-                            Open PDF
+                            {b.giftOrderId ? "Carrier PDF" : "Open PDF"}
                           </a>
                         ) : (
                           <span className="text-warn-strong">

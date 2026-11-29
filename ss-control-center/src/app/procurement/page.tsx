@@ -19,6 +19,12 @@ import {
   patchCard,
 } from "@/lib/procurement/card-key";
 import {
+  procurementShipByBucket,
+  procurementShipBySortKey,
+  resolveTotalPhysicalUnits,
+  type ProcurementShipByBucket,
+} from "@/lib/procurement/still-frozen";
+import {
   ProcurementList,
   type ProcurementOrderCard,
   type CancellationFlag,
@@ -43,25 +49,12 @@ const SORT_TABS: FilterTab<SortKey>[] = [
   { id: "title", label: "By title" },
 ];
 
-type ShipByBucket = "overdue" | "today" | "tomorrow" | "dayafter" | "later";
+type ShipByBucket = ProcurementShipByBucket;
 
-/** Calendar-day bucket for the ship-by date, in the user's local timezone.
- *  Mirrors what Veeqo shows in its order list (Today / Tomorrow / 2 days). */
+/** Calendar-day bucket for the ship-by date (ET-anchored for YYYY-MM-DD Still
+ *  Frozen ship dates, local-calendar day for Veeqo ISO timestamps). */
 function shipByBucket(iso: string | null): ShipByBucket | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  const now = new Date();
-  const diffDays = Math.floor(
-    (Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) -
-      Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) /
-      86_400_000
-  );
-  if (diffDays < 0) return "overdue";
-  if (diffDays === 0) return "today";
-  if (diffDays === 1) return "tomorrow";
-  if (diffDays === 2) return "dayafter";
-  return "later";
+  return procurementShipByBucket(iso);
 }
 
 const SHIP_BY_OPTIONS: Array<{
@@ -134,9 +127,9 @@ export default function ProcurementPage() {
   const [search, setSearch] = useState("");
   // Quick filter by sales channel (toggle: click = on, click again = off).
   // null = show all channels.
-  const [channelFilter, setChannelFilter] = useState<"amazon" | "walmart" | null>(
-    null
-  );
+  const [channelFilter, setChannelFilter] = useState<
+    "amazon" | "walmart" | "still_frozen" | null
+  >(null);
   // Quick filter by ship-by date bucket. null = show all dates.
   const [shipByFilter, setShipByFilter] = useState<ShipByBucket | null>(null);
   // Toggle: show ONLY orders ordered through Mike (Publix). false = show all.
@@ -452,7 +445,7 @@ export default function ProcurementPage() {
                 ? action.remaining
                 : action.kind === "bought"
                   ? 0
-                  : c.quantityOrdered,
+                  : resolveTotalPhysicalUnits(c),
           };
         })
       );
@@ -542,7 +535,9 @@ export default function ProcurementPage() {
   // type them.
   const filteredCards = useMemo(() => {
     let arr = cards;
-    if (channelFilter) {
+    if (channelFilter === "still_frozen") {
+      arr = arr.filter((c) => Boolean(c.stillFrozen));
+    } else if (channelFilter) {
       arr = arr.filter((c) => c.channel.toLowerCase().includes(channelFilter));
     }
     if (shipByFilter) {
@@ -554,13 +549,21 @@ export default function ProcurementPage() {
     const tokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (tokens.length > 0) {
       arr = arr.filter((c) => {
+        const cleanOrderNumber = c.orderNumber.replace(/^#/, "");
         const haystack = [
           c.productTitle,
           c.sku,
           c.orderNumber,
+          cleanOrderNumber,
+          `#${cleanOrderNumber}`,
           c.customerName,
           c.storeName,
           c.channel,
+          c.stillFrozen?.variantTitle,
+          c.stillFrozen?.shipDate,
+          c.stillFrozen?.arrivalDate,
+          c.stillFrozen?.arrivalDay,
+          c.stillFrozen?.deferredShipDate ? "deferred" : null,
         ]
           .filter(Boolean)
           .join(" ")
@@ -581,18 +584,21 @@ export default function ProcurementPage() {
     return ids.size;
   }, [cards]);
 
+  // Distinct Still Frozen orders — drives the conditional "Still Frozen" chip.
+  const stillFrozenOrderCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of cards) if (c.stillFrozen) ids.add(c.orderId);
+    return ids.size;
+  }, [cards]);
+
   // Sort cards: by ship-by ascending (urgent first) OR by title alphabetically.
   // Cards with no ship-by sink to the bottom in the shipBy view.
   const sortedCards = useMemo(() => {
     const arr = [...filteredCards];
     if (sort === "shipBy") {
       arr.sort((a, b) => {
-        const aT = a.shipBy
-          ? new Date(a.shipBy).getTime()
-          : Number.POSITIVE_INFINITY;
-        const bT = b.shipBy
-          ? new Date(b.shipBy).getTime()
-          : Number.POSITIVE_INFINITY;
+        const aT = procurementShipBySortKey(a.shipBy);
+        const bT = procurementShipBySortKey(b.shipBy);
         if (aT !== bT) return aT - bT;
         // Same ship-by → keep order grouping intact via orderId
         return a.orderId.localeCompare(b.orderId);
@@ -631,11 +637,14 @@ export default function ProcurementPage() {
       later: new Set(),
     };
     // Apply channel filter only — search shouldn't change urgency overview
-    const base = channelFilter
-      ? cards.filter((c) =>
-          c.channel.toLowerCase().includes(channelFilter)
-        )
-      : cards;
+    const base =
+      channelFilter === "still_frozen"
+        ? cards.filter((c) => Boolean(c.stillFrozen))
+        : channelFilter
+          ? cards.filter((c) =>
+              c.channel.toLowerCase().includes(channelFilter)
+            )
+          : cards;
     for (const c of base) {
       const b = shipByBucket(c.shipBy);
       if (b) counts[b].add(c.orderId);
@@ -809,6 +818,30 @@ export default function ProcurementPage() {
             <span className="text-[15px] leading-none text-[#ffc220]">✲</span>
             <span>Walmart</span>
           </button>
+
+          {stillFrozenOrderCount > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setChannelFilter((prev) =>
+                  prev === "still_frozen" ? null : "still_frozen",
+                )
+              }
+              aria-pressed={channelFilter === "still_frozen"}
+              title="Still Frozen orders only"
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2.5 text-[12px] font-semibold transition-colors",
+                channelFilter === "still_frozen"
+                  ? "border-[#5b8b1f] bg-[#95bf47]/15 text-[#3f6212]"
+                  : "border-rule bg-surface text-ink-2 hover:border-[#95bf47] hover:text-ink-1",
+              )}
+            >
+              Still Frozen
+              <span className="tabular text-[10.5px] font-semibold">
+                {stillFrozenOrderCount}
+              </span>
+            </button>
+          )}
 
           {/* "From Mike" status filter — isolates orders ordered through Mike
               (Publix). Only rendered when at least one such order exists.

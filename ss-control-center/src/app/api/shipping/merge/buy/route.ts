@@ -1,3 +1,4 @@
+import { canReleaseVeeqoRefusal, canReleaseWalmartGroupRefusal, hasActiveVeeqoLabel, isConfirmedVeeqoPurchaseRefusal, recordLabelAttempt, releaseDiscardedLabelAttempt, releaseLabelAttempt, stillFrozenAttemptKey, takeLabelAttempts } from "@/lib/shipping/label-purchase-attempt";
 // POST /api/shipping/merge/buy   { groupId, rate }
 //
 // Buy ONE label for a merged group and put its tracking on every order in it.
@@ -33,6 +34,8 @@
 // records its result per member; a member already marked synced is skipped, so
 // re-running finishes the remainder instead of double-shipping what succeeded.
 
+import { getStillFrozenOrder } from "@/lib/still-frozen/order";
+import { loadShippingOrder, stillFrozenLabelBlock } from "@/lib/shipping/still-frozen-label";
 import { NextRequest, NextResponse, after } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
@@ -76,6 +79,9 @@ interface RateSelection {
 }
 
 export async function POST(request: NextRequest) {
+  let attempts: NonNullable<Awaited<ReturnType<typeof takeLabelAttempts>>> = [];
+  let purchaseStarted = false;
+  let refusalTarget: { orderId: string; allocationId: string } | undefined;
   try {
     const body = await request.json();
     const groupId = String(body.groupId ?? "");
@@ -130,6 +136,51 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Open groups can predate the gift workflow. Check every member against
+    // current source data before either carrier path can buy or ship anything.
+    const liveMembers = await Promise.all(group.members.map(async (member) => ({
+      member,
+      order: await loadShippingOrder(member.orderId),
+    })));
+    for (const { member, order } of liveMembers) {
+      if (order.merged_to_id != null || order.merged_order === true || /^#?P-\d+$/.test(String(order.number))) {
+        return NextResponse.json({ error: "A member already belongs to a Veeqo merge." }, { status: 409 });
+      }
+      const details = await getStillFrozenOrder(order);
+      const block = stillFrozenLabelBlock(details, true);
+      if (block) {
+        return NextResponse.json({ error: `${member.orderNumber} — ${block}` }, { status: 409 });
+      }
+    }
+    const groupKey = `shipping_merge_label_attempt:${groupId}`;
+    const orderKeys = group.members.map((member) => stillFrozenAttemptKey(member.orderId));
+    for (const key of orderKeys) await releaseDiscardedLabelAttempt(key);
+    const claimed = await takeLabelAttempts([groupKey, ...orderKeys]);
+    if (!claimed) {
+      return NextResponse.json({ error: "A group member has a label or purchase attempt that needs verification." }, { status: 409 });
+    }
+    attempts = claimed;
+    const currentGroup = await prisma.mergeGroup.findUnique({
+      where: { id: groupId },
+      select: { status: true, updatedAt: true },
+    });
+    if (currentGroup?.status !== "open" || currentGroup.updatedAt.getTime() !== group.updatedAt.getTime()) {
+      return NextResponse.json({ error: "The group changed. Refresh before buying." }, { status: 409 });
+    }
+    for (const { member: { orderId: id } } of liveMembers) {
+      const order = await loadShippingOrder(id);
+      const purchased = await prisma.shippingPlanItem.findFirst({
+        where: { orderId: id, status: "bought" }, select: { id: true },
+      });
+      if (id === primary.orderId && group.channelKind !== "walmart" &&
+          !order.allocations?.some((allocation: { id: unknown }) => String(allocation.id) === primary.allocationId)) {
+        return NextResponse.json({ error: "The primary allocation changed. Refresh before buying." }, { status: 409 });
+      }
+      if (order.merged_to_id != null || purchased || await hasActiveVeeqoLabel(id, order)) {
+        return NextResponse.json({ error: "A group member already has a shipping label." }, { status: 409 });
+      }
+    }
+
     let tracking = "";
     let carrier = "";
     let service = "";
@@ -169,6 +220,7 @@ export async function POST(request: NextRequest) {
         quantity: l.orderedQty,
         lineNumber: l.lineNumber,
       }));
+      purchaseStarted = true;
       const label = await buyWalmartLabel(client, {
         purchaseOrderId: primary.walmartPurchaseOrderId,
         carrierName: rate.carrierName,
@@ -180,6 +232,10 @@ export async function POST(request: NextRequest) {
           weight: group.weight,
         },
         boxItems,
+      }).catch(async (error: unknown) => {
+        const ids = group.members.map(member => member.walmartPurchaseOrderId);
+        purchaseStarted = !await canReleaseWalmartGroupRefusal(error, ids, id => api.getLabelsByPurchaseOrder(id));
+        throw error;
       });
       tracking = label.trackingNumber;
       carrier = label.carrierName;
@@ -280,6 +336,8 @@ export async function POST(request: NextRequest) {
       }
 
       const str = (v: unknown, fallback = "") => (v != null ? String(v) : fallback);
+      refusalTarget = { orderId: primary.orderId, allocationId };
+      purchaseStarted = true;
       const shipment = await buyVeeqoLabel({
         allocationId: primary.allocationId,
         carrierId: str(match.carrier),
@@ -291,6 +349,7 @@ export async function POST(request: NextRequest) {
         baseRate: str(match.base_rate),
         vas: extractVasFromRate(match),
       });
+      refusalTarget = undefined;
       tracking = pickTracking(shipment) ?? "";
       carrier = str(match.sub_carrier_id);
       service = str(match.title);
@@ -315,6 +374,15 @@ export async function POST(request: NextRequest) {
         },
         { status: 502 },
       );
+    }
+
+    // Retain each claim through fan-out, including when a mirror write is
+    // ambiguous. The paid label is associated with the primary shipment.
+    if (veeqoShipmentId) {
+      for (const attempt of attempts) {
+        await recordLabelAttempt(attempt, primary.orderId, veeqoShipmentId, tracking)
+          .catch(() => console.error("[merge/buy] Could not record group purchase marker"));
+      }
     }
 
     // Persist BEFORE fan-out. From here on, a failure can only leave tracking
@@ -497,9 +565,25 @@ export async function POST(request: NextRequest) {
           : null,
     });
   } catch (e) {
+    if (purchaseStarted && refusalTarget && isConfirmedVeeqoPurchaseRefusal(e)) {
+      try {
+        const { orderId, allocationId } = refusalTarget;
+        const current = await loadShippingOrder(orderId);
+        purchaseStarted = !await canReleaseVeeqoRefusal(orderId, allocationId, current);
+      } catch {
+        // Keep every claim when the readback is unavailable.
+      }
+    }
     const reason = e instanceof Error ? e.message : String(e);
     console.error("[shipping/merge/buy] failed:", reason);
     return NextResponse.json({ error: reason }, { status: 500 });
+  } finally {
+    if (!purchaseStarted) {
+      for (const attempt of attempts) {
+        await releaseLabelAttempt(attempt)
+          .catch(() => console.error("[merge/buy] Could not release unused purchase marker"));
+      }
+    }
   }
 }
 

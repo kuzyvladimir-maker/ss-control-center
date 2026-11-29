@@ -77,3 +77,5 @@
 - 2026-05-14: Sprint покупки этикеток в продакшене (Ship Date Trick, VAS из живого rate, `tracking_number` object-shape, `BuyReportDialog` + audit log, Google Drive upload, упрощение Dry-правил).
 - 2026-05-12: SKU migration Google Sheets → внутренняя БД (см. [sku-database-migration](sku-database-migration.md)).
 - 2026-04-10: Wiki-статья создана при полной индексации проекта.
+
+Подарочную записку 4×6″, дату отгрузки по Нью-Йорку и взаимодействие с закупкой описывает [инструкция по заказам Still Frozen](still-frozen-gift-fulfillment.md).

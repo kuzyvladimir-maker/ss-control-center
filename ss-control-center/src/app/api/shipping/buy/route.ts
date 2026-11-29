@@ -1,3 +1,8 @@
+import { canReleaseVeeqoRefusal, hasActiveVeeqoLabel, isConfirmedVeeqoPurchaseRefusal, recordLabelAttempt, releaseDiscardedLabelAttempt, releaseLabelAttempt, stillFrozenAttemptKey, takeLabelAttempts } from "@/lib/shipping/label-purchase-attempt";
+import { requireModuleAccess } from "@/lib/auth-server";
+import { getStillFrozenOrder } from "@/lib/still-frozen/order";
+import { loadNativeMergeChildren, loadShippingOrder, stillFrozenLabelBlock } from "@/lib/shipping/still-frozen-label";
+import { stillFrozenGiftPdf } from "@/lib/shipping/still-frozen-gift-pdf";
 import { NextRequest, NextResponse, after } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
@@ -149,6 +154,8 @@ async function stage<T>(
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireModuleAccess(request, "shipping");
+  if (auth instanceof NextResponse) return auth;
   const requestStartedAt = Date.now();
   // True only on the first request an instance ever serves — i.e. the one that
   // paid the cold start. Reported so a "why was that click slow" question can
@@ -214,10 +221,12 @@ export async function POST(request: NextRequest) {
 
     const results = {
       bought: [] as {
+        orderId: string;
         orderNumber: string;
         tracking: string;
         itemId: string;
         labelPath: string | null;
+        giftOrderId?: string;
         // Explicit so the post-buy modal can flag "label bought but PDF
         // not saved locally" — Veeqo has the label, our disk doesn't.
         pdfSaved: boolean;
@@ -307,6 +316,9 @@ export async function POST(request: NextRequest) {
       // rest fall back to whatever the plan stored.
       const ov = overrides[rawItem.id];
       const item = applyBuyOverride(rawItem, ov);
+      let attempts: NonNullable<Awaited<ReturnType<typeof takeLabelAttempts>>> = [];
+      let guardCompleted = false;
+      let purchaseStarted = false;
       try {
         // NOTE: remoteShipmentId is intentionally NOT required here. Frozen
         // orders are quoted through the new Rate Shopping API, whose response
@@ -323,6 +335,55 @@ export async function POST(request: NextRequest) {
           results.errors.push({ orderNumber: item.orderNumber, error: "Missing shipping data", itemId: item.id });
           return;
         }
+
+        const shippingOrder = await loadShippingOrder(item.orderId);
+        if (!shippingOrder?.allocations?.some((a: { id: unknown }) => String(a.id) === String(item.allocationId))) {
+          throw new Error("The quoted allocation no longer belongs to this order. Refresh and try again.");
+        }
+        if (shippingOrder.merged_to_id != null) {
+          throw new Error("Buy against the Veeqo merge parent, not an original order.");
+        }
+        const nativeMerge = shippingOrder.merged_order === true || /^#?P-\d+$/.test(String(shippingOrder.number));
+        const originals = nativeMerge ? await loadNativeMergeChildren(shippingOrder) : [shippingOrder];
+        const stillFrozenOrders = [];
+        for (const order of originals) {
+          const details = await getStillFrozenOrder(order);
+          const block = stillFrozenLabelBlock(details, nativeMerge);
+          if (block) throw new Error(block);
+          if (details) stillFrozenOrders.push({ orderId: String(order.id), details });
+        }
+        const stillFrozen = nativeMerge ? null : stillFrozenOrders[0]?.details;
+
+        const keys = [item.orderId, ...originals.map((order) => String(order.id))].map(stillFrozenAttemptKey);
+        for (const key of new Set(keys)) await releaseDiscardedLabelAttempt(key);
+        const claimed = await takeLabelAttempts(keys);
+        if (!claimed) throw new Error("A label purchase is in progress or needs verification before another attempt.");
+        attempts = claimed;
+
+        const purchased = await prisma.shippingPlanItem.findFirst({
+          where: { orderId: item.orderId, status: "bought" }, select: { id: true },
+        });
+        const current = await loadShippingOrder(item.orderId);
+        if (purchased || await hasActiveVeeqoLabel(item.orderId, current)) {
+          throw new Error("A shipping label already exists. Reprint the existing label.");
+        }
+        if (current.merged_to_id != null ||
+            !current.allocations?.some((allocation: { id: unknown }) => String(allocation.id) === String(item.allocationId))) {
+          throw new Error("The order or its allocation changed. Refresh before buying.");
+        }
+
+        if (stillFrozen?.gift) {
+          try {
+            await stillFrozenGiftPdf(stillFrozen, shippingOrder);
+          } catch {
+            results.errors.push({
+              orderNumber: item.orderNumber, itemId: item.id,
+              error: "The gift page could not be prepared. Verify the gift note and sender before buying.",
+            });
+            return;
+          }
+        }
+        guardCompleted = true;
 
         // ── Set OUR package dims in Veeqo BEFORE quoting/buying ─────────
         // The label is bought against the allocation_package currently on
@@ -727,6 +788,7 @@ export async function POST(request: NextRequest) {
         // need any per-carrier branching or retry-with-alternates here.
         let shipment: Awaited<ReturnType<typeof buyShippingLabel>>;
         try {
+          purchaseStarted = true;
           shipment = await stage(stageTotals, "carrierLabelPurchase", () =>
             buyShippingLabel({
               allocationId: item.allocationId!,
@@ -742,6 +804,14 @@ export async function POST(request: NextRequest) {
           );
         } catch (buyErr) {
           await restoreDispatch();
+          if (attempts.length && isConfirmedVeeqoPurchaseRefusal(buyErr)) {
+            try {
+              const current = await loadShippingOrder(item.orderId);
+              purchaseStarted = !await canReleaseVeeqoRefusal(item.orderId, item.allocationId, current);
+            } catch {
+              // Unknown readback leaves the marker in place.
+            }
+          }
           const baseMsg =
             buyErr instanceof Error ? buyErr.message : String(buyErr);
           throw new Error(`${baseMsg} || DIAG: ${rateDiagnostic}`);
@@ -773,6 +843,12 @@ export async function POST(request: NextRequest) {
         let driveFileId: string | null = null;
         const shipmentId =
           shipment?.id ?? shipment?.shipment?.id ?? null;
+        if (shipmentId && tracking !== "N/A") {
+          for (const attempt of attempts) {
+            await recordLabelAttempt(attempt, item.orderId, String(shipmentId), tracking)
+              .catch(() => console.error("[buy] Could not record tracking on the purchase marker", item.id));
+          }
+        }
 
         // Build the Veeqo PDF URL from `shipment.id` directly rather
         // than trusting `shipment.label_url`. Empirically, Veeqo
@@ -975,7 +1051,11 @@ export async function POST(request: NextRequest) {
           });
         }
 
+        // Gift pages with embedded fonts are fetched per order after purchase.
+        // Keeping them out of the batch response avoids losing the purchase receipt to a size limit.
         results.bought.push({
+          orderId: item.orderId,
+          giftOrderId: stillFrozen?.gift ? item.orderId : undefined,
           orderNumber: item.orderNumber,
           tracking,
           itemId: item.id,
@@ -996,6 +1076,7 @@ export async function POST(request: NextRequest) {
         console.error(`Buy error for ${item.orderNumber}:`, error);
         results.errors.push({ orderNumber: item.orderNumber, error: msg, itemId: item.id });
 
+        if (!guardCompleted) return;
         try {
           await prisma.shippingPlanItem.update({
             where: { id: item.id },
@@ -1003,6 +1084,13 @@ export async function POST(request: NextRequest) {
           });
         } catch (dbErr) {
           console.error("DB update error:", dbErr);
+        }
+      } finally {
+        if (!purchaseStarted) {
+          for (const attempt of attempts) {
+            await releaseLabelAttempt(attempt)
+              .catch(() => console.error("[buy] Could not release unused purchase marker", item.id));
+          }
         }
       }
     });

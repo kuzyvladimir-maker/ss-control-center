@@ -4,6 +4,7 @@ import { useState } from "react";
 import {
   Zap,
   Calendar,
+  Clock,
   Store,
   User,
   AlertOctagon,
@@ -12,6 +13,12 @@ import {
 import { cn } from "@/lib/utils";
 import { Btn } from "@/components/kit";
 import { procurementCardKey } from "@/lib/procurement/card-key";
+import {
+  formatStillFrozenArrival,
+  formatStillFrozenShipSchedule,
+  parseProcurementShipByDate,
+  procurementShipByBucket,
+} from "@/lib/procurement/still-frozen";
 import {
   ProcurementCard,
   type ProcurementCardData,
@@ -81,10 +88,13 @@ interface ProcurementListProps {
 
 function formatShipBy(iso: string | null): string | null {
   if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  // "Mon, May 5"
+  const isBareYmd = /^\d{4}-\d{2}-\d{2}$/.test(iso.trim());
+  const d = parseProcurementShipByDate(iso);
+  if (!d) return null;
+  // "Mon, May 5" — bare YYYY-MM-DD dates use UTC noon so US timezones never
+  // shift the calendar day backwards by 1 day.
   return d.toLocaleDateString("en-US", {
+    ...(isBareYmd ? { timeZone: "UTC" } : {}),
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -93,6 +103,13 @@ function formatShipBy(iso: string | null): string | null {
 
 function shipByUrgency(iso: string | null): "today" | "soon" | "later" | null {
   if (!iso) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso.trim())) {
+    const b = procurementShipByBucket(iso);
+    if (!b) return null;
+    if (b === "overdue" || b === "today") return "today";
+    if (b === "tomorrow") return "soon";
+    return "later";
+  }
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
   const now = new Date();
@@ -221,6 +238,7 @@ function channelDot(channel: string): string {
   if (c.includes("amazon")) return "bg-warn-tint text-warn-strong";
   if (c.includes("walmart")) return "bg-info-tint text-info";
   if (c.includes("ebay")) return "bg-purple-tint text-purple";
+  if (c.includes("shopify")) return "bg-green-soft text-green-ink";
   return "bg-bg-elev text-ink-3";
 }
 
@@ -257,6 +275,10 @@ export function ProcurementList({
         const ship = formatShipBy(head.shipBy);
         const urgency = shipByUrgency(head.shipBy);
         const totalMoney = formatMoney(head.orderTotal, head.currency);
+        const sfInfo = head.stillFrozen ?? null;
+        const sfShip = formatStillFrozenShipSchedule(sfInfo);
+        const sfArrival = formatStillFrozenArrival(sfInfo);
+        const displayOrderNumber = head.orderNumber.replace(/^#/, "");
         const cancelFlag = cancellationFlags?.[head.orderNumber];
         // Visual emphasis when something's off on Walmart's side: the
         // operator must NOT buy inventory for an order the buyer just
@@ -284,7 +306,7 @@ export function ProcurementList({
               >
                 {head.channel}
               </span>
-              <span className="font-mono text-ink-2">#{head.orderNumber}</span>
+              <span className="font-mono text-ink-2">#{displayOrderNumber}</span>
               {head.customerName && (
                 <>
                   <span className="text-ink-4">·</span>
@@ -309,18 +331,51 @@ export function ProcurementList({
                   </span>
                 </>
               )}
-              {ship && (
+              {sfShip ? (
                 <>
                   <span className="text-ink-4">·</span>
                   <span
                     className={cn(
                       "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium",
-                      urgency === "today" && "bg-danger-tint text-danger",
-                      urgency === "soon" && "bg-warn-tint text-warn-strong",
-                      urgency === "later" && "text-ink-2"
+                      sfShip.isDeferred
+                        ? "bg-info-tint text-info"
+                        : urgency === "today"
+                          ? "bg-danger-tint text-danger"
+                          : urgency === "soon"
+                            ? "bg-warn-tint text-warn-strong"
+                            : "text-ink-2",
                     )}
                   >
-                    <Calendar size={10} /> Ship by {ship}
+                    {sfShip.isDeferred ? (
+                      <Clock size={10} />
+                    ) : (
+                      <Calendar size={10} />
+                    )}
+                    {sfShip.badgeText}
+                  </span>
+                </>
+              ) : (
+                ship && (
+                  <>
+                    <span className="text-ink-4">·</span>
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium",
+                        urgency === "today" && "bg-danger-tint text-danger",
+                        urgency === "soon" && "bg-warn-tint text-warn-strong",
+                        urgency === "later" && "text-ink-2"
+                      )}
+                    >
+                      <Calendar size={10} /> Ship by {ship}
+                    </span>
+                  </>
+                )
+              )}
+              {sfArrival && (
+                <>
+                  <span className="text-ink-4">·</span>
+                  <span className="inline-flex items-center gap-1 rounded bg-bg-elev px-1.5 py-0.5 font-medium text-ink-2">
+                    Arrival {sfArrival}
                   </span>
                 </>
               )}
@@ -344,6 +399,34 @@ export function ProcurementList({
                 </>
               )}
             </div>
+
+            {/* Still Frozen fulfillment schedule notice — surfaces deferred
+                Ship date and target Arrival directly above the order's items. */}
+            {(sfShip || sfArrival) && (
+              <div
+                className={cn(
+                  "flex flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 text-[12px] sm:px-4",
+                  sfShip?.isDeferred
+                    ? "border-info/30 bg-info-tint/50 text-info"
+                    : "border-rule bg-surface-tint/60 text-ink-2",
+                )}
+              >
+                {sfShip && (
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    {sfShip.isDeferred ? (
+                      <Clock size={13} className="shrink-0" />
+                    ) : (
+                      <Calendar size={13} className="shrink-0" />
+                    )}
+                    {sfShip.detailText}
+                  </span>
+                )}
+                {sfShip && sfArrival && <span className="opacity-60">·</span>}
+                {sfArrival && (
+                  <span className="font-medium">Arrival: {sfArrival}</span>
+                )}
+              </div>
+            )}
 
             {/* Cancellation banner — sits between the order header and
                 the line items. Surfaces Walmart's intentToCancel flag

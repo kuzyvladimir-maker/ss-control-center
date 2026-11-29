@@ -6,6 +6,7 @@ synchronously by SS Command Center (/api/shipping/nan-rates/refresh and
 /api/shipping/nan-buy):
 
   GET  /health      — liveness + current FetchShippingRates hash + open orders
+  POST /still-frozen-order — SSCC-only read of gift, date and order-line metadata
   POST /quote       — live Shopify rates (~1.1 s pure HTTP) for ANY package
                       dims/weight and shipDate (US + International). Auto-heals
                       cookies, CSRF token AND rotated FetchShippingRates hash on
@@ -17,9 +18,11 @@ synchronously by SS Command Center (/api/shipping/nan-rates/refresh and
 """
 from __future__ import annotations
 
+import base64
 import copy
 import datetime
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -667,6 +670,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -710,6 +714,45 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
         except Exception as e:
             self.send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+            return
+
+        if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order"):
+            # NAN session and rate-ingest credentials do not authorize reading gift notes.
+            auth = self.headers.get("Authorization", "")
+            keys = load_env_file(API_KEYS_ENV_PATH)
+            if not any(value and hmac.compare_digest(auth.encode(), ("Bearer " + value).encode())
+                       for value in (keys.get("JACKIE_API_TOKEN_SSCC"), keys.get("JACKIE_API_TOKEN"))):
+                self.send_json(403, {"error": "Command Center authorization required"})
+                return
+            number = body.get("orderNumber") if isinstance(body, dict) else None
+            if not isinstance(number, str) or not re.fullmatch(r"#\d{1,20}", number):
+                self.send_json(400, {"error": "Invalid order number"})
+                return
+            from still_frozen_order import OrderNotFound, lookup
+            try:
+                result = lookup(number, load_env_file(f"{WS}/.secrets/shopify_stillfrozen.env"))
+                if "giftTextDigest" in body:
+                    attrs = {a["key"]: a["value"] for a in result["customAttributes"]}
+                    line_gift = any(a["value"].strip().lower() == "yes" for line in result["lineItems"]["nodes"]
+                                    for a in line["customAttributes"] if a["key"] == "_sf_gift")
+                    if attrs.get("Gift", "").strip().lower() != "yes" and not line_gift:
+                        self.send_json(404, {"error": "Gift label not available"})
+                        return
+                    note, sender = attrs.get("Gift note", ""), attrs.get("From", "")
+                    digest = hashlib.sha256((note + "\0" + sender).encode()).hexdigest()
+                    if digest != body["giftTextDigest"]:
+                        self.send_json(409, {"error": "Gift instructions changed. Refresh the order."})
+                        return
+                    from still_frozen_gift_text import render_text
+                    result = {"name": number, "pdf": base64.b64encode(render_text(note, sender)).decode("ascii")}
+            except OrderNotFound:
+                self.send_json(404, {"error": "Still Frozen order not available"})
+            except ValueError:
+                self.send_json(422, {"error": "The order instructions could not be printed"})
+            except Exception:
+                self.send_json(502, {"error": "Still Frozen order lookup unavailable"})
+            else:
+                self.send_json(200, result)
             return
 
         if path in ("/quote", "/nan-shipping/quote"):
