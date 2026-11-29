@@ -1076,13 +1076,22 @@ ${matrix ? `\n${matrix}` : ""}`;
 // Provider call returns the raw text from the model. Parsing + greeting
 // fallback happens in tryParseAnalysis, which is shared between providers
 // since both models return the same JSON schema.
+/**
+ * Opus on the subscription, at "high" effort, with the ChatGPT lane as the
+ * fallback. At "max" one analysis ran past the worker's 300 s limit once the
+ * rules grew (2026-11-29): both attempts timed out and the owner got a card
+ * with no reply. A strong answer in two minutes beats none in ten.
+ */
+const ANALYZER_EFFORT = "high" as const;
+const ANALYZER_LANES = ["claude", "codex"] as const;
+
 async function callClaude(userMessage: string, system: string) {
   return completeWithSubscription({
     prompt: userMessage,
     system,
-    lanes: ["claude"],
+    lanes: ANALYZER_LANES,
     model: "opus",
-    effort: "max",
+    effort: ANALYZER_EFFORT,
   });
 }
 
@@ -1090,7 +1099,7 @@ async function callClaude(userMessage: string, system: string) {
 // calls above these DO NOT send CURRENT_RULES — the validator passes its
 // own constrained prompt and expects plain-text output, not JSON.
 async function callClaudeRaw(prompt: string): Promise<string> {
-  const { text } = await completeWithSubscription({ prompt, lanes: ["claude"], model: "opus", effort: "max" });
+  const { text } = await completeWithSubscription({ prompt, lanes: ANALYZER_LANES, model: "opus", effort: ANALYZER_EFFORT });
   return text;
 }
 
@@ -1266,7 +1275,7 @@ export async function analyzeMessage(
   for (let attempt = 1; attempt <= MAX_DRAFT_ATTEMPTS; attempt++) {
     const provider = "claude";
     try {
-      attempts.push({ provider, model: "opus", effort: "max", at: new Date().toISOString(), status: "started" });
+      attempts.push({ provider, model: "opus", effort: ANALYZER_EFFORT, at: new Date().toISOString(), status: "started" });
       await updatePromptAudit(promptAuditId, { attempts, status: "submitted" });
       console.log(`[Analyzer] Trying ${provider} on its subscription (attempt ${attempt})…`);
       const prompt =

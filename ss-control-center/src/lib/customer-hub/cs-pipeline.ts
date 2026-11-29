@@ -359,6 +359,9 @@ export async function setApprovedReply(
 
 // ── Main entry ────────────────────────────────────────────────────────
 
+/** How long a case stays claimed by a running pipeline (model call + one corrective retry). */
+export const PROCESS_LOCK_MIN = 10;
+
 export interface ProcessResult {
   stage: string;
   cardId?: string;
@@ -379,6 +382,17 @@ export async function processCase(
   if (!m || m.direction !== "incoming") return { stage: "SKIPPED" };
   assertActiveCsStore(m.storeIndex);
   if (m.responseSentAt || m.status === "RESOLVED") return { stage: "SENT" };
+
+  // One run per case at a time. On 2026-11-29 a manual rebuild overlapped the
+  // cron: three runs worked on one message, each superseded the other's card
+  // and the model lane timed out, so a good card was replaced by an empty
+  // one. The claim is atomic; a run that died leaves COLLECTING behind and the
+  // claim frees itself after PROCESS_LOCK_MIN.
+  const claimed = await prisma.buyerMessage.updateMany({
+    where: { id: m.id, NOT: { caseStage: "COLLECTING", updatedAt: { gt: new Date(Date.now() - PROCESS_LOCK_MIN * 60_000) } } },
+    data: { caseStage: "COLLECTING" },
+  });
+  if (claimed.count !== 1) return { stage: "BUSY" };
 
   // Re-analysis invalidates the previous generated decision immediately,
   // including when collection/model execution fails or the request times out.
