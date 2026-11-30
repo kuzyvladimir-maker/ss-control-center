@@ -86,6 +86,17 @@ def recover(path, state, task_id):
     return report_claim(path, state, task_id)
 
 
+def screen_free():
+    """True when nobody holds the Salutem screen: no lease on file and the RDP unit is down.
+
+    A stale lease of another owner also counts as busy: acquiring over it is refused.
+    Asked BEFORE a task is claimed, so a busy screen costs the task nothing.
+    """
+    with sender.lease.locked():
+        held = sender.lease.read()
+    return held is None and worker.transport_owner() is None
+
+
 def run(mode, task_id=None, *, required_mode=None):
     tasks = list_tasks(executor_mode=mode)
     sender.require(required_mode is None or required_mode == mode, 'mode_switch_mismatch')
@@ -137,6 +148,10 @@ def run_live_task(task):
         # Existing claims are recovered before task selection, including crashes after paste.
         sender.require(not state.get('claimToken'), 'claim_recovery_required')
         sender.require(sender.mode_switch() == 'live', 'mode_changed')
+        # The half-hourly screen check shares this screen; wait for the next run instead of
+        # claiming a task that would only come back as "not attempted".
+        if not screen_free():
+            return 'screen_busy'
         claimed = hub('cs_task_claim', task_id=tid, vps=VPS)
         token = claimed.get('claimToken')
         sender.require(isinstance(token, str) and bool(token) and len(token) <= 4096, 'claim_token_missing')

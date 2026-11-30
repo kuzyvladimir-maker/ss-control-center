@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ChevronRight, RefreshCw } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { openCaseInUrl } from "./case-navigation";
 import AutoSendSwitch, { useAutoSend } from "./AutoSendSwitch";
@@ -82,7 +82,16 @@ interface OpenCasesPanelProps {
    * the visible list — answered, filtered out, older than 7 days — unfolds
    * above it.
    */
-  renderCase?: (messageId: string) => ReactNode;
+  renderCase?: (messageId: string, nav: CaseNav) => ReactNode;
+  onCloseCase?: () => void;
+}
+
+/** Where the open case stands among the waiting ones, and where "Next" leads. */
+export interface CaseNav {
+  /** The next case that needs the owner, or null when none is left. */
+  next: { label: string; go: () => void } | null;
+  /** Back to the list of cases. */
+  toList: () => void;
 }
 
 const REFRESH_INTERVAL_MS = 120_000;
@@ -166,36 +175,39 @@ const CARD_TINT: Record<StatusTone, string> = {
  * Where the case stands, as one line: whose move it is. An approved reply
  * shows who sends it (the VPS agent or the owner) and how that is going.
  */
-function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; tone: StatusTone } {
+function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; tone: StatusTone; mine: boolean } {
   const stuck = item.urgencyFlags?.includes("send_stuck");
+  // `mine` = the owner has something to do; otherwise the hub or the sender is on it.
+  const yours = (label: string, tone: StatusTone) => ({ label, tone, mine: true });
+  const theirs = (label: string, tone: StatusTone) => ({ label, tone, mine: false });
   switch (item.sendTaskStatus) {
     case "CLAIMED":
-      return stuck ? { label: "Auto-send stuck on the VPS", tone: "bad" } : { label: "Sending now", tone: "ok" };
+      return stuck ? yours("Auto-send stuck on the VPS", "bad") : theirs("Sending now", "ok");
     case "QUEUED":
-      if (item.sendMode === "manual") return { label: "Approved · you send it", tone: "plain" };
-      if (item.sendApprovalExpired) return { label: "Approval expired · approve again", tone: "act" };
-      if (!autoSendOn) return { label: "Approved · NOT sent, auto-send is off", tone: "act" };
-      return stuck ? { label: "NOT sent · waiting too long", tone: "bad" } : { label: "Approved · NOT sent yet", tone: "act" };
+      if (item.sendMode === "manual") return yours("Approved · you send it", "plain");
+      if (item.sendApprovalExpired) return yours("Approval expired · approve again", "act");
+      if (!autoSendOn) return yours("Approved · NOT sent, auto-send is off", "act");
+      return stuck ? yours("NOT sent · waiting too long", "bad") : theirs("Approved · NOT sent yet", "plain");
     case "MANUAL":
-      return { label: "Approved · you send it", tone: "plain" };
+      return yours("Approved · you send it", "plain");
     case "FAILED":
     case "BLOCKED":
-      return { label: "Auto-send failed", tone: "bad" };
+      return yours("Auto-send failed", "bad");
     case "UNKNOWN":
-      return item.sendLeftList ? { label: "Sent · awaiting Amazon's confirmation", tone: "ok" } : { label: "Send result unknown", tone: "bad" };
+      return item.sendLeftList ? theirs("Sent · awaiting Amazon's confirmation", "ok") : yours("Send result unknown", "bad");
   }
   switch (item.cardStatus) {
     case "PUBLISHED":
     case "PENDING":
-      return { label: "Your decision needed", tone: "act" };
+      return yours("Your decision needed", "act");
     case "APPROVED":
-      return { label: "Approved · you send it", tone: "plain" };
+      return yours("Approved · you send it", "plain");
     case "REWORK":
     case "WRONG":
-      return { label: "Rebuilding with your note", tone: "plain" };
+      return theirs("Rebuilding with your note", "plain");
     default:
-      if (item.cardStatus) return { label: item.cardStatus, tone: "quiet" };
-      return item.urgencyFlags?.includes("no_card") ? { label: "No card yet", tone: "act" } : { label: "Collecting facts", tone: "quiet" };
+      if (item.cardStatus) return theirs(item.cardStatus, "quiet");
+      return item.urgencyFlags?.includes("no_card") ? theirs("No card yet", "act") : theirs("Collecting facts", "quiet");
   }
 }
 
@@ -217,6 +229,7 @@ export default function OpenCasesPanel({
   selectedCaseId,
   onOpenCase,
   renderCase,
+  onCloseCase,
 }: OpenCasesPanelProps) {
   const [data, setData] = useState<OpenCasesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -320,43 +333,42 @@ export default function OpenCasesPanel({
       : activeCases.length + (data?.notIngested?.length ?? 0);
 
   const idOf = (item: OpenCaseItem) => item.id || item.messageId || "";
-  // Where the open case is drawn is decided once, when it is opened, and then
-  // kept: an editor that jumped between the list and the slot above it —
-  // because the queue finished loading, or a filter changed — would lose what
-  // the owner had typed. Opened from a card of the list → in place of that
-  // card. Opened by a link before the queue answered, or not in the list →
-  // above the list, at once.
-  const inVisibleList = Boolean(selectedCaseId && filteredActiveCases.some((m) => idOf(m) === selectedCaseId));
-  const placementRef = useRef<{ id: string; where: "inline" | "top" } | null>(null);
-  if (!selectedCaseId) placementRef.current = null;
-  else if (placementRef.current?.id !== selectedCaseId) placementRef.current = { id: selectedCaseId, where: data && inVisibleList ? "inline" : "top" };
-  const openInList = Boolean(selectedCaseId && renderCase && placementRef.current?.where === "inline" && inVisibleList);
-  const openRef = useRef<HTMLLIElement | null>(null);
+  // One case on the screen at a time (owner, 2026-11-29: "one message on one
+  // screen, then Next"). The open case takes the whole panel: above it the
+  // row of waiting cases, in it a "Next" that leads to the next case that
+  // needs him. The list comes back when the case is closed.
+  const focused = Boolean(selectedCaseId && renderCase);
+  const position = selectedCaseId ? activeCases.findIndex((m) => idOf(m) === selectedCaseId) : -1;
+  const nextMine = (() => {
+    for (let step = 1; step <= activeCases.length; step++) {
+      const m = activeCases[(Math.max(position, -1) + step) % activeCases.length];
+      if (idOf(m) !== selectedCaseId && statusBadge(m, autoSendOn).mine) return m;
+    }
+    return null;
+  })();
+  const closeCase = () => (onCloseCase ? onCloseCase() : openCaseInUrl(null));
+  const nav: CaseNav = {
+    next: nextMine ? { label: nextMine.buyer || "Next case", go: () => handleSelectCase(nextMine) } : null,
+    toList: closeCase,
+  };
   const topRef = useRef<HTMLDivElement | null>(null);
-  // A case unfolds from its first line: who, the deadline, the facts.
+  // A case opens from its first line: who, the deadline, the facts.
   useEffect(() => {
     if (!selectedCaseId || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return;
-    window.requestAnimationFrame(() => (openRef.current ?? topRef.current)?.scrollIntoView?.({ behavior: "smooth", block: "start" }));
-  }, [selectedCaseId, openInList]);
+    window.requestAnimationFrame(() => topRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" }));
+  }, [selectedCaseId]);
+  const yourMove = filteredActiveCases.filter((m) => statusBadge(m, autoSendOn).mine);
+  const inProgress = filteredActiveCases.filter((m) => !statusBadge(m, autoSendOn).mine);
 
   /**
    * The queue as cards on half-tones: the tone says whose move it is, the
-   * chip on the right how late it is. `unfold` = the selected case opens in
-   * place of its card (the main list); elsewhere a card only points to it.
+   * chip on the right how late it is. A click opens the case on its own screen.
    */
-  const renderCaseRows = (rows: OpenCaseItem[], unfold = false) => (
+  const renderCaseRows = (rows: OpenCaseItem[]) => (
     <ul className="space-y-2 px-3 py-2.5 sm:px-4">
       {rows.map((item) => {
         const id = idOf(item);
         const selected = Boolean(id && selectedCaseId === id);
-        // Drawn here only when it was opened from this list; otherwise it stands above the list.
-        if (selected && unfold && openInList && renderCase) {
-          return (
-            <li key={`${id}:open`} ref={openRef} className="scroll-mt-4 space-y-2">
-              {renderCase(id)}
-            </li>
-          );
-        }
         const countdown = formatCountdown(liveHoursLeft(item, nowMs));
         const status = statusBadge(item, autoSendOn);
         return (
@@ -398,6 +410,53 @@ export default function OpenCasesPanel({
       })}
     </ul>
   );
+
+  if (focused && selectedCaseId && renderCase) {
+    const TONE_DOT: Record<StatusTone, string> = { act: "bg-warn", ok: "bg-green", bad: "bg-danger", plain: "bg-ink-4", quiet: "bg-ink-4" };
+    return (
+      <section id="open-cases-panel" ref={topRef} aria-label="Case" className="scroll-mt-4 space-y-2.5">
+        {/* The row of waiting cases: where he is, what is done, what is next */}
+        <nav aria-label="Waiting cases" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-rule bg-surface px-3 py-2">
+          <button type="button" onClick={closeCase} className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-ink-2 hover:bg-bg-elev hover:text-ink">
+            <ChevronLeft size={15} /> All cases
+          </button>
+          <span className="hidden h-5 w-px bg-rule sm:block" />
+          {/* Phone: the chips take their own line and scroll sideways instead of stacking. */}
+          <ol className="order-last flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] sm:order-none sm:w-auto sm:flex-1 sm:flex-wrap sm:overflow-visible sm:pb-0 [&::-webkit-scrollbar]:hidden">
+            {activeCases.map((m) => {
+              const id = idOf(m);
+              const st = statusBadge(m, autoSendOn);
+              const here = id === selectedCaseId;
+              return (
+                <li key={id} className="shrink-0">
+                  <button
+                    type="button"
+                    aria-current={here ? "true" : undefined}
+                    title={st.label}
+                    onClick={() => handleSelectCase(m)}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[13px]",
+                      here ? "border-green bg-green font-semibold text-green-cream" : "border-rule bg-surface font-medium text-ink-2 hover:bg-surface-tint hover:text-ink",
+                    )}
+                  >
+                    {st.mine ? <span className={cn("size-[7px] rounded-full", here ? "bg-green-cream" : TONE_DOT[st.tone])} /> : <Check size={13} strokeWidth={2.75} className={here ? "text-green-cream" : "text-green"} />}
+                    {m.buyer || "Buyer"}
+                  </button>
+                </li>
+              );
+            })}
+            {position < 0 && <li className="shrink-0 text-[12.5px] text-ink-3">This case is not in the waiting list</li>}
+          </ol>
+          {autoSend.state && (
+            <div className="ml-auto shrink-0">
+              <AutoSendSwitch compact state={autoSend.state} busy={autoSend.busy} canChange={Boolean(autoSend.state.canChange)} onChange={(v) => void autoSend.set(v)} />
+            </div>
+          )}
+        </nav>
+        {renderCase(selectedCaseId, nav)}
+      </section>
+    );
+  }
 
   return (
     <section
@@ -616,19 +675,23 @@ export default function OpenCasesPanel({
         </div>
       )}
 
-      {/* A case that is open but not in the list below (answered, filtered out, older than 7 days). */}
-      {selectedCaseId && renderCase && !openInList && (
-        <div ref={topRef} className="scroll-mt-4 space-y-2 px-3 pt-3 sm:px-4">
-          {renderCase(selectedCaseId)}
-        </div>
-      )}
-
-      {/* The queue: one card per case, unfolding in place */}
+      {/* The queue: your move first; what is approved and on its way sits below */}
       <div className="py-1">
         {!data && !error ? (
           <p className="px-4 py-6 text-sm text-ink-3">Loading open cases…</p>
         ) : filteredActiveCases.length > 0 ? (
-          renderCaseRows(filteredActiveCases, true)
+          <>
+            {yourMove.length > 0 && renderCaseRows(yourMove)}
+            {inProgress.length > 0 && (
+              <div className={cn(yourMove.length > 0 && "border-t border-rule")}>
+                <div className="px-4 pt-2.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-ink-3 sm:px-5">
+                  Approved, on its way · {inProgress.length} — nothing to do here; they leave the list when Amazon confirms the reply
+                </div>
+                {renderCaseRows(inProgress)}
+              </div>
+            )}
+            {yourMove.length === 0 && inProgress.length > 0 && <p className="px-4 pb-3 text-sm text-ink-2 sm:px-5">Nothing waits for your decision.</p>}
+          </>
         ) : isStaleOrFailed ? (
           <p className="px-4 py-6 text-sm text-ink-2">
             Live queue status is unverified until the mail source refreshes.

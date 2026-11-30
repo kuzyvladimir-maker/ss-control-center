@@ -6,7 +6,7 @@
  * and the delivery (right). Read-only.
  */
 import { useState, type ReactNode } from "react";
-import { Check, CircleHelp, Clock, Copy, PackageCheck, Truck, TriangleAlert, X } from "lucide-react";
+import { Check, ChevronDown, CircleHelp, Clock, Copy, PackageCheck, Truck, TriangleAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CardSummary } from "@/lib/customer-hub/card-summary";
 import {
@@ -15,6 +15,7 @@ import {
   formatEt,
   formatStep,
   handoverVerdict,
+  money,
   promiseVerdict,
   timelineIsEastern,
   transitLabel,
@@ -154,7 +155,7 @@ function DateCell({ label, value, strong }: { label: string; value: string | nul
   );
 }
 
-export function FactsRail({ summary }: { summary: CardSummary }) {
+export function FactsRail({ summary, image }: { summary: CardSummary; image?: string | null }) {
   const o = summary.order;
   const d = summary.delivery;
   const eastern = timelineIsEastern(d.timeline);
@@ -181,6 +182,25 @@ export function FactsRail({ summary }: { summary: CardSummary }) {
 
   return (
     <div>
+      {/* What was bought: the listing photo and the title, once. */}
+      {(image || o.lines.length > 0) && (
+        <div className="mb-3 flex items-center gap-3 border-b border-rule pb-3">
+          {image ? (
+            // eslint-disable-next-line @next/next/no-img-element -- a small listing photo from Amazon's own CDN
+            <img src={image} alt="" loading="lazy" className="size-[64px] shrink-0 rounded-lg border border-rule bg-surface object-contain" />
+          ) : (
+            <div className="flex size-[64px] shrink-0 items-center justify-center rounded-lg border border-rule bg-surface-tint text-[10.5px] text-ink-4">no photo</div>
+          )}
+          <div className="min-w-0">
+            <p className="line-clamp-3 text-[13.5px] font-medium leading-snug text-ink">{o.lines.length ? o.lines.map((l) => ((l.qty ?? 1) > 1 || o.lines.length > 1 ? `${l.qty ?? "?"} × ${l.title}` : l.title)).join(" · ") : "Product not known"}</p>
+            <div className="mt-1 flex items-center gap-2 text-[12.5px] text-ink-2">
+              {money(o.total) && <span className="tabular font-semibold text-ink">{money(o.total)}</span>}
+              <TypeTag type={o.productType} />
+            </div>
+          </div>
+        </div>
+      )}
+
       <BlockLabel>Order and delivery</BlockLabel>
 
       <div className="mt-2 flex items-start gap-2">
@@ -256,8 +276,14 @@ export function FactsRail({ summary }: { summary: CardSummary }) {
       </dl>
 
       {d.timeline.length > 0 && (
-        <div className="mt-2.5 border-t border-rule pt-3">
-          <ol>
+        // The two verdicts above already say what the scans mean; the scans
+        // themselves are one click away — open at once only while the parcel is still moving.
+        <details open={!delivered} className="group mt-2.5 border-t border-rule pt-2">
+          <summary className="flex cursor-pointer select-none list-none items-center justify-between gap-2 py-1 text-[12.5px] font-medium text-ink-2 hover:text-ink [&::-webkit-details-marker]:hidden">
+            <span>Carrier scans · {d.timeline.length}</span>
+            <ChevronDown size={14} className="shrink-0 text-ink-3 transition-transform group-open:rotate-180" />
+          </summary>
+          <ol className="mt-1.5">
             {d.timeline.map((step, i) => {
               const last = i === d.timeline.length - 1;
               const done = step.kind === "delivered";
@@ -281,7 +307,7 @@ export function FactsRail({ summary }: { summary: CardSummary }) {
             })}
           </ol>
           <p className="mt-1.5 text-[11px] text-ink-4">{eastern ? "Scan times in Eastern time." : "Scan times as the carrier prints them, local to each scan."}</p>
-        </div>
+        </details>
       )}
     </div>
   );

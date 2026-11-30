@@ -513,6 +513,7 @@ class RunnerTest(unittest.TestCase):
         claim = dict(TASK, status='CLAIMED', payloadJson=json.dumps(TASK['payload']), claimToken='fixture-token')
         report = dict(outcome='FAILED', result={'phase': 'fill'}, error='fixture')
         with patch.object(runner, 'hub', side_effect=[[TASK], claim, {'ok': True}]) as hub, \
+             patch.object(runner, 'screen_free', return_value=True), \
              patch.object(sender, 'execute', return_value=report) as execute:
             self.assertEqual(runner.run('live'), 'FAILED')
             execute.assert_called_once()
@@ -520,6 +521,23 @@ class RunnerTest(unittest.TestCase):
                          ['cs_tasks_list', 'cs_task_claim', 'cs_task_complete'])
         self.assertEqual(hub.call_args.kwargs['claim_token'], 'fixture-token')
         self.assertNotIn('claimToken', json.loads((sender.STATE / 'sample-task.json').read_text()))
+
+    def test_busy_screen_is_asked_before_the_claim_and_costs_the_task_nothing(self):
+        with patch.object(runner, 'hub', side_effect=[[TASK]]) as hub, \
+             patch.object(runner, 'screen_free', return_value=False), \
+             patch.object(sender, 'execute') as execute:
+            self.assertEqual(runner.run('live'), 'screen_busy')
+            execute.assert_not_called()
+        # Only the list call reached the hub: no claim, no report, no attempt counted.
+        self.assertEqual([call.args[0] for call in hub.call_args_list], ['cs_tasks_list'])
+        self.assertFalse((sender.STATE / 'sample-task.json').exists())
+
+    def test_screen_is_free_only_without_a_lease_and_with_rdp_down(self):
+        cases = [(None, None, True), ({'owner': 'someone'}, None, False), (None, 'vpsq-1', False), (None, '', False)]
+        for held, transport, expected in cases:
+            with patch.object(sender.lease, 'locked'), patch.object(sender.lease, 'read', return_value=held), \
+                 patch.object(runner.worker, 'transport_owner', return_value=transport):
+                self.assertIs(runner.screen_free(), expected)
 
     def test_recovery_after_click_intent_reports_unknown_and_does_not_claim(self):
         with sender.journal(TASK['id']) as (path, state):

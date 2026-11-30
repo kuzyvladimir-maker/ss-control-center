@@ -6,7 +6,7 @@ import ExecutionPanel from "./ExecutionPanel";
 import MailInboxPanel from "./MailInboxPanel";
 import DecisionCard from "./DecisionCard";
 import MessageDetail from "./MessageDetail";
-import OpenCasesPanel, { type QueueFilter } from "./OpenCasesPanel";
+import OpenCasesPanel, { type CaseNav, type QueueFilter } from "./OpenCasesPanel";
 import ScreenQueuePanel from "./ScreenQueuePanel";
 import { openCaseInUrl, useSelectedCaseId } from "./case-navigation";
 
@@ -42,12 +42,12 @@ export default function MessagesTab({
    * stays one click away for the rare look-up. Drawn by the queue in place of
    * the case's own card.
    */
-  const renderCase = (id: string) => {
+  const renderCase = (id: string, nav: CaseNav) => {
     const showRecord = recordFor === id;
     return (
       <div id="active-case-detail" className="space-y-2">
         {/* A decision changes whose move it is: the queue is read again at once. */}
-        <DecisionCard messageId={id} onClose={handleCloseCase} onDecided={() => window.dispatchEvent(new Event("cs-mail-refresh"))} />
+        <DecisionCard messageId={id} onClose={handleCloseCase} onDecided={() => window.dispatchEvent(new Event("cs-mail-refresh"))} next={nav.next} onToList={nav.toList} />
         <div className="rounded-xl border border-rule bg-surface">
           <button
             type="button"
@@ -79,16 +79,22 @@ export default function MessagesTab({
         selectedCaseId={caseId}
         onOpenCase={handleOpenCase}
         renderCase={renderCase}
+        onCloseCase={handleCloseCase}
       />
 
-      {/* 2. Compact Seller Central cross-check line right below open cases */}
-      <ScreenQueuePanel />
+      {/* An open case has the screen to itself; the rest belongs to the list view. */}
+      {!caseId && (
+        <>
+          {/* 2. Compact Seller Central cross-check line right below open cases */}
+          <ScreenQueuePanel />
 
-      {/* 3. Mail history archive (rows with messageId open the case too) */}
-      <MailInboxPanel period={period} onOpenCase={handleOpenCase} />
+          {/* 3. Mail history archive (rows with messageId open the case too) */}
+          <MailInboxPanel period={period} onOpenCase={handleOpenCase} />
 
-      {/* 4. Preserved reply execution journal */}
-      <ExecutionPanel />
+          {/* 4. Preserved reply execution journal */}
+          <ExecutionPanel />
+        </>
+      )}
     </div>
   );
 }

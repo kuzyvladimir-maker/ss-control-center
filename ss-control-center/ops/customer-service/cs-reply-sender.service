@@ -1,0 +1,16 @@
+# Sends the buyer replies the owner approved for automatic sending — one reply per run.
+# The mode file (/root/.openclaw/workspace/.state/cs-reply-uia/mode: off | dry-run | live)
+# is the switch on this side; the hub's Auto-send switch is the owner's switch.
+[Unit]
+Description=Send owner-approved Seller Central replies (one per run, Salutem VPS)
+After=network-online.target tailscaled.service
+[Service]
+Type=oneshot
+WorkingDirectory=/root/.openclaw/workspace/scripts
+ExecStart=/usr/bin/python3 /root/.openclaw/workspace/scripts/cs_reply_uia_runner.py
+# One reply takes 3-6 minutes; a stop signal makes the sender clean up and report.
+TimeoutStartSec=15min
+UMask=0077
+Restart=no
+StandardOutput=append:/var/log/cs-reply-sender.log
+StandardError=append:/var/log/cs-reply-sender.log

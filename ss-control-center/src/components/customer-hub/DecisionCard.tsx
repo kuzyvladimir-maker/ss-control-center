@@ -15,7 +15,7 @@
  * himself ("I'll send it myself").
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Ban, Check, ChevronDown, Copy, Info, Loader2, RefreshCw, Send, TriangleAlert, X } from "lucide-react";
+import { Ban, Check, ChevronDown, ChevronRight, Copy, Info, Loader2, RefreshCw, Send, TriangleAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CardSummary } from "@/lib/customer-hub/card-summary";
 import AutoSendSwitch, { useAutoSend, type AutoSendState } from "./AutoSendSwitch";
@@ -89,6 +89,8 @@ interface CardResponse {
   summary?: CardSummary | null;
   /** False = the facts were collected again after this card was written. */
   factsMatchCard?: boolean | null;
+  /** The listing's main photo. */
+  productImage?: string | null;
   /** The buyer wrote again after this message: this card and its reply are out of date. */
   newerMessage?: { id: string; receivedAt: string; count: number } | null;
   canDecide: boolean;
@@ -165,7 +167,21 @@ function refundLine(o: { key: string; percent?: number; partialAmount?: number |
   return `I authorize this offer: ${part} if the buyer keeps the order, or a full refund${usd(o.fullAmount) ? ` (${usd(o.fullAmount)})` : ""} on return`;
 }
 
-export default function DecisionCard({ messageId, onDecided, onClose }: { messageId: string; onDecided?: () => void; onClose?: () => void }) {
+export default function DecisionCard({
+  messageId,
+  onDecided,
+  onClose,
+  next,
+  onToList,
+}: {
+  messageId: string;
+  onDecided?: () => void;
+  onClose?: () => void;
+  /** The next case that needs the owner — "Next" in the bar leads there. Null = none is left. */
+  next?: { label: string; go: () => void } | null;
+  /** Back to the list of cases (offered when nothing is left to decide). */
+  onToList?: () => void;
+}) {
   const [data, setData] = useState<CardResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -381,7 +397,7 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const nextLines = chosen ? chosen.nextRu : decision?.next || [];
   const notSaid = chosen ? chosen.notSaidRu : decision?.notSaid || [];
   const reasons = decision?.reasons || [];
-  const shownReasons = allReasons ? reasons : reasons.slice(0, 3);
+  const shownReasons = allReasons ? reasons : reasons.slice(0, 5);
   const warnings = (s ? s.warnings : p?.alertRu ? [{ tone: "danger" as const, text: p.alertRu }] : []).filter((w) => w.text);
   // What the chosen decision itself needs the owner to know (a frozen order and a return, for one).
   const caveats = chosen ? chosen.warningsRu : p?.mainWarningsRu || [];
@@ -396,6 +412,16 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const dueTone = due.overdue ? "bg-danger-tint text-destructive" : due.soon ? "bg-warn-tint text-warn-strong" : "bg-surface-tint text-ink";
   const stateDot = outdated ? "bg-danger" : rebuilding ? "bg-warn" : waiting ? (due.overdue ? "bg-danger" : "bg-green") : approved && sending.tone === "bad" ? "bg-danger" : approved && sending.tone === "wait" ? "bg-warn" : answered || approved ? "bg-green" : "bg-ink-4";
   const canSwitch = Boolean(data.canDecide && data.actionable && !rebuilding && variants.length > 0);
+  // Decided: the way on is in the same bar. The owner's own paste comes first when the reply is his to send.
+  const nextButton = next ? (
+    <button type="button" onClick={next.go} className={sendMode === "manual" && approved && !answered ? BTN_SECOND : BTN_PRIMARY}>
+      Next: {next.label} <ChevronRight size={16} />
+    </button>
+  ) : onToList ? (
+    <button type="button" onClick={onToList} className={BTN_SECOND}>
+      Nothing else to decide — all cases
+    </button>
+  ) : null;
   const pick = (key: string | null) => {
     const v = variants.find((x) => x.key === key) || null;
     setVariantKey(v ? v.key : null);
@@ -431,11 +457,11 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="text-[21px] font-semibold leading-tight tracking-tight text-ink">{buyerName}</span>
               <span className="font-mono text-[12.5px] text-ink-2">{orderId || "no order ID"}</span>
-              {total && <span className="tabular text-[14px] font-semibold text-ink">{total}</span>}
-              <TypeTag type={s?.order.productType ?? null} />
+              {total && !hasFacts && <span className="tabular text-[14px] font-semibold text-ink">{total}</span>}
+              {!hasFacts && <TypeTag type={s?.order.productType ?? null} />}
               {s?.buyer.viaAmazonSupport && <span className="inline-flex h-[20px] items-center rounded bg-warn-tint px-1.5 text-[11.5px] font-semibold text-warn-strong">Amazon Customer Service request</span>}
             </div>
-            {product && <p className="mt-1 line-clamp-1 text-[13.5px] leading-snug text-ink-2">{product}</p>}
+            {product && !hasFacts && <p className="mt-1 line-clamp-1 text-[13.5px] leading-snug text-ink-2">{product}</p>}
           </div>
 
           {!answered ? (
@@ -493,7 +519,7 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
       {/* ── The case in blocks: each on its own tone ──────────────── */}
       {(p || hasFacts) && (
         <div className={cn("space-y-3 border-t border-rule bg-bg p-3 sm:p-4", rebuilding && "opacity-60")}>
-          <div className={cn("space-y-3", s && hasFacts && "lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,400px)] lg:gap-3 lg:space-y-0 xl:grid-cols-[minmax(0,1fr)_minmax(0,430px)]")}>
+          <div className={cn("space-y-3", s && hasFacts && "lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,400px)] lg:grid-rows-[auto_1fr] lg:items-start lg:gap-3 lg:space-y-0 xl:grid-cols-[minmax(0,1fr)_minmax(0,430px)]")}>
             {p && (
               <Panel className="lg:col-start-1 lg:row-start-1">
                 <BuyerBlock summary={s} gist={p.clientRu || null} original={p.clientOriginal || null} history={p.historyRu || null} />
@@ -502,7 +528,7 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
 
             {s && hasFacts && (
               <Panel className="lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:self-start">
-                <FactsRail summary={s} />
+                <FactsRail summary={s} image={data.productImage ?? null} />
               </Panel>
             )}
 
@@ -591,7 +617,19 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
 
             {/* ── Why, and what the reply leaves out: one row under both columns ── */}
             {showDecision && structured && (reasons.length > 0 || notSaid.length > 0 || notes.length > 0) && (
-              <Panel className={cn("grid gap-x-10 gap-y-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]", s && hasFacts && "lg:col-span-2 lg:row-start-3")}>
+              <details className={cn("group rounded-xl border border-rule bg-surface", s && hasFacts && "lg:col-span-2 lg:row-start-3")}>
+                <summary className="flex cursor-pointer select-none list-none items-center justify-between gap-3 px-4 py-2.5 text-[13px] font-medium text-ink-2 hover:bg-surface-tint [&::-webkit-details-marker]:hidden">
+                  <span>
+                    Why this decision
+                    <span className="font-normal text-ink-3">
+                      {" · "}
+                      {reasons.length} fact{reasons.length === 1 ? "" : "s"}
+                      {notSaid.length > 0 ? " · what the reply leaves out" : ""}
+                    </span>
+                  </span>
+                  <ChevronDown size={15} className="shrink-0 text-ink-3 transition-transform group-open:rotate-180" />
+                </summary>
+                <div className="grid gap-x-10 gap-y-3 border-t border-rule px-4 py-3.5 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
                     {reasons.length > 0 && (
                       <div>
                         <BlockLabel>Why</BlockLabel>
@@ -603,9 +641,9 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
                             </li>
                           ))}
                         </ul>
-                        {reasons.length > 3 && (
+                        {reasons.length > 5 && (
                           <button type="button" onClick={() => setAllReasons((v) => !v)} className="mt-1.5 pl-[14px] text-[12.5px] font-medium text-green underline decoration-green/30 underline-offset-4 hover:decoration-green">
-                            {allReasons ? "Show fewer" : `Show ${reasons.length - 3} more`}
+                            {allReasons ? "Show fewer" : `Show ${reasons.length - 5} more`}
                           </button>
                         )}
                       </div>
@@ -637,7 +675,8 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
                         )}
                       </div>
                     )}
-              </Panel>
+                </div>
+              </details>
             )}
           </div>
 
@@ -654,12 +693,21 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
       )}
 
       {/* ── The decision, always in reach ─────────────────────────── */}
-      {(error || notice || (card && !info && !answered && !outdated)) && (
+      {(error || notice || (card && !info && !outdated)) && (
         <div className={cn(PAD, "sticky bottom-0 z-10 space-y-2.5 border-t border-rule-strong bg-surface/95 py-3 shadow-[0_-4px_14px_rgba(21,32,27,0.05)] backdrop-blur")}>
           {error && <div role="alert" className="rounded-lg bg-danger-tint px-3 py-2 text-[13.5px] text-destructive">{error}</div>}
           {autoSend.error && <div role="alert" className="rounded-lg bg-danger-tint px-3 py-2 text-[13.5px] text-destructive">Auto-send switch: {autoSend.error}</div>}
           {notice && <div className="rounded-lg bg-green-soft px-3 py-2 text-[13.5px] text-green-ink">{notice}</div>}
 
+          {card && !info && answered && !outdated && (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-2.5 text-[14.5px] font-semibold text-ink">
+                <Check size={17} strokeWidth={2.5} className="shrink-0 text-green" />
+                Reply sent{data.message.responseSentAt ? ` · ${formatEt(data.message.responseSentAt)} ET` : ""} — this case is closed
+              </div>
+              {nextButton}
+            </div>
+          )}
           {card && !info && !answered && !outdated && (
             <>
               {approved ? (
@@ -708,8 +756,7 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
                         {copied ? <Check size={15} /> : <Copy size={15} />} {copied ? "Copied" : "Copy reply"}
                       </button>
                     )}
-                    {data.canDecide && <span className="hidden h-6 w-px bg-rule lg:block" />}
-                    {data.canDecide && <AutoSendSwitch compact state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />}
+                    {nextButton}
                   </div>
                 </div>
               ) : rebuilding ? (
