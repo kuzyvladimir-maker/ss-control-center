@@ -169,7 +169,7 @@ export function PatternsBlock({ data, onOpen }: { data: HubDashboardData; onOpen
             <ul className="px-2 pb-2">
               {shipping.rows.map((r) => (
                 <li key={r.service}>
-                  <button type="button" onClick={() => onOpen({ ...range, type: "problem", services: r.services })} className={cn(ROW, "grid grid-cols-[minmax(0,52%)_minmax(0,1fr)_auto] items-center gap-2.5 py-1")}>
+                  <button type="button" onClick={() => onOpen({ ...range, type: "delivery", messageIds: r.messageIds, focusLabel: r.service })} className={cn(ROW, "grid grid-cols-[minmax(0,52%)_minmax(0,1fr)_auto] items-center gap-2.5 py-1")}>
                     <span className="truncate text-[12.5px] text-ink">{r.service}</span>
                     <span aria-hidden className="block h-2">
                       <span className="block h-full min-w-[3px] rounded-r-[3px] bg-green-mid" style={{ width: `${(r.count / shipMax) * 100}%` }} />

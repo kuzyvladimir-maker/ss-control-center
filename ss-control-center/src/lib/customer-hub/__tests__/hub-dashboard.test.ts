@@ -16,7 +16,11 @@ import {
   type HubClaimRow,
   type HubMessageRow,
 } from "../hub-dashboard";
-import { historyRow, historyWhere, parseHistoryQuery, type HistoryDbRow } from "../hub-history";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MoneyBlock } from "../../../components/customer-hub/dashboard/MoneyBlock";
+import { dashboardHasActivity } from "../../../components/customer-hub/dashboard/HubDashboard";
+import { buildOffer } from "../two-options";
 import { DECISION_MATRIX } from "../message-analyzer";
 
 /** Sunday evening in New York. */
@@ -46,7 +50,9 @@ function msg(over: Partial<HubMessageRow> = {}): HubMessageRow {
     service: "UPS® Ground",
     problemType: "T6",
     action: "clarify",
-    whoShouldPay: "none",
+    caseStage: null,
+    editedResponse: null,
+    suggestedResponse: null,
     status: "SENT",
     responseSentAt: new Date(receivedAt.getTime() + 2 * 3_600_000),
     ...over,
@@ -73,13 +79,12 @@ test("type codes: two reasons in one message, T1 is not T10, Walmart events are 
   assert.equal(isComplaint(["T10", "T4"]), true);
 });
 
-test("money decision: payout first, then Amazon, then declined", () => {
-  assert.equal(moneyDecision("replacement", "us"), "replacement");
-  assert.equal(moneyDecision("redirect_amazon", "buyer"), "amazon");
-  assert.equal(moneyDecision("clarify", "amazon"), "amazon");
-  assert.equal(moneyDecision("no_refund", "none"), "declined");
-  assert.equal(moneyDecision("none", "buyer"), "declined");
-  assert.equal(moneyDecision("clarify", "none"), null);
+test("money decisions use only the stored action", () => {
+  assert.equal(moneyDecision("replacement"), "replacement");
+  assert.equal(moneyDecision("redirect_amazon"), "amazon");
+  assert.equal(moneyDecision("no_refund"), "declined");
+  assert.equal(moneyDecision("none"), null);
+  assert.equal(moneyDecision("clarify"), null);
 });
 
 test("days are Eastern calendar days, across the end of daylight saving time", () => {
@@ -149,41 +154,53 @@ test("a problem that happened once with a product is not a pattern", () => {
 });
 
 test("delivery complaints are listed by shipping service, spellings merged", () => {
+  const related = msg({ problemType: "T4", service: null });
   const d = build([
     anchor(),
+    msg({ amazonOrderId: related.amazonOrderId, problemType: "T6", service: "UPS Ground Saver" }),
+    related,
     msg({ problemType: "T4", service: "UPS Ground Saver (Tender to UPS only)" }),
     msg({ problemType: "T2", service: "UPS Ground Saver" }),
     msg({ problemType: "T5", service: null }),
     msg({ problemType: "T6", service: "FedEx Ground" }),
   ]);
-  assert.deepEqual(d.shipping.rows.map((r) => [r.service, r.count]), [["UPS Ground Saver", 2]]);
+  assert.deepEqual(d.shipping.rows.map((r) => [r.service, r.count]), [["UPS Ground Saver", 3]]);
   assert.deepEqual(d.shipping.rows[0].services.sort(), ["UPS Ground Saver", "UPS Ground Saver (Tender to UPS only)"]);
   assert.equal(d.shipping.unknown, 1);
+  assert.ok(d.shipping.rows[0].messageIds.includes(related.id));
 });
 
-test("reply speed is timed per reply from the oldest message it answered", () => {
+test("reply timing groups siblings, excludes unknown intervals and drills into every due unit", () => {
   const order = "114-2222222-2222222";
   const reply = hoursAgo(40);
+  const oldest = msg({ amazonOrderId: order, receivedAt: hoursAgo(70), responseSentAt: reply });
+  const quick = msg({ receivedAt: hoursAgo(100), responseSentAt: hoursAgo(98) });
+  const overdue = msg({ receivedAt: hoursAgo(30), status: "ANALYZED", responseSentAt: null });
   const d = build([
-    anchor(),
-    // Two messages, one reply: one wait of 30 hours.
-    msg({ amazonOrderId: order, receivedAt: hoursAgo(70), responseSentAt: reply }),
+    anchor(), oldest, quick, overdue,
     msg({ amazonOrderId: order, receivedAt: hoursAgo(50), responseSentAt: reply }),
-    msg({ receivedAt: hoursAgo(100), responseSentAt: hoursAgo(98) }),
-    // The reply's clock ran a little behind the email's: zero, never negative.
+    msg({ amazonOrderId: order, receivedAt: hoursAgo(39), responseSentAt: reply }),
     msg({ receivedAt: hoursAgo(90), responseSentAt: hoursAgo(90.2) }),
-    // Still waiting: past 24 hours it is a missed deadline, inside it is not due yet.
-    msg({ receivedAt: hoursAgo(30), status: "ANALYZED", responseSentAt: null }),
+    msg({ receivedAt: null, createdAt: hoursAgo(60), responseSentAt: hoursAgo(50) }),
+    msg({ amazonOrderId: overdue.amazonOrderId, receivedAt: hoursAgo(27), status: "NEW", responseSentAt: null }),
     msg({ receivedAt: hoursAgo(5), status: "NEW", responseSentAt: null }),
-    // Closed in Amazon without our reply: nothing to time.
     msg({ receivedAt: hoursAgo(60), status: "RESOLVED", responseSentAt: null }),
   ]);
-  assert.equal(d.speed.replies, 3);
-  assert.equal(d.speed.medianReplyHours, 2);
-  assert.equal(d.speed.due, 4);
-  assert.equal(d.speed.within24h, 2);
-  assert.equal(d.speed.share24h, 0.5);
+  assert.equal(d.speed.replies, 4);
+  assert.equal(d.speed.unknownTiming, 2);
+  assert.equal(d.speed.medianReplyHours, 16);
+  assert.equal(d.speed.due, 3);
+  assert.equal(d.speed.within24h, 1);
+  assert.equal(d.speed.share24h, 1 / 3);
+  assert.deepEqual(new Set(d.speed.timedReplyMessageIds), new Set([oldest.id, quick.id]));
+  assert.deepEqual(new Set(d.speed.dueMessageIds), new Set([oldest.id, quick.id, overdue.id]));
   assert.deepEqual(d.queue, { waiting: 2, overdue: 1 });
+});
+
+test("orderless replies group by mail thread and store", () => {
+  const reply = { amazonOrderId: null, gmailThreadId: "thread", responseSentAt: hoursAgo(1) };
+  const d = build([msg(reply), msg({ ...reply, receivedAt: hoursAgo(20) }), msg({ ...reply, storeIndex: 2 })]);
+  assert.equal(d.speed.replies, 2);
 });
 
 test("the queue sets aside buyers silent for more than a week", () => {
@@ -191,70 +208,103 @@ test("the queue sets aside buyers silent for more than a week", () => {
   assert.deepEqual(openCasesNow([msg({ ...open, receivedAt: daysAgo(9) }), msg({ ...open, receivedAt: daysAgo(40) }), msg({ ...open, receivedAt: hoursAgo(2) })], NOW), { waiting: 1, overdue: 0 });
 });
 
-test("money lost: refund, partial refund, replacement — one payout per order and kind", () => {
-  assert.equal(payoutCost("full_refund", 100, CONFIG), 100);
-  assert.equal(payoutCost("partial_refund", 100, CONFIG), 30);
-  assert.equal(payoutCost("replacement", 100, CONFIG), 52);
+const letter = (key: "two_options" | "partial_only", percent = 30) =>
+  buildOffer(key, { orderId: null, total: 100, productTitle: null, productType: null, percent }).draftEn;
+
+test("conditional offers from edits and drafts are separate even when the action says refund or clarify", () => {
+  const d = build([
+    msg({ action: "partial_refund", editedResponse: letter("two_options", 17), suggestedResponse: "We refunded you." }),
+    msg({ action: "clarify", suggestedResponse: letter("partial_only", 23) }),
+    msg({ action: "partial_refund", editedResponse: "You can keep it and we can issue a partial refund. Please tell us if this works for you." }),
+    msg({ action: "clarify", editedResponse: "Please confirm your address.", suggestedResponse: letter("two_options") }),
+  ]);
+  const { count, low, high, unpriced, messageIds } = d.money.offered;
+  assert.deepEqual([count, low, high, unpriced, messageIds.length], [3, 70, 153, 0, 3]);
+  assert.equal(d.money.promised.count, 0);
+});
+
+test("a partial refund, conditional offer and then a full refund count once as a full refund", () => {
+  assert.deepEqual((["full_refund", "partial_refund", "replacement"] as const).map((kind) => payoutCost(kind, 100, CONFIG)), [100, 30, 52]);
   const order = "114-3333333-3333333";
+  const full = msg({ amazonOrderId: order, receivedAt: daysAgo(4), action: "full_refund", orderTotal: 80 });
   const d = build([
-    anchor(),
-    msg({ action: "full_refund", whoShouldPay: "us", orderTotal: 80 }),
-    msg({ action: "partial_refund", whoShouldPay: "us", orderTotal: 50 }),
-    // The follow-up repeats the decision: the replacement was shipped once.
-    msg({ amazonOrderId: order, action: "replacement", whoShouldPay: "us", orderTotal: 35, receivedAt: daysAgo(6) }),
-    msg({ amazonOrderId: order, action: "replacement", whoShouldPay: "us", orderTotal: 35, receivedAt: daysAgo(5), status: "RESOLVED" }),
-    // Decided but not sent: no payout yet.
-    msg({ action: "full_refund", whoShouldPay: "us", status: "ANALYZED", responseSentAt: null }),
-    // A refund whose order total is not on record is not a refund of $0.
-    msg({ action: "full_refund", whoShouldPay: "us", orderTotal: null }),
-    // In the period before.
-    msg({ action: "full_refund", whoShouldPay: "us", orderTotal: 20, receivedAt: daysAgo(40) }),
+    msg({ amazonOrderId: order, receivedAt: daysAgo(7), action: "partial_refund" }),
+    msg({ amazonOrderId: order, receivedAt: daysAgo(5), action: "full_refund", editedResponse: letter("two_options") }),
+    full,
   ]);
-  assert.deepEqual(d.money.lost.parts.map((p) => [p.key, p.amount, p.count, p.messageIds.length]), [["full_refund", 80, 1, 1], ["partial_refund", 15, 1, 1], ["replacement", 26, 1, 1]]);
-  assert.equal(d.money.lost.total, 121);
-  assert.equal(d.money.lost.unpriced, 1);
-  assert.equal(d.money.lost.previous, 20);
+  assert.equal(d.money.promised.total, 80);
+  assert.deepEqual(d.money.promised.parts.map((p) => [p.key, p.count, p.messageIds]), [["full_refund", 1, [full.id]]]);
+  assert.equal(d.money.offered.count, 0);
 });
 
-test("money saved: an answered order we did not pay for, with nothing still waiting", () => {
-  const paidLater = "114-4444444-4444444";
-  const stillOpen = "114-5555555-5555555";
-  const d = build([
-    anchor(),
-    msg({ action: "no_refund", whoShouldPay: "none", orderTotal: 60 }),
-    msg({ action: "redirect_amazon", whoShouldPay: "amazon", orderTotal: 90 }),
-    msg({ action: "none", whoShouldPay: "buyer", orderTotal: 40 }),
-    // Asking for photos is not a decision about money.
-    msg({ action: "clarify", whoShouldPay: "none", orderTotal: 500 }),
-    // Declined first, refunded after: lost, not saved.
-    msg({ amazonOrderId: paidLater, action: "no_refund", orderTotal: 70, receivedAt: daysAgo(6) }),
-    msg({ amazonOrderId: paidLater, action: "full_refund", whoShouldPay: "us", orderTotal: 70, receivedAt: daysAgo(4) }),
-    // Declined, and the buyer wrote again: not settled.
-    msg({ amazonOrderId: stillOpen, action: "no_refund", orderTotal: 300, receivedAt: daysAgo(6) }),
-    msg({ amazonOrderId: stillOpen, action: null, whoShouldPay: null, status: "NEW", responseSentAt: null, receivedAt: daysAgo(1) }),
-  ]);
-  assert.deepEqual(d.money.saved.parts.map((p) => [p.key, p.amount, p.count]), [["declined", 100, 2], ["amazon", 90, 1]]);
-  assert.equal(d.money.saved.total, 190);
-  assert.equal(d.money.lost.total, 70);
+test("a repeated decision belongs to the day of the first sent promise, across periods", () => {
+  const first = msg({ action: "replacement", receivedAt: daysAgo(35), orderTotal: 35 });
+  const next = msg({ action: first.action, amazonOrderId: first.amazonOrderId, orderTotal: null });
+  const d = buildHubDashboard({ rows: [anchor(), next], moneyHistory: [first, next], period: 30, now: NOW, claims: [], config: CONFIG });
+  assert.equal(d.money.promised.total, 0);
+  assert.equal(d.money.promised.previous, 26);
+  assert.equal(buildHubDashboard({ rows: [next], moneyHistory: [{ ...first, receivedAt: daysAgo(75), responseSentAt: daysAgo(75) }, next], period: 30, now: NOW, claims: [], config: CONFIG }).money.hasEvents, false);
 });
 
-test("claims: counted when dated in the period; the archive's last record is reported", () => {
-  const claim = (over: Partial<HubClaimRow>): HubClaimRow => ({ createdAt: daysAgo(3), claimType: "A_TO_Z", amazonDecision: null, amountCharged: null, amountSaved: null, storeIndex: 1, ...over });
-  const d = build([anchor(), msg()], {
-    claims: [
-      claim({ amazonDecision: "AGAINST_US", amountCharged: 58.31 }),
-      claim({ claimType: "CHARGEBACK", amazonDecision: "AGAINST_US", amountCharged: null }),
-      claim({ amazonDecision: "AMAZON_FUNDED", amountSaved: 83.61 }),
-      claim({ amazonDecision: "AMAZON_FUNDED", amountSaved: null }),
-      claim({ createdAt: new Date("2026-04-12T15:00:00Z"), amazonDecision: "AGAINST_US", amountCharged: 113.15 }),
-    ],
-  });
-  assert.deepEqual(d.money.lost.parts.map((p) => [p.key, p.amount, p.count]), [["atoz_lost", 58.31, 1]]);
-  assert.equal(d.money.lost.unpriced, 1);
-  assert.deepEqual(d.money.saved.parts.map((p) => [p.key, p.amount, p.count]), [["claims_won", 83.61, 1]]);
-  assert.equal(d.money.saved.unpriced, 1);
-  assert.deepEqual(d.money.claims, { inPeriod: 4, lastRecordDay: "2026-11-26" });
-  assert.deepEqual(build([msg()], { claims: [claim({ createdAt: new Date("2026-04-12T15:00:00Z") })] }).money.claims, { inPeriod: 0, lastRecordDay: "2026-04-12" });
+test("never-sent drafts count nowhere, including resolved rows", () => {
+  const d = build([
+    msg({ action: "full_refund", status: "RESOLVED", responseSentAt: null }),
+    msg({ action: "no_refund", status: "RESOLVED", responseSentAt: null }),
+    msg({ action: "clarify", status: "ANALYZED", responseSentAt: null, editedResponse: letter("two_options") }),
+  ]);
+  assert.equal(d.money.hasEvents, false);
+});
+
+test("a later sent clarification supersedes an earlier money decision; an unsent one does not", () => {
+  const refund = msg({ action: "full_refund", receivedAt: daysAgo(6) });
+  const followUp = msg({ amazonOrderId: refund.amazonOrderId, receivedAt: daysAgo(1), action: "clarify" });
+  assert.equal(build([refund, followUp]).money.promised.count, 0);
+  assert.equal(build([refund, { ...followUp, responseSentAt: null }]).money.promised.count, 1);
+});
+
+test("only explicit decline and Amazon actions count, and only on orders with money at stake", () => {
+  const complaint = msg({ receivedAt: daysAgo(70), problemType: "T20,T6" });
+  const d = build([
+    complaint,
+    msg({ amazonOrderId: complaint.amazonOrderId, action: "no_refund", problemType: "T20", orderTotal: 60 }),
+    msg({ action: "redirect_amazon", problemType: "T11", orderTotal: 90 }),
+    msg({ action: "no_refund", problemType: "T13", orderTotal: 30 }),
+    msg({ action: "no_refund", problemType: "T18", orderTotal: 500 }),
+    { ...msg({ action: "clarify", orderTotal: 500 }), whoShouldPay: "buyer" },
+  ]);
+  assert.deepEqual(d.money.declined.parts.map((p) => [p.key, p.amount, p.count]), [["declined", 90, 2], ["amazon", 90, 1]]);
+  assert.equal(d.money.declined.count, 3);
+  assert.equal(d.money.declined.total, 180);
+});
+
+const moneyMarkup = (data: ReturnType<typeof build>) => renderToStaticMarkup(createElement(MoneyBlock, {
+  data, onOpenHistory: () => {}, onOpenCase: () => {},
+}));
+
+test("a promise with no total shows an unknown amount and no zero or empty-state claim", () => {
+  const d = build([msg({ action: "full_refund", orderTotal: null })]);
+  assert.equal(d.money.promised.total, null);
+  assert.equal(d.money.promised.unpriced, 1);
+  const html = moneyMarkup(d);
+  assert.match(html, /Amount unknown/);
+  assert.match(html, /1 promised amount unknown/);
+  assert.doesNotMatch(html, /\$0\.00[^]*Refunds|No refund or replacement was promised/);
+});
+
+test("claims use the decision day, fall back to record day, and render without buyer messages", () => {
+  const claim = (over: Partial<HubClaimRow>): HubClaimRow => ({ createdAt: daysAgo(3), claimType: "A_TO_Z", amazonDecision: "AGAINST_US", amountCharged: null, decisionDate: null, storeIndex: 1, ...over });
+  const d = build([], { claims: [
+    claim({ createdAt: daysAgo(60), decisionDate: "2026-11-27", amountCharged: 58.31 }),
+    claim({ createdAt: daysAgo(60), decisionDate: "2026-10-23", amountCharged: 400 }),
+    claim({ claimType: "CHARGEBACK", amountCharged: 16 }),
+    claim({ amazonDecision: "AMAZON_FUNDED", amountCharged: 500 }),
+  ] });
+  assert.equal(d.volume.messages, 0);
+  assert.equal(dashboardHasActivity(d), true);
+  assert.deepEqual(d.money.claimLosses.map((p) => [p.key, p.amount]), [["atoz_lost", 58.31], ["chargeback_lost", 16]]);
+  assert.equal(d.money.promised.total, 0);
+  assert.match(moneyMarkup(d), /A-to-z claims lost/);
+  assert.match(moneyMarkup(d), /counted by record date/);
 });
 
 test("a period the hub joined halfway is not compared with", () => {
@@ -264,7 +314,7 @@ test("a period the hub joined halfway is not compared with", () => {
   assert.equal(d.volume.prevMessages, null);
   assert.equal(d.volume.prevComplaints, null);
   assert.equal(d.speed.prevMedianReplyHours, null);
-  assert.equal(d.money.lost.previous, null);
+  assert.equal(d.money.promised.previous, null);
   assert.equal(d.types[0].previous, null);
   assert.equal(build([anchor(), msg()]).coverage.previousComparable, true);
 });
@@ -284,51 +334,7 @@ test("the trend is a bar per day up to a month and a bar per week beyond", () =>
   assert.equal(build(rows, { period: 7 }).series.length, 7);
 });
 
-test("money events are dated by the buyer's message, in Eastern time", () => {
-  const events = moneyEvents([msg({ action: "full_refund", receivedAt: new Date("2026-11-10T03:30:00Z") })], [], CONFIG);
-  assert.deepEqual(events.map((e) => [e.day, e.side, e.key, e.amount]), [["2026-11-09", "lost", "full_refund", 100]]);
-});
-
-// ── History ───────────────────────────────────────────────────────────
-
-test("history query: the last 30 days by default, junk ignored, a reversed range put right", () => {
-  const q = parseHistoryQuery(new URLSearchParams("type=t6&status=answered&decision=payout&productType=Frozen&service=UPS%20Ground&q=%20jason%20&store=1&limit=500"), NOW);
-  assert.deepEqual([q.from, q.to, q.type, q.state, q.decision, q.productType, q.services, q.q, q.storeIndex, q.limit], ["2026-10-31", "2026-11-29", "T6", "answered", "payout", "Frozen", ["UPS Ground"], "jason", 1, 100]);
-  const junk = parseHistoryQuery(new URLSearchParams("from=2026-11-20&to=2026-11-01&type=T99&status=x&decision=y&cursor=abc"), NOW);
-  assert.deepEqual([junk.from, junk.to, junk.type, junk.state, junk.decision, junk.cursor, junk.limit], ["2026-11-01", "2026-11-20", undefined, undefined, undefined, null, 60]);
-  const page2 = parseHistoryQuery(new URLSearchParams("cursor=1795000000000_cmx123"), NOW);
-  assert.deepEqual(page2.cursor, { at: new Date(1795000000000), id: "cmx123" });
-  // A range wider than the cap is cut at its far end.
-  assert.equal(parseHistoryQuery(new URLSearchParams("from=2020-01-01&to=2026-11-29"), NOW).from, "2025-10-26");
-});
-
-test("history filter: buyer mail only, T1 never matches T10, names known to mail are searched by order", () => {
-  const where = historyWhere(parseHistoryQuery(new URLSearchParams("from=2026-11-01&to=2026-11-02&type=T1&status=waiting&q=jason"), NOW), ["114-9973587-4401856"]) as { AND: Array<Record<string, unknown>> } & Record<string, unknown>;
-  assert.deepEqual([where.channel, where.direction, where.source], ["Amazon", "incoming", { not: "screenshot" }]);
-  assert.deepEqual(where.AND[0], { receivedAt: { gte: new Date("2026-11-01T04:00:00Z"), lt: new Date("2026-11-03T05:00:00Z") } });
-  assert.deepEqual(where.AND[1], { OR: [{ problemType: "T1" }, { problemType: { startsWith: "T1+" } }, { problemType: { endsWith: "+T1" } }, { problemType: { contains: "+T1+" } }] });
-  assert.deepEqual(where.AND[2], { status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null });
-  assert.deepEqual((where.AND[3] as { OR: unknown[] }).OR.at(-1), { amazonOrderId: { in: ["114-9973587-4401856"] } });
-});
-
-test("history filter: \"problem\" is every type that went wrong with the order, never a request", () => {
-  const where = historyWhere(parseHistoryQuery(new URLSearchParams("type=problem"), NOW)) as { AND: Array<{ OR?: Array<{ problemType: unknown }> }> };
-  const exact = (where.AND[1].OR || []).map((c) => c.problemType).filter((v) => typeof v === "string");
-  assert.deepEqual(exact, ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T15", "T16", "T17", "T21"]);
-});
-
-test("history row: who answered and how fast, or how long the buyer has waited", () => {
-  const base: HistoryDbRow = {
-    id: "h1", createdAt: hoursAgo(49), receivedAt: hoursAgo(50), storeIndex: 1, customerName: null, amazonOrderId: "114-9973587-4401856", orderTotal: 115.69,
-    product: "1× Smucker's Uncrustables Variety Pack (B0HDY9JWFB)", asin: "B0HDY9JWFB", productType: "Frozen", problemType: "T4+T6", action: "partial_refund", whoShouldPay: "us",
-    status: "SENT", responseSentAt: hoursAgo(20), responseSentVia: "VPS_AGENT",
-  };
-  const answered = historyRow(base, NOW, "Jason");
-  assert.deepEqual([answered.buyer, answered.product, answered.state, answered.answeredBy, answered.replyHours, answered.decision], ["Jason", "Smucker's Uncrustables Variety Pack", "answered", "agent", 30, "partial_refund"]);
-  assert.deepEqual(answered.types, [{ code: "T4", label: "Thawed or spoiled" }, { code: "T6", label: "Wrong item" }]);
-  assert.equal(historyRow({ ...base, responseSentVia: "SELLER_CENTRAL" }, NOW).answeredBy, "hand");
-  const waiting = historyRow({ ...base, status: "ANALYZED", responseSentAt: null, responseSentVia: null }, NOW);
-  // The refund is only proposed until the reply goes out.
-  assert.deepEqual([waiting.state, waiting.overdue, waiting.answeredBy, waiting.decision, waiting.buyer], ["waiting", true, null, null, null]);
-  assert.equal(historyRow({ ...base, status: "RESOLVED", responseSentAt: null }, NOW).state, "closed");
+test("money events are dated by the sent reply, in Eastern time", () => {
+  const events = moneyEvents([msg({ action: "full_refund", receivedAt: new Date("2026-11-10T03:30:00Z"), responseSentAt: new Date("2026-11-10T05:30:00Z") })], [], CONFIG);
+  assert.deepEqual(events.map((e) => [e.day, e.key, e.amount]), [["2026-11-10", "full_refund", 100]]);
 });

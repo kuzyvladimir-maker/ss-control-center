@@ -3,7 +3,7 @@
  * what it cost, for a period and the same-length period before it.
  *
  * `buildHubDashboard` is pure: rows in, figures out (tested with fixtures).
- * `loadHubDashboard` reads the rows — three narrow selects, no polling.
+ * `loadHubDashboard` reads bounded sets of rows on demand.
  *
  * Rules the figures follow:
  * - A buyer message is an incoming Amazon row that came by mail. Rows typed
@@ -16,8 +16,8 @@
  * - A figure without a source is `null` and the screen leaves it out; zero is
  *   only ever a counted zero.
  */
-import { COMPLAINT_CODES, COMPLAINT_TYPES, FOLLOW_UP_CODE, PAYOUT_DECISIONS, isComplaint, moneyDecision, typeCodes, typeLabel, type ComplaintGroup, type MoneyDecision } from "./complaint-types";
-import { etDay, shiftDay } from "./hub-days";
+import { COMPLAINT_CODES, COMPLAINT_TYPES, FOLLOW_UP_CODE, PARTIAL_REFUND_SHARE, conditionalOffer, isComplaint, sentMoneyKind, typeCodes, typeLabel, type ComplaintGroup, type MoneyDecision, type SentDecisionRow } from "./complaint-types";
+import { etDay, etDayStart, isDay, messageDate as at, messageDateWhere, shiftDay } from "./hub-days";
 import { RESPONSE_WINDOW_H } from "./inbox-rules";
 
 export { HUB_TIME_ZONE, etDay, etDayStart, isDay, shiftDay } from "./hub-days";
@@ -31,7 +31,6 @@ export const HUB_CHANNEL = "Amazon";
 const QUEUE_LOOKBACK_DAYS = 30;
 const QUEUE_ACTIVE_DAYS = 7;
 const OPEN_STATUS = ["NEW", "ANALYZED"];
-const CLOSED_STATUS = ["SENT", "RESOLVED"];
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 
@@ -65,7 +64,7 @@ export function periodWindow(now: Date, days: number): PeriodWindow {
 
 // ── Rows ──────────────────────────────────────────────────────────────
 
-export interface HubMessageRow {
+export interface HubMessageRow extends SentDecisionRow {
   id: string;
   createdAt: Date;
   receivedAt: Date | null;
@@ -81,10 +80,8 @@ export interface HubMessageRow {
   productType: string | null;
   service: string | null;
   problemType: string | null;
-  action: string | null;
-  whoShouldPay: string | null;
+  caseStage: string | null;
   status: string;
-  responseSentAt: Date | null;
 }
 
 export interface HubClaimRow {
@@ -92,13 +89,12 @@ export interface HubClaimRow {
   claimType: string;
   amazonDecision: string | null;
   amountCharged: number | null;
-  amountSaved: number | null;
+  decisionDate: string | null;
   storeIndex: number;
 }
 
 export const isBuyerMessage = (r: Pick<HubMessageRow, "channel" | "source" | "direction">): boolean => r.channel === HUB_CHANNEL && r.direction === "incoming" && r.source !== "screenshot";
 
-const at = (r: Pick<HubMessageRow, "receivedAt" | "createdAt">): Date => r.receivedAt || r.createdAt;
 
 /** One case per order; orderless mail is one case per Gmail thread (as in the queue). */
 export const caseKey = (r: Pick<HubMessageRow, "id" | "storeIndex" | "amazonOrderId" | "gmailThreadId">): string => `${r.storeIndex}:${r.amazonOrderId || (r.gmailThreadId ? `t:${r.gmailThreadId}` : r.id)}`;
@@ -134,8 +130,6 @@ export interface LossConfig {
 }
 
 export const DEFAULT_LOSS_CONFIG: LossConfig = { cogsPercent: 40, replacementLabelCost: 12 };
-/** A partial refund is booked as this share of the order until the real amount is recorded. */
-export const PARTIAL_REFUND_SHARE = 0.3;
 
 /**
  * What one decision cost, by the rules of the losses estimate: a refund is
@@ -157,32 +151,35 @@ export function lossConfigFrom(settings: Array<{ key: string; value: string }>):
   return { cogsPercent: read("cogs_percent", DEFAULT_LOSS_CONFIG.cogsPercent), replacementLabelCost: read("replacement_label_cost", DEFAULT_LOSS_CONFIG.replacementLabelCost) };
 }
 
-export type MoneyPartKey = MoneyDecision | "atoz_lost" | "chargeback_lost" | "claims_won";
+export type MoneyPartKey = MoneyDecision | "atoz_lost" | "chargeback_lost";
 
-export interface MoneyPart {
+export interface MoneyMessages {
+  messageIds: string[];
+  messageFrom?: string;
+  messageTo?: string;
+}
+
+export interface MoneyPart extends MoneyMessages {
   key: MoneyPartKey;
   label: string;
-  amount: number;
-  /** Orders (or claims) behind the amount. */
+  amount: number | null;
   count: number;
-  /** The buyer messages whose decision this is (none for claims), newest first. */
-  messageIds: string[];
 }
 
 export interface MoneySide {
-  total: number;
-  /** The same figure for the period before; null when that period is not on record. */
-  previous: number | null;
+  total: number | null;
   parts: MoneyPart[];
-  /** Decisions of this kind whose order total is not on record — not in the total. */
+  count: number;
   unpriced: number;
 }
 
 export interface HubMoney {
-  lost: MoneySide;
-  saved: MoneySide;
-  /** A-to-z and chargeback archive: records dated inside the period, and the newest record at all. */
-  claims: { inPeriod: number; lastRecordDay: string | null };
+  promised: MoneySide & { previous: number | null };
+  offered: MoneyMessages & { count: number; low: number | null; high: number | null; unpriced: number };
+  declined: MoneySide;
+  claimLosses: MoneyPart[];
+  claims: { byRecordDate: number; lastRecordDay: string | null };
+  hasEvents: boolean;
   config: LossConfig;
 }
 
@@ -194,78 +191,103 @@ const PART_LABEL: Record<MoneyPartKey, string> = {
   amazon: "Passed to Amazon",
   atoz_lost: "A-to-z claims lost",
   chargeback_lost: "Chargebacks lost",
-  claims_won: "Claims won",
 };
-const LOST_ORDER: MoneyPartKey[] = ["full_refund", "partial_refund", "replacement", "atoz_lost", "chargeback_lost"];
-const SAVED_ORDER: MoneyPartKey[] = ["declined", "amazon", "claims_won"];
+const PROMISED_KEYS: MoneyPartKey[] = ["full_refund", "partial_refund", "replacement"];
+const DECLINED_KEYS: MoneyPartKey[] = ["declined", "amazon"];
+const CLAIM_KEYS: MoneyPartKey[] = ["atoz_lost", "chargeback_lost"];
 
 interface MoneyEvent {
   day: string;
-  side: "lost" | "saved";
-  key: MoneyPartKey;
-  /** null = the amount is not on record. */
+  key: MoneyPartKey | "offer";
   amount: number | null;
-  /** The buyer message that carries the decision; null for a claim. */
-  messageId: string | null;
-  at: number;
+  maxAmount?: number | null;
+  message?: HubMessageRow;
+  byRecordDate?: boolean;
 }
 
-/**
- * Every money event of the cases, one per order and kind:
- * - lost  — a sent decision to refund, partly refund or replace. The same
- *   decision repeated on a follow-up of the same order is one payout;
- * - saved — an order we answered with "no refund" or passed to Amazon, that
- *   has no payout and nothing still waiting. Its order total is the saving.
- */
+const sumKnown = (amounts: Array<number | null>): number | null => {
+  const known = amounts.filter((n): n is number => n !== null);
+  return known.length ? known.reduce((sum, n) => sum + n, 0) : null;
+};
+
+function claimDay(c: HubClaimRow): string {
+  return isDay(c.decisionDate) ? c.decisionDate : etDay(c.createdAt);
+}
+
+/** The latest sent reply stands for the whole order, even across period boundaries. */
 export function moneyEvents(messages: HubMessageRow[], claims: HubClaimRow[], config: LossConfig): MoneyEvent[] {
   const events: MoneyEvent[] = [];
-  const cases = new Map<string, HubMessageRow[]>();
-  for (const m of messages) cases.set(caseKey(m), [...(cases.get(caseKey(m)) || []), m]);
-  for (const list of cases.values()) {
-    list.sort((a, b) => at(a).getTime() - at(b).getTime());
-    const total = list.find((m) => typeof m.orderTotal === "number")?.orderTotal ?? null;
-    const paid = new Set<MoneyDecision>();
-    for (const m of list) {
-      const decision = moneyDecision(m.action, m.whoShouldPay);
-      if (!decision || !PAYOUT_DECISIONS.includes(decision) || !CLOSED_STATUS.includes(m.status) || paid.has(decision)) continue;
-      paid.add(decision);
-      const base = typeof m.orderTotal === "number" ? m.orderTotal : total;
-      events.push({ day: etDay(at(m)), side: "lost", key: decision, amount: base === null ? null : payoutCost(decision, base, config), messageId: m.id, at: at(m).getTime() });
-    }
-    if (paid.size > 0) continue;
-    if (list.some((m) => OPEN_STATUS.includes(m.status) && !m.responseSentAt)) continue;
-    // The latest "we do not pay" decision of the case stands for it.
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      const decision = moneyDecision(m.action, m.whoShouldPay);
-      if ((decision !== "declined" && decision !== "amazon") || !CLOSED_STATUS.includes(m.status)) continue;
-      events.push({ day: etDay(at(m)), side: "saved", key: decision, amount: total, messageId: m.id, at: at(m).getTime() });
-      break;
+  const orders = new Map<string, HubMessageRow[]>();
+  for (const message of messages) {
+    if (!message.amazonOrderId || message.channel !== HUB_CHANNEL || message.direction !== "incoming") continue;
+    const key = caseKey(message);
+    const rows = orders.get(key);
+    if (rows) rows.push(message);
+    else orders.set(key, [message]);
+  }
+  for (const rows of orders.values()) {
+    const sent = rows.flatMap((message) => {
+      if (!message.responseSentAt) return [];
+      return [{ message, time: message.responseSentAt.getTime(), kind: sentMoneyKind(message) }];
+    }).sort((a, b) =>
+      b.time - a.time
+      // Prefer the verified send row to other incoming rows closed by that same send.
+      || Number(b.message.caseStage === "SENT_VERIFIED") - Number(a.message.caseStage === "SENT_VERIFIED")
+      || Number(b.kind === "offer") - Number(a.kind === "offer")
+      || Number(Boolean(b.message.editedResponse)) - Number(Boolean(a.message.editedResponse))
+      || at(b.message).getTime() - at(a.message).getTime()
+      || b.message.id.localeCompare(a.message.id),
+    );
+    const latest = sent[0];
+    if (!latest?.kind) continue;
+    const { message, time, kind } = latest;
+    const orderTotal = message.orderTotal ?? rows.find((m) => m.orderTotal !== null)?.orderTotal ?? null;
+    const day = etDay(new Date(time));
+    if (kind === "offer") {
+      const offer = conditionalOffer(message)!;
+      const amount = offer.amount ?? (orderTotal === null ? null : Math.floor(Math.round(orderTotal * 100) * offer.share) / 100);
+      events.push({ day, key: kind, amount, maxAmount: offer.twoOptions ? orderTotal : amount, message });
+    } else if (kind === "declined" || kind === "amazon") {
+      const atStake = rows.some((m) => {
+        const codes = typeCodes(m.problemType);
+        return isComplaint(codes) || codes.includes("T11") || codes.includes("T13");
+      });
+      if (atStake) events.push({ day, key: kind, amount: orderTotal, message });
+    } else {
+      // A conditional offer is its own kind, so it cannot backdate a later promise.
+      let first = latest;
+      for (let i = 1; i < sent.length; i++) {
+        if (sent[i].time !== sent[i - 1].time && sent[i].kind === kind) first = sent[i];
+      }
+      events.push({ day: etDay(new Date(first.time)), key: kind, amount: orderTotal === null ? null : payoutCost(kind, orderTotal, config), message: first.message });
     }
   }
   for (const c of claims) {
-    const day = etDay(c.createdAt);
-    const lostKey: MoneyPartKey | null = c.claimType === "A_TO_Z" ? "atoz_lost" : c.claimType === "CHARGEBACK" ? "chargeback_lost" : null;
-    const claim = { day, messageId: null, at: c.createdAt.getTime() };
-    if (c.amazonDecision === "AGAINST_US" && lostKey) events.push({ ...claim, side: "lost", key: lostKey, amount: c.amountCharged });
-    if (c.amazonDecision === "IN_OUR_FAVOR" || c.amazonDecision === "AMAZON_FUNDED") events.push({ ...claim, side: "saved", key: "claims_won", amount: c.amountSaved });
+    if (c.amazonDecision !== "AGAINST_US") continue;
+    const key = c.claimType === "A_TO_Z" ? "atoz_lost" : c.claimType === "CHARGEBACK" ? "chargeback_lost" : null;
+    if (key) events.push({ day: claimDay(c), key, amount: c.amountCharged, byRecordDate: !isDay(c.decisionDate) });
   }
   return events;
 }
 
-function moneySide(events: MoneyEvent[], side: "lost" | "saved", from: string, to: string): Omit<MoneySide, "previous"> {
-  const order = side === "lost" ? LOST_ORDER : SAVED_ORDER;
+function moneyMessages(events: MoneyEvent[]): MoneyMessages {
+  const messages = events.flatMap((e) => e.message ? [e.message] : []);
+  const days = messages.map((m) => etDay(at(m))).sort();
+  return { messageIds: messages.map((m) => m.id), messageFrom: days[0], messageTo: days.at(-1) };
+}
+
+function moneySide(events: MoneyEvent[], keys: MoneyPartKey[]) {
   const parts: MoneyPart[] = [];
   let unpriced = 0;
-  for (const key of order) {
-    const mine = events.filter((e) => e.side === side && e.key === key && e.day >= from && e.day <= to);
-    const priced = mine.filter((e) => typeof e.amount === "number");
-    unpriced += mine.length - priced.length;
-    if (!priced.length) continue;
-    const messageIds = [...priced].sort((a, b) => b.at - a.at).map((e) => e.messageId).filter((id): id is string => id !== null);
-    parts.push({ key, label: PART_LABEL[key], amount: priced.reduce((s, e) => s + (e.amount as number), 0), count: priced.length, messageIds: messageIds.slice(0, 20) });
+  for (const key of keys) {
+    const mine = events.filter((e) => e.key === key);
+    if (!mine.length) continue;
+    const amount = sumKnown(mine.map((e) => e.amount));
+    unpriced += mine.filter((e) => e.amount === null).length;
+    parts.push({ key, label: PART_LABEL[key], amount, count: mine.length, ...moneyMessages(mine) });
   }
-  return { total: parts.reduce((s, p) => s + p.amount, 0), parts, unpriced };
+  const count = parts.reduce((sum, p) => sum + p.count, 0);
+  return { total: count ? sumKnown(parts.map((p) => p.amount)) : 0, parts, count, unpriced };
 }
 
 // ── Figures ───────────────────────────────────────────────────────────
@@ -335,9 +357,12 @@ export interface HubDashboardData {
   speed: {
     /** Replies sent to messages of the period. */
     replies: number;
+    unknownTiming: number;
+    timedReplyMessageIds: string[];
+    dueMessageIds: string[];
     medianReplyHours: number | null;
     prevMedianReplyHours: number | null;
-    /** Replies due: sent ones plus buyers waiting past Amazon's 24 hours. */
+    /** Replies due: known waits plus open orders past Amazon's 24 hours. */
     due: number;
     within24h: number;
     share24h: number | null;
@@ -351,39 +376,45 @@ export interface HubDashboardData {
   /** Complaint orders by storage type; `untagged` have no Veeqo tag on record. */
   storage: { frozen: number; dry: number; untagged: number };
   /** Delivery complaints by shipping service; `services` are the stored spellings behind a row. */
-  shipping: { rows: Array<{ service: string; services: string[]; count: number }>; unknown: number };
+  shipping: { rows: Array<{ service: string; services: string[]; count: number; messageIds: string[] }>; unknown: number };
   series: SeriesBucket[];
   money: HubMoney;
-  /** True when the row cap cut the read short — the figures are then a floor. */
+  /** True when the row cap cut the read short — the figures may be incomplete. */
   truncated: boolean;
 }
 
 interface Episode {
   day: string;
-  /** Hours to our reply; null = the buyer is still waiting. */
+  messageId: string;
+  answered: boolean;
   hours: number | null;
   overdue: boolean;
 }
 
-/** One wait per reply: every message a reply answered, timed from the oldest of them. */
+/** One reply per order/thread and send time; open messages share a separate case. */
 function episodes(messages: HubMessageRow[], now: Date): Episode[] {
-  const out: Episode[] = [];
-  const groups = new Map<string, { oldest: number; sentAt: number | null }>();
+  const groups = new Map<string, { oldest: HubMessageRow; firstBeforeReply: HubMessageRow | null; sentAt: number | null }>();
   for (const m of messages) {
-    const sentAt = m.responseSentAt ? m.responseSentAt.getTime() : null;
-    if (sentAt === null && !OPEN_STATUS.includes(m.status)) continue; // closed without a reply: nothing to time
+    const sentAt = m.responseSentAt?.getTime() ?? null;
+    if (sentAt === null && !OPEN_STATUS.includes(m.status)) continue;
     const key = `${caseKey(m)}|${sentAt ?? "open"}`;
-    const g = groups.get(key);
-    const t = at(m).getTime();
-    if (!g) groups.set(key, { oldest: t, sentAt });
-    else g.oldest = Math.min(g.oldest, t);
+    const g = groups.get(key) ?? { oldest: m, firstBeforeReply: null, sentAt };
+    if (at(m) < at(g.oldest)) g.oldest = m;
+    if (sentAt !== null && m.receivedAt && m.receivedAt.getTime() <= sentAt &&
+        (!g.firstBeforeReply || m.receivedAt < at(g.firstBeforeReply))) g.firstBeforeReply = m;
+    groups.set(key, g);
   }
-  for (const g of groups.values()) {
-    const day = etDay(new Date(g.oldest));
-    if (g.sentAt === null) out.push({ day, hours: null, overdue: now.getTime() - g.oldest >= RESPONSE_WINDOW_H * HOUR_MS });
-    else out.push({ day, hours: Math.max(0, (g.sentAt - g.oldest) / HOUR_MS), overdue: false });
-  }
-  return out;
+  return [...groups.values()].map(({ oldest, firstBeforeReply, sentAt }) => {
+    const row = firstBeforeReply ?? oldest;
+    const time = at(row).getTime();
+    return {
+      day: etDay(at(row)),
+      messageId: row.id,
+      answered: sentAt !== null,
+      hours: sentAt !== null && firstBeforeReply ? (sentAt - time) / HOUR_MS : null,
+      overdue: sentAt === null && now.getTime() - time > RESPONSE_WINDOW_H * HOUR_MS,
+    };
+  });
 }
 
 export function median(values: number[]): number | null {
@@ -394,10 +425,15 @@ export function median(values: number[]): number | null {
 }
 
 function speedOf(list: Episode[]) {
-  const replied = list.filter((e) => e.hours !== null).map((e) => e.hours as number);
-  const due = replied.length + list.filter((e) => e.hours === null && e.overdue).length;
-  const within24h = replied.filter((h) => h <= RESPONSE_WINDOW_H).length;
-  return { replies: replied.length, medianReplyHours: median(replied), due, within24h, share24h: due ? within24h / due : null };
+  const timed = list.filter((e): e is Episode & { hours: number } => e.hours !== null);
+  const replies = list.filter((e) => e.answered).length;
+  const dueRows = list.filter((e) => e.hours !== null || e.overdue);
+  const within24h = timed.filter((e) => e.hours <= RESPONSE_WINDOW_H).length;
+  return {
+    replies, unknownTiming: replies - timed.length, medianReplyHours: median(timed.map((e) => e.hours)),
+    due: dueRows.length, within24h, share24h: dueRows.length ? within24h / dueRows.length : null,
+    timedReplyMessageIds: timed.map((e) => e.messageId), dueMessageIds: dueRows.map((e) => e.messageId),
+  };
 }
 
 /** Open cases as the queue counts them: last 30 days, silent buyers older than 7 days set aside. */
@@ -434,6 +470,7 @@ interface CaseFacts {
   productType: "Frozen" | "Dry" | null;
   orderTotal: number | null;
   service: string | null;
+  deliveryMessageId: string | null;
 }
 
 /** The orders of a set of messages: every reason named, and the product they are about. */
@@ -441,8 +478,10 @@ function casesOf(messages: HubMessageRow[]): Map<string, CaseFacts> {
   const out = new Map<string, CaseFacts>();
   for (const m of messages) {
     const key = caseKey(m);
-    const c: CaseFacts = out.get(key) || { codes: new Set(), complaint: false, productKey: null, asin: null, title: null, productType: null, orderTotal: null, service: null };
-    for (const code of typeCodes(m.problemType)) c.codes.add(code);
+    const c: CaseFacts = out.get(key) || { codes: new Set(), complaint: false, productKey: null, asin: null, title: null, productType: null, orderTotal: null, service: null, deliveryMessageId: null };
+    const codes = typeCodes(m.problemType);
+    for (const code of codes) c.codes.add(code);
+    if (codes.some((code) => COMPLAINT_TYPES[code].delivery)) c.deliveryMessageId ??= m.id;
     c.complaint = isComplaint([...c.codes]);
     const title = cleanProductTitle(m.product);
     c.asin ??= m.asin || null;
@@ -494,6 +533,8 @@ function seriesOf(messages: HubMessageRow[], win: PeriodWindow): SeriesBucket[] 
 export interface HubDashboardInput {
   rows: HubMessageRow[];
   claims: HubClaimRow[];
+  moneyHistory?: HubMessageRow[];
+  lastClaimRecordDay?: string | null;
   config: LossConfig;
   now: Date;
   period: number;
@@ -505,7 +546,7 @@ export interface HubDashboardInput {
 export function buildHubDashboard(input: HubDashboardInput): HubDashboardData {
   const { now, config } = input;
   const win = periodWindow(now, normalizePeriod(input.period));
-  const inStore = <T extends { storeIndex: number }>(r: T) => !input.storeIndex || r.storeIndex === input.storeIndex;
+  const inStore = <T extends { storeIndex: number }>(r: T) => input.storeIndex == null || r.storeIndex === input.storeIndex;
   const rows = input.rows.filter(inStore);
   const claims = input.claims.filter(inStore);
   const buyer = rows.filter(isBuyerMessage);
@@ -576,17 +617,18 @@ export function buildHubDashboard(input: HubDashboardInput): HubDashboardData {
   const storage = { frozen: 0, dry: 0, untagged: 0 };
   for (const c of complaintCases) storage[c.productType === "Frozen" ? "frozen" : c.productType === "Dry" ? "dry" : "untagged"]++;
 
-  const shipRows = new Map<string, { service: string; services: Set<string>; count: number }>();
+  const shipRows = new Map<string, { service: string; services: Set<string>; count: number; messageIds: string[] }>();
   let shipUnknown = 0;
   for (const c of complaintCases) {
-    if (!problemCodes(c).some((code) => COMPLAINT_TYPES[code].delivery)) continue;
+    if (!c.deliveryMessageId) continue;
     const service = cleanService(c.service);
     if (!service || !c.service) {
       shipUnknown++;
       continue;
     }
-    const row = shipRows.get(service) || { service, services: new Set<string>(), count: 0 };
+    const row = shipRows.get(service) || { service, services: new Set<string>(), count: 0, messageIds: [] };
     row.services.add(c.service);
+    row.messageIds.push(c.deliveryMessageId);
     row.count++;
     shipRows.set(service, row);
   }
@@ -595,10 +637,16 @@ export function buildHubDashboard(input: HubDashboardInput): HubDashboardData {
   const curSpeed = speedOf(eps.filter((e) => e.day >= win.from && e.day <= win.to));
   const prevSpeed = speedOf(eps.filter((e) => e.day >= win.prevFrom && e.day <= win.prevTo));
 
-  const events = moneyEvents(buyer, claims, config);
-  const lost = moneySide(events, "lost", win.from, win.to);
-  const saved = moneySide(events, "saved", win.from, win.to);
-  const claimDays = claims.map((c) => etDay(c.createdAt));
+  const events = moneyEvents(input.moneyHistory?.filter(inStore) ?? rows, claims, config);
+  const currentEvents = events.filter((e) => e.day >= win.from && e.day <= win.to);
+  const previousEvents = events.filter((e) => e.day >= win.prevFrom && e.day <= win.prevTo);
+  const promised = moneySide(currentEvents, PROMISED_KEYS);
+  const previousPromise = moneySide(previousEvents, PROMISED_KEYS);
+  const declined = moneySide(currentEvents, DECLINED_KEYS);
+  const offers = currentEvents.filter((e) => e.key === "offer");
+  const pricedOffers = offers.filter((e) => e.amount !== null && e.maxAmount != null);
+  const claimDays = claims.map((c) => etDay(c.createdAt)).sort();
+
 
   return {
     generatedAt: now.toISOString(),
@@ -619,12 +667,15 @@ export function buildHubDashboard(input: HubDashboardInput): HubDashboardData {
     products,
     combos,
     storage,
-    shipping: { rows: [...shipRows.values()].map((r) => ({ service: r.service, services: [...r.services], count: r.count })).sort((a, b) => b.count - a.count), unknown: shipUnknown },
+    shipping: { rows: [...shipRows.values()].map((r) => ({ service: r.service, services: [...r.services], count: r.count, messageIds: r.messageIds })).sort((a, b) => b.count - a.count), unknown: shipUnknown },
     series: seriesOf(cur, win),
     money: {
-      lost: { ...lost, previous: cmp(moneySide(events, "lost", win.prevFrom, win.prevTo).total) },
-      saved: { ...saved, previous: cmp(moneySide(events, "saved", win.prevFrom, win.prevTo).total) },
-      claims: { inPeriod: claimDays.filter((d) => d >= win.from && d <= win.to).length, lastRecordDay: claimDays.length ? claimDays.reduce((a, b) => (a > b ? a : b)) : null },
+      promised: { ...promised, previous: cmp(previousPromise.unpriced ? null : previousPromise.total) },
+      offered: { count: offers.length, low: sumKnown(pricedOffers.map((e) => e.amount)), high: sumKnown(pricedOffers.map((e) => e.maxAmount ?? null)), unpriced: offers.length - pricedOffers.length, ...moneyMessages(offers) },
+      declined,
+      claimLosses: moneySide(currentEvents, CLAIM_KEYS).parts,
+      claims: { byRecordDate: currentEvents.filter((e) => e.byRecordDate).length, lastRecordDay: input.lastClaimRecordDay ?? claimDays.at(-1) ?? null },
+      hasEvents: currentEvents.length > 0,
       config,
     },
     truncated: Boolean(input.truncated),
@@ -654,40 +705,85 @@ export const HUB_MESSAGE_SELECT = {
   service: true,
   problemType: true,
   action: true,
-  whoShouldPay: true,
+  caseStage: true,
+  editedResponse: true,
+  suggestedResponse: true,
   status: true,
   responseSentAt: true,
 } as const;
 
-/**
- * Reads the two periods in three narrow selects (messages, the claims
- * archive, two settings). The message floor also covers the queue's 30-day
- * window, so "waiting now" is whole on a 7-day view.
- */
+const MONEY_ORDER_CHUNK = 150;
+const MONEY_HISTORY_CAP = 8000;
+
+/** The receipt window covers the queue; the send window also seeds decisions on older mail. */
 export async function loadHubDashboard(opts: { period?: unknown; store?: string | null; now?: Date } = {}): Promise<HubDashboardData> {
   const { prisma } = await import("@/lib/prisma");
   const now = opts.now ?? new Date();
   const period = normalizePeriod(opts.period);
   const storeIndex = parseStore(opts.store);
   const win = periodWindow(now, period);
-  // An Eastern day begins after UTC midnight of the same date: UTC midnight is a safe floor.
-  const floor = new Date(Math.min(Date.parse(`${win.prevFrom}T00:00:00Z`), now.getTime() - QUEUE_LOOKBACK_DAYS * DAY_MS));
-  const byStore = storeIndex ? { storeIndex } : {};
-  const [rows, claims, settings] = await Promise.all([
+  const start = etDayStart(win.prevFrom);
+  const end = etDayStart(shiftDay(win.to, 1));
+  const floor = new Date(Math.min(start.getTime(), now.getTime() - QUEUE_LOOKBACK_DAYS * DAY_MS));
+  const byStore = storeIndex === null ? {} : { storeIndex };
+  const base = { channel: HUB_CHANNEL, direction: "incoming", ...byStore };
+  const [rows, claims, lastClaim, settings] = await Promise.all([
     prisma.buyerMessage.findMany({
-      // `createdAt` (when the hub saved the row) is never earlier than the email's own date.
-      where: { channel: HUB_CHANNEL, direction: "incoming", createdAt: { gte: floor }, ...byStore },
+      where: { ...base, OR: [...messageDateWhere(floor, end).OR, { responseSentAt: { gte: start, lt: end } }] },
       select: HUB_MESSAGE_SELECT,
-      orderBy: { createdAt: "desc" },
-      take: HUB_DASHBOARD_ROW_CAP,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: HUB_DASHBOARD_ROW_CAP + 1,
     }),
     prisma.atozzClaim.findMany({
-      where: byStore,
-      select: { createdAt: true, claimType: true, amazonDecision: true, amountCharged: true, amountSaved: true, storeIndex: true },
+      where: { ...byStore, OR: [{ decisionDate: { gte: win.prevFrom, lte: win.to } }, { createdAt: { gte: start, lt: end } }] },
+      select: { createdAt: true, claimType: true, amazonDecision: true, amountCharged: true, decisionDate: true, storeIndex: true },
       orderBy: { createdAt: "desc" },
-      take: CLAIM_CAP,
+      take: CLAIM_CAP + 1,
     }),
-    prisma.setting.findMany({ where: { key: { in: ["cogs_percent", "replacement_label_cost"] } }, select: { key: true, value: true } }),
+    prisma.atozzClaim.findFirst({ where: byStore, orderBy: { createdAt: "desc" }, select: { createdAt: true } }),
+    prisma.setting.findMany({ where: { key: { in: ["cogs_percent", "replacement_label_cost"] } }, select: { key: true, value: true }, take: 2 }),
   ]);
-  return buildHubDashboard({ rows, claims, config: lossConfigFrom(settings), now, period, storeIndex, truncated: rows.length >= HUB_DASHBOARD_ROW_CAP });
+
+  const windowRows = rows.slice(0, HUB_DASHBOARD_ROW_CAP);
+  const ordersByStore = new Map<number, Set<string>>();
+  for (const row of windowRows) {
+    if (!row.amazonOrderId || !sentMoneyKind(row)) continue;
+    const orders = ordersByStore.get(row.storeIndex) ?? new Set<string>();
+    orders.add(row.amazonOrderId);
+    ordersByStore.set(row.storeIndex, orders);
+  }
+  const batches = [...ordersByStore].flatMap(([storeIndex, orders]) => {
+    const ids = [...orders];
+    return Array.from({ length: Math.ceil(ids.length / MONEY_ORDER_CHUNK) }, (_, i) => ({
+      storeIndex, ids: ids.slice(i * MONEY_ORDER_CHUNK, (i + 1) * MONEY_ORDER_CHUNK),
+    }));
+  });
+  let truncated = rows.length > HUB_DASHBOARD_ROW_CAP || claims.length > CLAIM_CAP;
+  const moneyHistory: HubMessageRow[] = [];
+  // Intentionally no lower date bound: the first promise or the original complaint may
+  // predate both periods. Indexed order IDs, small IN lists and a global row cap bound this read.
+  for (const { storeIndex, ids } of batches) {
+    const remaining = MONEY_HISTORY_CAP - moneyHistory.length;
+    if (remaining === 0) {
+      truncated = true;
+      break;
+    }
+    const batch = await prisma.buyerMessage.findMany({
+      where: { ...base, storeIndex, amazonOrderId: { in: ids } },
+      select: HUB_MESSAGE_SELECT,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: remaining + 1,
+    });
+    if (batch.length > remaining) {
+      // An incomplete order could appear to have a different decision date.
+      truncated = true;
+      break;
+    }
+    moneyHistory.push(...batch);
+  }
+  return buildHubDashboard({
+    rows: windowRows, moneyHistory, claims: claims.slice(0, CLAIM_CAP),
+    lastClaimRecordDay: lastClaim ? etDay(lastClaim.createdAt) : null,
+    config: lossConfigFrom(settings), now, period, storeIndex, truncated,
+  });
 }

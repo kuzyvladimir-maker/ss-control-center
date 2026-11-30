@@ -3,7 +3,7 @@
 /**
  * Customer Hub dashboard — the first thing the hub opens on.
  *
- * Money first (lost and saved), then volume and speed against the period
+ * Money first (promises, offers and order value), then volume and speed against the period
  * before, then the three "work on mistakes" blocks. One screen on a desktop;
  * the lists scroll inside their own blocks. Every figure opens what it
  * counts: `onOpenHistory(filter)` for a list of messages, `onOpenCase(id)`
@@ -42,6 +42,10 @@ export interface HubDashboardProps {
   queue?: QueueNow | null;
   /** Opens the queue tab from "Waiting now". Without it the tile opens the History. */
   onOpenQueue?: (filter: "all" | "overdue") => void;
+}
+
+export function dashboardHasActivity(data: HubDashboardData): boolean {
+  return data.volume.messages > 0 || data.money.hasEvents;
 }
 
 export default function HubDashboard({ period, store, onOpenHistory, onOpenCase, queue = null, onOpenQueue }: HubDashboardProps) {
@@ -103,11 +107,11 @@ export default function HubDashboard({ period, store, onOpenHistory, onOpenCase,
       )}
       {data.truncated && (
         <p role="alert" className="rounded-lg border border-warn/30 bg-warn-tint px-4 py-2 text-[13px] text-warn-strong">
-          The period holds more messages than one read takes; the figures below are a floor, not the full count.
+          The read limit was reached. The figures below may be incomplete.
         </p>
       )}
 
-      {data.volume.messages === 0 ? (
+      {!dashboardHasActivity(data) ? (
         <Panel className="px-5 py-8 text-center">
           <p className="text-[15px] font-semibold text-ink">No buyer messages on record for {rangeLabel(data.period.from, data.period.to)}.</p>
           <p className="mt-1 text-[13px] text-ink-3">Nothing to count for this period — choose a longer one.</p>

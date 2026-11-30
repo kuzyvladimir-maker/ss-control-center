@@ -1,3 +1,5 @@
+import { MONEY_OFFER_RE } from "./two-options";
+
 /**
  * The reasons buyers write, in plain English — one row per T-code of the
  * analyzer (the list at the top of DECISION_MATRIX in message-analyzer.ts;
@@ -77,7 +79,7 @@ export function isComplaint(codes: string[]): boolean {
 
 /**
  * How one message of the hub was decided, as far as money goes. Read from the
- * analyzer's stored `action` and `whoShouldPay`; `null` = no money decision.
+ * analyzer's stored `action`; `null` = no money decision.
  */
 export type MoneyDecision = "full_refund" | "partial_refund" | "replacement" | "declined" | "amazon";
 
@@ -91,9 +93,44 @@ export const MONEY_DECISION_LABEL: Record<MoneyDecision, string> = {
 
 export const PAYOUT_DECISIONS: MoneyDecision[] = ["full_refund", "partial_refund", "replacement"];
 
-export function moneyDecision(action: string | null | undefined, whoShouldPay: string | null | undefined): MoneyDecision | null {
+export function moneyDecision(action: string | null | undefined): MoneyDecision | null {
   if (action === "full_refund" || action === "partial_refund" || action === "replacement") return action;
-  if (action === "redirect_amazon" || whoShouldPay === "amazon") return "amazon";
-  if (action === "no_refund" || whoShouldPay === "buyer") return "declined";
+  if (action === "redirect_amazon") return "amazon";
+  if (action === "no_refund") return "declined";
   return null;
+}
+
+export const PARTIAL_REFUND_SHARE = 0.3;
+
+export type SentMoneyKind = MoneyDecision | "offer";
+
+export interface SentDecisionRow {
+  action: string | null;
+  responseSentAt: Date | null;
+  editedResponse: string | null;
+  suggestedResponse: string | null;
+}
+
+/** The offer templates both pair keeping the order with a refund and ask for a reply. */
+export function conditionalOffer(row: SentDecisionRow) {
+  const text = (row.editedResponse || row.suggestedResponse || "").replace(/\s+/g, " ");
+  const keep = /\bkeep\s+(?:it|the|your|everything|what|them)\b/i.exec(text);
+  if (!keep || !MONEY_OFFER_RE.test(text)) return null;
+  const returnOption = /(?<!no need to )(?<!do not )\breturn\s+(?:the|your|it|them)\b[^.!?]{0,160}\bfull refund\b/i.exec(text);
+  const choice = /\b(?:please (?:choose|select)|option you (?:choose|prefer)|(?:let us know|tell us) (?:if|whether)|if (?:this|that) works|if you (?:agree|accept|prefer|would like))\b/i.test(text);
+  if (!returnOption && !choice) return null;
+
+  const boundary = [...text.slice(0, keep.index).matchAll(/[.!?]\s+/g)].at(-1);
+  const sentenceStart = boundary ? (boundary.index ?? 0) + boundary[0].length : 0;
+  const keepText = text.slice(sentenceStart, returnOption?.index);
+  const money = /\$([\d,]+(?:\.\d{1,2})?)\b/.exec(keepText);
+  const percent = /\b(\d{1,3}(?:\.\d+)?)\s*%/.exec(keepText);
+  const amount = money ? Number(money[1].replace(/,/g, "")) : null;
+  const share = percent ? Number(percent[1]) / 100 : PARTIAL_REFUND_SHARE;
+  return { twoOptions: Boolean(returnOption), amount: Number.isFinite(amount) ? amount : null, share: share > 0 && share <= 1 ? share : PARTIAL_REFUND_SHARE };
+}
+
+export function sentMoneyKind(row: SentDecisionRow): SentMoneyKind | null {
+  if (!row.responseSentAt) return null;
+  return conditionalOffer(row) ? "offer" : moneyDecision(row.action);
 }

@@ -58,8 +58,10 @@ export function KpiStrip({
   const count = (n: number) => String(Math.round(n));
   const waiting = queue ? queue.waiting : data.queue.waiting;
   const overdue = queue ? queue.overdue : data.queue.overdue;
-  const reply = speed.medianReplyHours === null ? null : hoursLabel(speed.medianReplyHours).split(" ");
+  const reply = speed.medianReplyHours === null ? null : hoursLabel(speed.medianReplyHours, true).split(" ");
   const share = speed.share24h ?? 0;
+  const known = speed.replies - speed.unknownTiming;
+  const unknown = speed.unknownTiming > 0 ? `${speed.unknownTiming} with unknown timing` : null;
   const meter = share >= 0.9 ? { fill: "bg-green-mid", track: "bg-green-soft2/70" } : share >= 0.7 ? { fill: "bg-warn", track: "bg-warn-tint" } : { fill: "bg-danger", track: "bg-danger-tint" };
 
   return (
@@ -90,33 +92,34 @@ export function KpiStrip({
           </>
         }
       />
-      {/* Speed is shown only when at least one reply of the period is on record. */}
+      {/* The median uses replies with a measured wait. */}
       {reply ? (
         <Cell
           label="Median time to reply"
           value={reply[0]}
           unit={reply[1]}
           title={against}
-          onClick={() => onOpenHistory({ ...range, state: "answered" })}
+          onClick={() => onOpenHistory({ ...range, messageIds: speed.timedReplyMessageIds, focusLabel: "Replies with a known wait" })}
           foot={
             <>
               {speed.prevMedianReplyHours !== null && <Delta value={speed.medianReplyHours as number} previous={speed.prevMedianReplyHours} format={hoursLabel} direction="up-bad" />}
               <span>
-                {speed.replies} repl{speed.replies === 1 ? "y" : "ies"}
+                {known} timed repl{known === 1 ? "y" : "ies"}
               </span>
+              {unknown && <span>{unknown}</span>}
             </>
           }
         />
       ) : (
-        <Cell label="Median time to reply" value={<span className="text-ink-4">—</span>} foot="no reply on record yet" />
+        <Cell label="Median time to reply" value={<span className="text-ink-4">—</span>} foot={unknown ?? "no reply on record yet"} />
       )}
       {speed.share24h !== null ? (
         <Cell
           label="Answered within 24 h"
           value={Math.round(speed.share24h * 100)}
           unit="%"
-          title={`${against}. Amazon expects a reply within 24 hours.`}
-          onClick={() => onOpenHistory({ ...range, state: "answered" })}
+          title={`${against}. Replies with known timing and overdue open orders. Amazon expects a reply within 24 hours.`}
+          onClick={() => onOpenHistory({ ...range, messageIds: speed.dueMessageIds, focusLabel: "Timed replies and overdue open orders" })}
           foot={
             <>
               {speed.prevShare24h !== null && <Delta value={speed.share24h * 100} previous={speed.prevShare24h * 100} format={(v) => `${Math.round(v)} pts`} direction="up-good" />}

@@ -12,9 +12,9 @@ export const dollarsExact = (n: number): string => CENTS.format(n);
 export const percent = (share: number): string => `${Math.round(share * 100)}%`;
 
 /** 2.3 h · 24 h · 4.2 d — a wait, short enough to read at a glance. */
-export function hoursLabel(h: number): string {
-  if (h < 1) return `${Math.max(1, Math.round(h * 60))} min`;
-  if (h < 10) return `${(Math.round(h * 10) / 10).toString()} h`;
+export function hoursLabel(h: number, precise = false): string {
+  if (h < 1) return `${h === 0 ? 0 : Math.max(1, Math.round(h * 60))} min`;
+  if (h < 10 || (precise && h < 96)) return `${(Math.round(h * 10) / 10).toString()} h`;
   if (h < 96) return `${Math.round(h)} h`;
   return `${(Math.round((h / 24) * 10) / 10).toString()} d`;
 }

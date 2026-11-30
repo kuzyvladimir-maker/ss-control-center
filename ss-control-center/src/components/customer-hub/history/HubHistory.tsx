@@ -33,7 +33,7 @@ export interface HubHistoryProps {
 
 const PRESETS = [7, 30, 90] as const;
 const STATE_LABEL: Record<NonNullable<HubHistoryFilter["state"]>, string> = { waiting: "Waiting for a reply", answered: "Answered", closed: "Closed without a reply" };
-const DECISION_FILTER_LABEL: Record<string, string> = { ...MONEY_DECISION_LABEL, payout: "Refund or replacement" };
+const DECISION_FILTER_LABEL: Record<string, string> = { ...MONEY_DECISION_LABEL, offer: "Offer awaiting choice", payout: "Refund or replacement" };
 const CONTROL = "h-8 rounded-lg border border-rule bg-surface px-2.5 text-[13px] text-ink outline-none transition-colors hover:border-rule-strong focus-visible:border-green-mid focus-visible:ring-2 focus-visible:ring-green-soft2";
 /** One template for the header and every row, so the columns line up. */
 const COLUMNS = "lg:grid-cols-[minmax(0,1.25fr)_minmax(0,2fr)_minmax(0,1.3fr)_84px_minmax(0,1.25fr)_104px]";
@@ -48,15 +48,18 @@ function startRange(filter: HubHistoryFilter | undefined, today: string): Range 
 }
 
 function Answered({ row }: { row: HubHistoryRow }) {
-  if (row.state === "answered" && row.answeredAt) {
-    const late = (row.replyHours ?? 0) > 24;
+  if (row.state === "answered") {
+    if (!row.answeredAt) return <span className="text-[13px] text-ink-3">Answered · time not recorded</span>;
+    const late = row.replyHours !== null && row.replyHours > 24;
     return (
       <>
-        <span className="block truncate text-[13px]">
-          <span className={cn("font-semibold tabular", late ? "text-warn-strong" : "text-ink")}>in {hoursLabel(row.replyHours ?? 0)}</span>
-          <span className="text-ink-3"> · {row.answeredBy === "agent" ? "VPS agent" : "by hand"}</span>
+        <span className="block text-[13px]">
+          <span className={cn("font-semibold tabular", late ? "text-warn-strong" : "text-ink")}>
+            {row.replyHours === null ? "Answered · wait unknown" : `in ${hoursLabel(row.replyHours)}`}
+          </span>
+          {row.answeredBy && <span className="text-ink-3"> · {row.answeredBy === "agent" ? "VPS agent" : "Seller Central"}</span>}
         </span>
-        <span className="block truncate text-[11.5px] tabular text-ink-3 max-lg:hidden">
+        <span className="block text-[11.5px] tabular text-ink-3 max-lg:hidden">
           {etDate(row.answeredAt)}, {etTime(row.answeredAt)}
         </span>
       </>
@@ -69,7 +72,8 @@ function Answered({ row }: { row: HubHistoryRow }) {
 }
 
 function Row({ row, onOpen }: { row: HubHistoryRow; onOpen: () => void }) {
-  const payout = row.decision ? PAYOUT_DECISIONS.includes(row.decision) : false;
+  const typeLabel = row.types.map((t) => t.label).join(" + ");
+  const payout = row.decision && row.decision !== "offer" && PAYOUT_DECISIONS.includes(row.decision);
   return (
     <li>
       <button
@@ -92,7 +96,7 @@ function Row({ row, onOpen }: { row: HubHistoryRow; onOpen: () => void }) {
           </span>
           {row.productType && <span className={cn("block text-[11.5px] font-medium max-lg:hidden", row.productType === "Frozen" ? "text-frozen" : "text-dry")}>{row.productType}</span>}
         </span>
-        <span className={cn("min-w-0 truncate text-[13px] [grid-area:type]", row.types.length ? "text-ink" : "text-ink-4")}>{row.types.length ? row.types.map((t) => t.label).join(" + ") : "Not typed"}</span>
+        <span className={cn("min-w-0 truncate text-[13px] [grid-area:type]", typeLabel ? "text-ink" : "text-ink-4")} title={typeLabel || undefined}>{typeLabel || "Not typed"}</span>
         <span className="text-right [grid-area:received] lg:text-left">
           <span className="block text-[13px] tabular text-ink">{etDate(row.receivedAt)}</span>
           <span className="block text-[11.5px] tabular text-ink-3">{etTime(row.receivedAt)}</span>
@@ -101,15 +105,22 @@ function Row({ row, onOpen }: { row: HubHistoryRow; onOpen: () => void }) {
           <span className="min-w-0">
             <Answered row={row} />
           </span>
-          {row.decision && <span className={cn("shrink-0 text-[12px] font-medium lg:hidden", payout ? "text-destructive" : "text-green")}>{MONEY_DECISION_LABEL[row.decision]}</span>}
+          {row.decision && <span className={cn("shrink-0 text-[12px] font-medium lg:hidden", payout ? "text-destructive" : "text-green")}>{DECISION_FILTER_LABEL[row.decision]}</span>}
         </span>
         <span className="text-right [grid-area:money]">
           {row.orderTotal !== null && <span className="block text-[13px] tabular text-ink">{dollarsExact(row.orderTotal)}</span>}
-          {row.decision && <span className={cn("block text-[11.5px] font-medium max-lg:hidden", payout ? "text-destructive" : "text-green")}>{MONEY_DECISION_LABEL[row.decision]}</span>}
+          {row.decision && <span className={cn("block text-[11.5px] font-medium max-lg:hidden", payout ? "text-destructive" : "text-green")}>{DECISION_FILTER_LABEL[row.decision]}</span>}
         </span>
       </button>
     </li>
   );
+}
+
+function fetchHistory(query: string, focusBody?: string, signal?: AbortSignal) {
+  return fetch(`/api/customer-hub/history?${query}`, {
+    cache: "no-store", signal,
+    ...(focusBody ? { method: "POST", headers: { "Content-Type": "application/json" }, body: focusBody } : {}),
+  });
 }
 
 function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryProps) {
@@ -119,10 +130,12 @@ function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryP
   const [q, setQ] = useState(initialFilter?.q ?? "");
   const [type, setType] = useState(initialFilter?.type ?? "");
   const [state, setState] = useState<string>(initialFilter?.state ?? "");
-  // These three come only from a click on the Dashboard; here they can be dropped.
+  // Dashboard filters can be dropped from the History screen.
   const [decision, setDecision] = useState<string>(initialFilter?.decision ?? "");
   const [productType, setProductType] = useState<string>(initialFilter?.productType ?? "");
   const [services, setServices] = useState<string[]>(initialFilter?.services ?? []);
+  const [focus, setFocus] = useState<string[] | undefined>(initialFilter?.messageIds);
+  const focusBody = useMemo(() => focus ? JSON.stringify(focus) : undefined, [focus]);
 
   const from = "preset" in range ? shiftDay(today, -(range.preset - 1)) : range.from;
   const to = "preset" in range ? today : range.to;
@@ -145,48 +158,49 @@ function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryP
     return p.toString();
   }, [from, to, store, q, type, state, decision, productType, services]);
 
-  const [page, setPage] = useState<{ query: string; rows: HubHistoryRow[]; nextCursor: string | null } | null>(null);
-  const [failed, setFailed] = useState<{ query: string; message: string } | null>(null);
+  const pageKey = JSON.stringify([query, focusBody]);
+  const [page, setPage] = useState<{ key: string; rows: HubHistoryRow[]; nextCursor: string | null } | null>(null);
+  const [failed, setFailed] = useState<{ key: string; message: string } | null>(null);
   const [more, setMore] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch(`/api/customer-hub/history?${query}`, { cache: "no-store", signal: controller.signal })
+    fetchHistory(query, focusBody, controller.signal)
       .then(async (r) => {
         const body = await r.json();
         if (!r.ok) throw new Error(body?.error || `HTTP ${r.status}`);
         return body as HubHistoryPage;
       })
       .then((body) => {
-        setPage({ query, rows: body.rows, nextCursor: body.nextCursor });
+        setPage({ key: pageKey, rows: body.rows, nextCursor: body.nextCursor });
         setFailed(null);
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setFailed({ query, message: e instanceof Error ? e.message : "History unavailable" });
+        if (!controller.signal.aborted) setFailed({ key: pageKey, message: e instanceof Error ? e.message : "History unavailable" });
       });
     return () => controller.abort();
-  }, [query]);
+  }, [query, focusBody, pageKey]);
 
   async function showMore() {
-    if (!page?.nextCursor || more) return;
+    if (!page?.nextCursor || page.key !== pageKey || more) return;
     setMore(true);
     try {
-      const r = await fetch(`/api/customer-hub/history?${page.query}&cursor=${encodeURIComponent(page.nextCursor)}`, { cache: "no-store" });
+      const r = await fetchHistory(`${query}&cursor=${encodeURIComponent(page.nextCursor)}`, focusBody);
       const body = await r.json();
       if (!r.ok) throw new Error(body?.error || `HTTP ${r.status}`);
       const next = body as HubHistoryPage;
-      setPage((cur) => (cur && cur.query === page.query ? { query: cur.query, rows: [...cur.rows, ...next.rows], nextCursor: next.nextCursor } : cur));
+      setPage((cur) => (cur && cur.key === page.key ? { key: cur.key, rows: [...cur.rows, ...next.rows], nextCursor: next.nextCursor } : cur));
     } catch (e) {
-      setFailed({ query: page.query, message: e instanceof Error ? e.message : "History unavailable" });
+      setFailed({ key: page.key, message: e instanceof Error ? e.message : "History unavailable" });
     } finally {
       setMore(false);
     }
   }
 
-  const error = failed?.query === query ? failed.message : null;
-  const loading = !error && page?.query !== query;
+  const error = failed?.key === pageKey ? failed.message : null;
+  const loading = !error && page?.key !== pageKey;
   const rows = page?.rows ?? [];
-  const narrowed = Boolean(q || type || state || decision || productType || services.length);
+  const narrowed = Boolean(q || type || state || decision || productType || services.length || focus);
   const clear = () => {
     setText("");
     setQ("");
@@ -195,9 +209,11 @@ function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryP
     setDecision("");
     setProductType("");
     setServices([]);
+    setFocus(undefined);
   };
   const chips = [
-    decision ? { label: DECISION_FILTER_LABEL[decision] ?? decision, drop: () => setDecision("") } : null,
+    focus ? { label: initialFilter?.focusLabel ?? "Dashboard selection", drop: () => { setFocus(undefined); setDecision(""); } } : null,
+    decision && !focus ? { label: DECISION_FILTER_LABEL[decision] ?? decision, drop: () => setDecision("") } : null,
     productType ? { label: productType, drop: () => setProductType("") } : null,
     services.length ? { label: services.length === 1 ? services[0] : `${services.length} shipping services`, drop: () => setServices([]) } : null,
   ].filter((c): c is { label: string; drop: () => void } => c !== null);
@@ -237,6 +253,7 @@ function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryP
           <select aria-label="Complaint type" value={type} onChange={(e) => setType(e.target.value)} className={cn(CONTROL, "min-w-0 flex-1 sm:w-56 sm:flex-none")}>
             <option value="">All complaint types</option>
             <option value="problem">Any problem with the order</option>
+            <option value="delivery">Delivery complaints</option>
             {COMPLAINT_CODES.map((code) => (
               <option key={code} value={code}>
                 {COMPLAINT_TYPES[code].label}
@@ -291,7 +308,7 @@ function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryP
           </p>
         ) : !page ? (
           <p className="px-4 py-6 text-[13.5px] text-ink-3">Loading the history…</p>
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 && !page.nextCursor ? (
           <div className="px-4 py-8 text-center">
             <p className="text-[14.5px] font-semibold text-ink">No message matches.</p>
             <p className="mt-1 text-[13px] text-ink-3">
@@ -308,6 +325,7 @@ function HistoryScreen({ initialFilter, onOpenCase, store = "all" }: HubHistoryP
           </div>
         ) : (
           <>
+            {rows.length === 0 && <p className="px-4 pt-5 text-center text-[13px] text-ink-3">No match on this page. More messages are available.</p>}
             <ul>
               {rows.map((row) => (
                 <Row key={row.id} row={row} onOpen={() => onOpenCase(row.id)} />
