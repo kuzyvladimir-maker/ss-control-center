@@ -39,8 +39,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json(await cardSendMode(id, sendMode, actor));
     }
     const shownText = typeof body.text === "string" && body.text.trim() ? body.text : typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null;
-    if (body.action === "approve" && !shownText) return NextResponse.json({ error: "text is required: the reply exactly as shown on the screen" }, { status: 400 });
-    if (body.action === "approve" && !sendMode) return NextResponse.json({ error: "sendMode is required: auto | manual" }, { status: 400 });
+    if (body.action === "approve" && !shownText) return NextResponse.json({ error: "This page is out of date — reload it, then approve again" }, { status: 400 });
+    if (body.action === "approve" && !sendMode) return NextResponse.json({ error: "This page is out of date — reload it, then approve again" }, { status: 400 });
     const result = await cardAction(
       id,
       body.action as "approve" | "wrong" | "rework",
