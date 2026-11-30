@@ -15,6 +15,24 @@ const LIVE_CARD = ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED", "SEND_
 type Via = "SELLER_CENTRAL" | "VPS_AGENT";
 
 /**
+ * Amazon's confirmation email that follows the sender's own Send click is the
+ * agent's reply, not one typed by hand. The click is on the hub clock, the
+ * email on the mail clock: two minutes of slack before, fifteen after (the
+ * confirmations of 29.11 came 12–40 seconds after the click).
+ */
+const AGENT_CLICK_BEFORE_MS = 2 * 60_000;
+const AGENT_CLICK_AFTER_MS = 15 * 60_000;
+export function agentClickedThis(resultJson: string | null | undefined, sentAt: Date): boolean {
+  try {
+    const clicked = Date.parse((JSON.parse(resultJson || "{}") as { sendClickedAt?: unknown }).sendClickedAt as string);
+    const gap = sentAt.getTime() - clicked;
+    return Number.isFinite(gap) && gap >= -AGENT_CLICK_BEFORE_MS && gap <= AGENT_CLICK_AFTER_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Record that ONE buyer message was answered at `sentAt` (reply seen in mail
  * or reported by the VPS agent). Retires its cards and every pending or
  * unresolved SEND for it: a queued reply must not go out after a manual one,
@@ -26,9 +44,20 @@ export async function closeMessageAnswered(messageId: string, sentAt: Date, via:
   const note = `Ответ продавца; source=${via}; sentAt=${sentAt.toISOString()}`;
   return prisma.$transaction(async (tx) => {
     if (await tx.csTask.findFirst({ where: { buyerMessageId: messageId, kind: "SEND", status: "CLAIMED" } })) return false;
+    // Who sent it: a reply seen in mail right after the sender pressed Send for this order
+    // is the agent's (one reply answers the whole thread, so the order is what is matched).
+    let sentBy: Via = via;
+    if (via === "SELLER_CENTRAL") {
+      const msg = await tx.buyerMessage.findUnique({ where: { id: messageId }, select: { amazonOrderId: true, storeIndex: true } });
+      const sends = await tx.csTask.findMany({
+        where: { kind: "SEND", OR: [{ buyerMessageId: messageId }, ...(msg?.amazonOrderId && msg.storeIndex != null ? [{ amazonOrderId: msg.amazonOrderId, storeIndex: msg.storeIndex }] : [])] },
+        select: { resultJson: true },
+      });
+      if (sends.some((t) => agentClickedThis(t.resultJson, sentAt))) sentBy = "VPS_AGENT";
+    }
     const changed = await tx.buyerMessage.updateMany({
       where: { id: messageId, status: { in: OPEN_STATUS }, responseSentAt: null },
-      data: { status: "SENT", responseSentVia: via, responseSentAt: sentAt, caseStage: "SENT", resolution: note },
+      data: { status: "SENT", responseSentVia: sentBy, responseSentAt: sentAt, caseStage: "SENT", resolution: sentBy === via ? note : `${note}; sentBy=${sentBy}` },
     });
     if (changed.count !== 1) return false;
     await tx.csCard.updateMany({ where: { buyerMessageId: messageId, status: { in: LIVE_CARD } }, data: { status: "SENT", ownerComment: note } });

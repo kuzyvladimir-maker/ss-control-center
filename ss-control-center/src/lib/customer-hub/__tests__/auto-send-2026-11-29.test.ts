@@ -26,6 +26,7 @@ import {
   verifySentEvidence,
 } from "../send-verification";
 import { buyerWords, claimTask, completeTask, isAutoSend, issueSendPermit, listTasks, nothingSent, normalizeBody, releaseAbandonedClaims, sendModeOf, setSendMode } from "../cs-tasks";
+import { agentClickedThis } from "../answered";
 import { arrivalKey, compareArrival, newerBuyerMessageInMail, newerBuyerMessages, type CaseMessage, type QueueSources } from "../case-queue";
 
 const ORDER = "114-9973587-4401856";
@@ -444,6 +445,19 @@ test("mail can know of a follow-up before the hub has taken it in", () => {
   assert.equal(newerBuyerMessageInMail(first, sources([g1, g2], true)), null, "a stale mail history proves nothing");
   assert.equal(newerBuyerMessageInMail(first, sources([g2])), null, "mail has not seen this message: proves nothing");
   assert.equal(newerBuyerMessageInMail(msg({ id: "m1" }), sources([g1, g2])), null, "a row without a Gmail id cannot be placed in the conversation");
+});
+
+test("Amazon's confirmation right after the sender's own Send click is the agent's reply, not a manual one", () => {
+  const click = JSON.stringify({ phase: "verify", sendClickedAt: "2026-11-30T01:41:01.387020+00:00" });
+  // 29.11: the confirmation of the reply to the last buyer came 12 seconds after the click.
+  assert.equal(agentClickedThis(click, new Date("2026-11-30T01:41:13Z")), true);
+  // The mail clock may run a little behind the hub clock.
+  assert.equal(agentClickedThis(click, new Date("2026-11-30T01:40:10Z")), true);
+  assert.equal(agentClickedThis(click, new Date("2026-11-30T01:38:00Z")), false, "a reply from before the click is someone else's");
+  assert.equal(agentClickedThis(click, new Date("2026-11-30T02:10:00Z")), false, "half an hour later is another reply");
+  assert.equal(agentClickedThis(JSON.stringify({ phase: "fill" }), new Date("2026-11-30T01:41:13Z")), false, "no click, no claim");
+  assert.equal(agentClickedThis(null, new Date("2026-11-30T01:41:13Z")), false);
+  assert.equal(agentClickedThis("not json", new Date("2026-11-30T01:41:13Z")), false);
 });
 
 // ── Text ─────────────────────────────────────────────────────────────
