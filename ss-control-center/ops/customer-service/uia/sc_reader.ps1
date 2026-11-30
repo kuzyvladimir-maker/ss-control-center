@@ -1,7 +1,7 @@
-# Windows PowerShell 5.1. All UI Automation operations in this file are reads.
+# Windows PowerShell 5.1. Reads plus a scoped ScrollItemPattern view adjustment.
 param(
     [ValidatePattern('\A[a-f0-9]{32}\z')][string]$RequestId,
-    [ValidateSet('inbox', 'thread')][string]$Mode
+    [ValidateSet('inbox', 'thread', 'reply-inbox', 'reply', 'composer', 'tab', 'run-inbox')][string]$Mode
 )
 $ErrorActionPreference = 'Stop'
 $datePattern = '\A(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{1,2}, [0-9]{4}\z'
@@ -48,22 +48,37 @@ function ReadAddress($window) {
     if (-not $bars[0].TryGetCurrentPattern($value::Pattern, [ref]$pattern)) { return '' }
     [string]$pattern.Current.Value
 }
-function CenterHitsRow($row) {
+function CenterHitsRow($row, [bool]$strict = $false, $trace = $null, $at = $null) {
     $r = $row.Rect
-    if ($row.Off -or $r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { return $false }
+    if (($null -eq $at -and $row.Off) -or $r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) {
+        if ($null -ne $trace) { $trace.Add('offscreen') }
+        return $false
+    }
     $x = [Math]::Floor($r.X + $r.Width / 2)
     $y = [Math]::Floor($r.Y + $r.Height / 2)
-    $point = [System.Windows.Point]::new($x, $y)
-    if (-not $documentRect.Contains($point)) { return $false }
+    $point = if ($null -eq $at) { [System.Windows.Point]::new($x, $y) } else { $at }
+    if (-not $documentRect.Contains($point)) {
+        if ($null -ne $trace) { $trace.Add('outside_document') }
+        return $false
+    }
     # Read the actual hit target as well as the rectangle. Clipped, covered and virtual rows cannot be clicked.
     $id = $row.Element.GetRuntimeId() -join ','
     try {
         $hit = $ae::FromPoint($point)
         for ($i = 0; $null -ne $hit -and $i -lt 32; $i++) {
             if (($hit.GetRuntimeId() -join ',') -ceq $id) { return $true }
+            if ($null -ne $trace) {
+                $detail = $hit.Current.ControlType.ProgrammaticName + ':' + $hit.Current.ClassName
+                $trace.Add($detail)
+            }
+            if ($strict -and $hit.Current.ControlType -in @($type::Button, $type::Hyperlink, $type::Edit,
+                    $type::CheckBox, $type::ComboBox, $type::MenuItem, $type::RadioButton)) { return $false }
             $hit = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
         }
-    } catch { return $false }
+    } catch {
+        if ($null -ne $trace) { $trace.Add('hit_provider_error') }
+        return $false
+    }
     $false
 }
 function SelectPage($docs) {
@@ -100,7 +115,7 @@ function InboxFilter([string]$url) {
     }
     $false
 }
-function ReadInbox($page, [string]$url) {
+function ReadInbox($page, [string]$url, [bool]$strictHit = $false) {
     if (-not (InboxFilter $url)) {
         Refuse 'unexpected_filter'
     }
@@ -151,7 +166,7 @@ function ReadInbox($page, [string]$url) {
                 active = (HasClass $row 'active'); unread = (HasClass $row 'unread')
                 rect = [ordered]@{
                     x = $r.X; y = $r.Y; width = $r.Width; height = $r.Height
-                    offscreen = $row.Off; centerHitsRow = (CenterHitsRow $row)
+                    offscreen = $row.Off; centerHitsRow = (CenterHitsRow $row $strictHit)
                 }
             }
         }
@@ -190,7 +205,7 @@ function ReadPagination($page, $list) {
         hasNext = -not (HasClass $following 'disabled-link')
     }
 }
-function ReadThread($page, [string]$documentText) {
+function ReadThread($page, [string]$documentText, [string]$readMode = 'thread') {
     $buyerNode = One @(ScopedClass $page 'buyer-name') 'thread_buyer'
     $buyer = One @(TextNodes @(Inside $buyerNode)) 'thread_buyer'
     $active = One @(ScopedClass $page 'case-list-item' | Where-Object { HasClass $_ 'active' }) 'thread_buyer'
@@ -222,12 +237,169 @@ function ReadThread($page, [string]$documentText) {
         }
     )
     $controls = @(Inside $page | Where-Object { $_.Type -cin @('Button', 'Hyperlink', 'RadioButton') })
-    @{
+    $thread = @{
         buyer = $buyer.Name; order = $order.Name; messages = $messages
         controls = @{
             writeMessage = @($controls | Where-Object Name -CEQ 'Write Message').Count -gt 0
             templates = @($controls | Where-Object Name -CMatch '\A(?:Reply with (?:a )?template|Use (?:a )?template|Templates?)\z').Count -gt 0
             resolve = @($controls | Where-Object Name -CEQ 'Resolve Case').Count -gt 0
+        }
+    }
+    if ($readMode -cin @('reply', 'composer')) {
+        $thread.reply = ReadReply $page $history $buyerNode $active $panel $readMode
+    }
+    $thread
+}
+
+function DescribeControl($node) {
+    $current = $node.Element.Current
+    $r = $current.BoundingRectangle
+    $node.Rect = $r
+    $node.Off = $current.IsOffscreen -or $r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0
+    if ($r.IsEmpty) {
+        $r = [System.Windows.Rect]::new(0, 0, 0, 0)
+        $node.Off = $true
+    }
+    $trace = [Collections.Generic.List[string]]::new()
+    $centerHit = CenterHitsRow $node $true $trace
+    @{
+        type = $node.Type; name = $node.Name; class = $node.Class
+        patterns = @($node.Element.GetSupportedPatterns() | ForEach-Object ProgrammaticName)
+        enabled = $current.IsEnabled; focused = $current.HasKeyboardFocus; hitTrace = @($trace.ToArray())
+        rect = @{
+            x = $r.X; y = $r.Y; width = $r.Width; height = $r.Height
+            offscreen = $node.Off; centerHitsRow = $centerHit
+        }
+    }
+}
+
+function WheelPoint($history) {
+    $r = $history.Rect
+    if ($r.IsEmpty) { return $null }
+    $left = [Math]::Max(0, [Math]::Max($r.Left, $documentRect.Left))
+    $top = [Math]::Max(0, [Math]::Max($r.Top, $documentRect.Top))
+    $right = [Math]::Min(1366, [Math]::Min($r.Right, $documentRect.Right))
+    $bottom = [Math]::Min(768, [Math]::Min($r.Bottom, $documentRect.Bottom))
+    if ($right - $left -lt 3 -or $bottom - $top -lt 3) { return $null }
+    foreach ($y in @(0.5, 0.25, 0.75)) {
+        foreach ($x in @(0.5, 0.25, 0.75)) {
+            $p = [System.Windows.Point]::new([Math]::Floor($left + ($right - $left) * $x),
+                                            [Math]::Floor($top + ($bottom - $top) * $y))
+            if (CenterHitsRow $history $true $null $p) {
+                return @{ x = [int]$p.X; y = [int]$p.Y }
+            }
+        }
+    }
+    return $null
+}
+
+function ReadReply($page, $history, $buyer, $activeRow, $orderPanel, $readMode) {
+    if (-not (InboxFilter $match.url)) { Refuse 'unexpected_filter' }
+    $case = @($match.url.Split('?')[-1].Split('&') | Where-Object { $_ -cmatch '\Acc=[A-Za-z0-9%_.:-]{1,200}\z' })
+    if ($case.Count -ne 1) { Refuse 'thread_route' }
+
+    # Walk out from the message history until the same subtree contains both its buyer
+    # header and the requested controls. The boundary may never absorb the inbox or order panel.
+    $pageNodes = @(Inside $page)
+    $processing = @($pageNodes | Where-Object Name -Match '\A\s*Processing Response(?:\s*\.{1,3}|\u2026)?\s*\z').Count -gt 0
+    $reply = @{
+        caseKey = $case[0]; processing = $processing; wheelPoint = $null
+        write = $null; field = $null; send = $null; value = $null; close = $null; scope = $null; scrolled = $false
+    }
+    $wheel = WheelPoint $history
+    if ($null -ne $wheel) { $reply.wheelPoint = $wheel }
+    if ($readMode -ceq 'reply') {
+        $write = @($pageNodes | Where-Object { $_.Type -cin @('Button', 'Hyperlink') -and $_.Name -ceq 'Write Message' })
+        if ($write.Count -eq 0) { return $reply } # A sent thread may have no Write Message control.
+        $wanted = @(One $write 'write_control')
+    } else {
+        $composer = One @(ScopedClass $page 'case-message-view-composer' | Where-Object Type -CEQ 'Group') 'composer_scope'
+        $sendWrapper = One @(ScopedClass $composer 'send-message-button') 'send_control'
+        $send = One @(Inside $sendWrapper | Where-Object { $_.Type -ceq 'Button' -and $_.Name -ceq 'Send' }) 'send_control'
+        $wanted = @($composer, $send)
+    }
+    $container = $null
+    for ($i = $history.Parent; $i -gt $page.Index; $i = $nodes[$i].Parent) {
+        $node = $nodes[$i]
+        if (($activeRow.Index -gt $i -and $activeRow.Index -lt $node.End) -or
+            ($orderPanel.Index -gt $i -and $orderPanel.Index -lt $node.End)) { break }
+        if ($buyer.Index -le $i -or $buyer.Index -ge $node.End) { continue }
+        if (@($wanted | Where-Object { $_.Index -le $i -or $_.Index -ge $node.End }).Count) { continue }
+        $container = $node
+        break
+    }
+    if ($null -eq $container) { Refuse 'thread_control_scope' }
+    if ($readMode -ceq 'reply') {
+        $reply.write = DescribeControl $wanted[0]
+        $scrollTargets['write'] = $wanted[0]
+    } else {
+        # The composer also contains a type-ahead Edit. Bind the reply
+        # only through the measured editor group and textarea classes.
+        $editor = One @(ScopedClass $composer 'editor' | Where-Object Type -CEQ 'Group') 'reply_field'
+        $edit = One @(ScopedClass $editor 'editor-textarea' | Where-Object {
+            $_.Type -ceq 'Edit' -and (HasClass $_ 'fake-kat-textarea')
+        }) 'reply_field'
+        $pattern = $null
+        if (-not $edit.Element.TryGetCurrentPattern($value::Pattern, [ref]$pattern) -or $pattern.Current.IsReadOnly) {
+            Refuse 'reply_field'
+        }
+        $reply.field = DescribeControl $edit
+        $reply.send = DescribeControl $send
+        $reply.value = [string]$pattern.Current.Value
+        $reply.scope = @{
+            type = $container.Type; class = $container.Class; historyClass = $history.Class
+            composerClass = $composer.Class; editorClass = $editor.Class; sendWrapperClass = $sendWrapper.Class
+            dismissWrapperClass = ''
+        }
+        $scrollTargets['field'] = $edit
+        $scrollTargets['send'] = $send
+        $dismiss = @(Inside $composer | Where-Object {
+            $_.Type -ceq 'Button' -and $_.Name -cin @('Close', 'Cancel', 'Close message', 'Cancel message')
+        })
+        if ($dismiss.Count -eq 1) {
+            $reply.close = DescribeControl $dismiss[0]
+        } elseif ($dismiss.Count -eq 0) {
+            $backGroups = @(ScopedClass $composer 'case-message-composer-back-to-experience-selection')
+            if ($backGroups.Count -eq 1) {
+                $back = @(Inside $backGroups[0] | Where-Object { $_.Type -ceq 'Button' -and (HasClass $_ 'button') })
+                if ($back.Count -eq 1) {
+                    $reply.close = DescribeControl $back[0]
+                    $reply.scope.dismissWrapperClass = $backGroups[0].Class
+                }
+            }
+        }
+    }
+    $reply
+}
+
+function ReadRunInbox {
+    $hwnd = [SSCC.Native]::GetForegroundWindow()
+    if ($hwnd -eq [IntPtr]::Zero) { Refuse 'run_window' }
+    $focused = $ae::FocusedElement
+    if ($null -eq $focused) { Refuse 'run_focus' }
+    $run = $focused
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    for ($depth = 0; $null -ne $run -and $depth -lt 16; $depth++) {
+        if ($run.Current.NativeWindowHandle -eq $hwnd.ToInt64()) { break }
+        $run = $walker.GetParent($run)
+    }
+    if ($null -eq $run -or $run.Current.NativeWindowHandle -ne $hwnd.ToInt64() -or
+        $run.Current.Name -cne 'Run' -or $run.Current.ClassName -cne '#32770' -or
+        (Get-Process -Id $run.Current.ProcessId).ProcessName -ine 'explorer') { Refuse 'run_window' }
+
+    # Explorer's native combo box does not expose a ValuePattern in this session.
+    # Read its exact Unicode value through WM_GETTEXT. This never writes to the dialog.
+    $expected = 'chrome --profile-directory=Default https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
+    if (-not [SSCC.RunDialog]::Matches($hwnd, $expected)) { return @{ ready = $false; open = $null } }
+    $rect = [SSCC.RunDialog]::OkRectangle($hwnd)
+    if ($null -eq $rect) { Refuse 'run_button' }
+    @{
+        ready = $true
+        open = @{
+            type = 'Button'; name = 'OK'; class = 'Button'; patterns = @()
+            enabled = $true; focused = $false; hitTrace = @()
+            rect = @{ x = $rect[0]; y = $rect[1]; width = $rect[2]; height = $rect[3]
+                      offscreen = $false; centerHitsRow = $true }
         }
     }
 }
@@ -236,14 +408,20 @@ $implicitRequest = -not $RequestId -and -not $Mode
 try {
     $requestPath = Join-Path $PSScriptRoot 'request.json'
     $request = [IO.File]::ReadAllText($requestPath) | ConvertFrom-Json
-    if ($request.id -cnotmatch '\A[a-f0-9]{32}\z' -or $request.mode -cnotin @('inbox', 'thread')) { exit 2 }
+    if ($request.id -cnotmatch '\A[a-f0-9]{32}\z' -or $request.mode -cnotin @('inbox', 'thread', 'reply-inbox', 'reply', 'composer', 'tab', 'run-inbox')) { exit 2 }
     if (-not $implicitRequest -and ($RequestId -cne $request.id -or $Mode -cne $request.mode)) { exit 2 }
+    $scroll = if ($request.PSObject.Properties['scroll']) { $request.scroll } else { $null }
+    if ($null -ne $scroll -and -not (
+        ($request.mode -ceq 'reply' -and $scroll.control -ceq 'write') -or
+        ($request.mode -ceq 'composer' -and $scroll.control -cin @('field', 'send'))
+    )) { exit 2 }
     $RequestId = $request.id
     $Mode = $request.mode
     $expiry = [DateTimeOffset]::FromUnixTimeSeconds([long]$request.expires)
     if ($expiry -le [DateTimeOffset]::UtcNow -or $expiry -gt [DateTimeOffset]::UtcNow.AddSeconds(60)) { exit 2 }
 } catch { exit 2 }
 
+$scrollTargets = @{}
 $result = [ordered]@{ id = $RequestId; mode = $Mode }
 try {
     if ((Get-Process -Id $PID).SessionId -eq 0) { Refuse 'noninteractive' }
@@ -253,71 +431,197 @@ try {
     $type = [System.Windows.Automation.ControlType]
     $value = [System.Windows.Automation.ValuePattern]
     $condition = [System.Windows.Automation.PropertyCondition]
-    $chrome = $condition::new($ae::ClassNameProperty, 'Chrome_WidgetWin_1')
-    $address = $condition::new($ae::NameProperty, 'Address and search bar')
-    $document = $condition::new($ae::ControlTypeProperty, $type::Document)
-    $windowMatches = @(
-        foreach ($window in $ae::RootElement.FindAll($scope::Children, $chrome)) {
-            $url = ReadAddress $window
-            if ($url -cmatch '\A(?:https://)?sellercentral\.amazon\.com/messaging/inbox(?:[/?#]|\z)') {
-                @{ window = $window; url = $url }
+    if ($Mode -cin @('reply-inbox', 'reply', 'composer', 'tab', 'run-inbox')) {
+        Add-Type -Namespace SSCC -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetForegroundWindow();
+'@
+    }
+    if ($Mode -ceq 'run-inbox') {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace SSCC {
+    public static class RunDialog {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Point { public int X, Y; }
+
+        private delegate bool EnumChild(IntPtr window, IntPtr data);
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr window, EnumChild callback, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr capacity,
+            StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDlgItem(IntPtr window, int id);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowEnabled(IntPtr window);
+
+        private static string ClassOf(IntPtr window) {
+            var text = new StringBuilder(64);
+            GetClassName(window, text, text.Capacity);
+            return text.ToString();
+        }
+
+        private static string ReadText(IntPtr window) {
+            var text = new StringBuilder(512);
+            UIntPtr size;
+            // WM_GETTEXT, SMTO_ABORTIFHUNG. No message is sent for setting input or focus.
+            return SendMessageTimeout(window, 0x000D, (IntPtr)text.Capacity, text, 2, 1000, out size) == IntPtr.Zero
+                ? null : text.ToString();
+        }
+
+        public static bool Matches(IntPtr dialog, string expected) {
+            var edits = new List<IntPtr>();
+            EnumChildWindows(dialog, delegate(IntPtr child, IntPtr ignored) {
+                if (IsWindowVisible(child) && ClassOf(child) == "Edit") edits.Add(child);
+                return true;
+            }, IntPtr.Zero);
+            return edits.Count == 1 && ReadText(edits[0]) == expected;
+        }
+
+        public static int[] OkRectangle(IntPtr dialog) {
+            IntPtr button = GetDlgItem(dialog, 1); // IDOK
+            Rect rect;
+            if (button == IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button) ||
+                ClassOf(button) != "Button" || ReadText(button) != "OK" || !GetWindowRect(button, out rect)) return null;
+            int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+            var center = new Point { X = rect.Left + width / 2, Y = rect.Top + height / 2 };
+            if (width <= 0 || height <= 0 || WindowFromPoint(center) != button) return null;
+            return new int[] { rect.Left, rect.Top, width, height };
+        }
+    }
+}
+'@
+        $result.data = ReadRunInbox
+    } else {
+        $chrome = $condition::new($ae::ClassNameProperty, 'Chrome_WidgetWin_1')
+        $address = $condition::new($ae::NameProperty, 'Address and search bar')
+        $document = $condition::new($ae::ControlTypeProperty, $type::Document)
+        $windowMatches = @(
+            foreach ($window in $ae::RootElement.FindAll($scope::Children, $chrome)) {
+                $url = ReadAddress $window
+                if ($url -cmatch '\A(?:https://)?sellercentral\.amazon\.com/messaging/inbox(?:[/?#]|\z)') {
+                    @{ window = $window; url = $url }
+                }
+            }
+        )
+        $match = One $windowMatches 'messaging_window'
+        $target = $match.window
+        if ($Mode -cne 'tab') {
+            $cache = [System.Windows.Automation.CacheRequest]::new()
+            $cache.TreeScope = $scope::Subtree
+            $cache.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition
+            foreach ($property in @($ae::NameProperty, $ae::ControlTypeProperty, $ae::ClassNameProperty,
+                                   $ae::IsOffscreenProperty, $ae::BoundingRectangleProperty)) { $cache.Add($property) }
+            $nodes = [Collections.Generic.List[object]]::new()
+            $page = $null
+            $windowRect = $target.Current.BoundingRectangle
+            for ($attempt = 0; $attempt -lt 20 -and $null -eq $page; $attempt++) {
+                # Search every Document of the bound window in the RAW view (the active cache request
+                # sets the view). Chrome 157 hangs the page Document under its Chrome_RenderWidgetHostHWND
+                # pane, but that pane is not a control element: a default (control view) FindAll by its
+                # class returns nothing, which made the earlier host-by-host search a no-op (probe
+                # 2026-11-29: 0 hosts in every state, while this search found the 360-node page at once,
+                # with RDP connected and disconnected, on a tab opened seconds before).
+                $cacheContext = $cache.Activate()
+                try { $docs = @($target.FindAll($scope::Descendants, $document)) }
+                finally { $cacheContext.Dispose() }
+                $documentElement = SelectPage $docs
+                if ($null -ne $documentElement) {
+                    $nodes.Clear()
+                    Walk $documentElement -1 0
+                    $page = One @(ScopedClass $nodes[0] 'cases-inbox') 'page_layout'
+                } else {
+                    # Chrome builds the web-content tree on demand. A read-only hit-test inside the
+                    # window's content area asks for it (trial 2026-11-29). Nothing is focused or invoked.
+                    try {
+                        if (-not $windowRect.IsEmpty -and $windowRect.Width -gt 0 -and $windowRect.Height -gt 0) {
+                            [void]$ae::FromPoint([System.Windows.Point]::new(
+                                [Math]::Floor($windowRect.X + $windowRect.Width / 2), [Math]::Floor($windowRect.Y + $windowRect.Height * 0.6)))
+                        }
+                    } catch { }
+                    Start-Sleep -Milliseconds 400
+                }
+            }
+            if ($null -eq $page) { Refuse 'seller_document' }
+            $documentRect = $nodes[0].Rect
+            if ($documentRect.IsEmpty -or $documentRect.Width -lt 1000 -or @(ScopedClass $page 'case-folders-mobile').Count) {
+                Refuse 'mobile_layout'
+            }
+            AccountIdentity $nodes[0]
+
+            if ($Mode -cin @('inbox', 'reply-inbox')) {
+                $result.data = ReadInbox $page $match.url ($Mode -ceq 'reply-inbox')
+            } else {
+                $textPattern = $null
+                if (-not $documentElement.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)) {
+                    Refuse 'document_text'
+                }
+                $result.data = ReadThread $page ($textPattern.DocumentRange.GetText(-1)) $Mode
+            }
+        } else {
+            $result.data = @{}
+        }
+        if ($Mode -cin @('reply-inbox', 'reply', 'composer', 'tab')) {
+            $tabType = $condition::new($ae::ControlTypeProperty, $type::TabItem)
+            $selected = @(
+                foreach ($tab in $target.FindAll($scope::Descendants, $tabType)) {
+                    $parent = $tab
+                    $isChromeTab = $false
+                    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+                    for ($i = 0; $null -ne $parent -and $i -lt 32; $i++) {
+                        if ($parent.Current.ControlType -eq $type::Document -or
+                            $parent.Current.ClassName -ceq 'Chrome_RenderWidgetHostHWND') { break }
+                        if ($parent.Current.NativeWindowHandle -eq $target.Current.NativeWindowHandle) {
+                            $isChromeTab = $true
+                            break
+                        }
+                        $parent = $walker.GetParent($parent)
+                    }
+                    # UIA_SelectionItemIsSelectedPropertyId (30079). Read the property only.
+                    $selectedProperty = [System.Windows.Automation.AutomationProperty]::LookupById(30079)
+                    if ($isChromeTab -and $tab.GetCurrentPropertyValue($selectedProperty) -eq $true) { $tab }
+                }
+            )
+            $tab = One $selected 'tab_identity'
+            $result.data.tabKey = $tab.GetRuntimeId() -join ','
+            if ($Mode -cne 'tab') { $result.data.documentKey = $documentElement.GetRuntimeId() -join ',' }
+            $result.data.foreground = [SSCC.Native]::GetForegroundWindow().ToInt64() -eq $target.Current.NativeWindowHandle
+        }
+        if ((ReadAddress $target) -cne $match.url) { Refuse 'address_changed' }
+        if ($null -ne $scroll) {
+            $data = $result.data
+            if (-not $data.foreground -or $data.buyer -cne $scroll.buyer -or $data.order -cne $scroll.order -or
+                $data.tabKey -cne $scroll.tabKey -or $data.documentKey -cne $scroll.documentKey -or
+                $data.reply.caseKey -cne $scroll.caseKey -or $data.reply.processing -or
+                -not $scrollTargets.ContainsKey($scroll.control) -or [DateTimeOffset]::UtcNow -ge $expiry) {
+                Refuse 'scroll_scope'
+            }
+            $pattern = $null
+            $element = $scrollTargets[$scroll.control].Element
+            if ($element.Current.IsEnabled -and
+                $element.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$pattern)) {
+                try {
+                    $pattern.ScrollIntoView()
+                    $data.reply.scrolled = $true
+                } catch [InvalidOperationException] { }
             }
         }
-    )
-    $match = One $windowMatches 'messaging_window'
-    $target = $match.window
-    $cache = [System.Windows.Automation.CacheRequest]::new()
-    $cache.TreeScope = $scope::Subtree
-    $cache.TreeFilter = [System.Windows.Automation.Automation]::RawViewCondition
-    foreach ($property in @($ae::NameProperty, $ae::ControlTypeProperty, $ae::ClassNameProperty,
-                           $ae::IsOffscreenProperty, $ae::BoundingRectangleProperty)) { $cache.Add($property) }
-    $nodes = [Collections.Generic.List[object]]::new()
-    $page = $null
-    $windowRect = $target.Current.BoundingRectangle
-    for ($attempt = 0; $attempt -lt 20 -and $null -eq $page; $attempt++) {
-        # Search every Document of the bound window in the RAW view (the active cache request
-        # sets the view). Chrome 157 hangs the page Document under its Chrome_RenderWidgetHostHWND
-        # pane, but that pane is not a control element: a default (control view) FindAll by its
-        # class returns nothing, which made the earlier host-by-host search a no-op (probe
-        # 2026-11-29: 0 hosts in every state, while this search found the 360-node page at once,
-        # with RDP connected and disconnected, on a tab opened seconds before).
-        $cacheContext = $cache.Activate()
-        try { $docs = @($target.FindAll($scope::Descendants, $document)) }
-        finally { $cacheContext.Dispose() }
-        $documentElement = SelectPage $docs
-        if ($null -ne $documentElement) {
-            $nodes.Clear()
-            Walk $documentElement -1 0
-            $page = One @(ScopedClass $nodes[0] 'cases-inbox') 'page_layout'
-        } else {
-            # Chrome builds the web-content tree on demand. A read-only hit-test inside the
-            # window's content area asks for it (trial 2026-11-29). Nothing is focused or invoked.
-            try {
-                if (-not $windowRect.IsEmpty -and $windowRect.Width -gt 0 -and $windowRect.Height -gt 0) {
-                    [void]$ae::FromPoint([System.Windows.Point]::new(
-                        [Math]::Floor($windowRect.X + $windowRect.Width / 2), [Math]::Floor($windowRect.Y + $windowRect.Height * 0.6)))
-                }
-            } catch { }
-            Start-Sleep -Milliseconds 400
-        }
     }
-    if ($null -eq $page) { Refuse 'seller_document' }
-    $documentRect = $nodes[0].Rect
-    if ($documentRect.IsEmpty -or $documentRect.Width -lt 1000 -or @(ScopedClass $page 'case-folders-mobile').Count) {
-        Refuse 'mobile_layout'
-    }
-    AccountIdentity $nodes[0]
-
-    if ($Mode -ceq 'inbox') {
-        $result.data = ReadInbox $page $match.url
-    } else {
-        $textPattern = $null
-        if (-not $documentElement.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)) {
-            Refuse 'document_text'
-        }
-        $result.data = ReadThread $page ($textPattern.DocumentRange.GetText(-1))
-    }
-    if ((ReadAddress $target) -cne $match.url) { Refuse 'address_changed' }
 } catch {
     $result.Remove('data')
     # Keep failures deterministic. Exceptions from providers may contain page text.

@@ -1,0 +1,603 @@
+import copy
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import cs_reply_uia as sender
+import cs_reply_uia_runner as runner
+import cs_uia_reader as reader
+
+ORDER = '000-1234567-1234567'
+BODY = 'Approved response.\nSecond line.'
+TASK = dict(id='sample-task', kind='SEND', storeIndex=1, amazonOrderId=ORDER,
+            payload=dict(buyerName='Fixture buyer', body=BODY, answers=dict(text='Fixture incoming')), bodySha256=sender.sha(BODY),
+            deadline='2090-12-31T23:59:59Z', approvedAt='2090-12-31T12:00:00Z')
+BUYER = dict(author='buyer', time='1:00 PM', text='Fixture incoming')
+SELLER = dict(author='seller', time='1:01 PM', text=BODY)
+RECT = dict(x=100, y=100, width=100, height=40, offscreen=False, centerHitsRow=True)
+PERMIT = dict(permit='fixture-permit', issuedAt='2000-01-01T00:00:00Z',
+              expiresAt='2000-01-01T00:00:30Z', ttlSeconds=30)
+
+
+def element(name, kind='Button'):
+    is_edit = kind == 'Edit'
+    return dict(type=kind, name=name, enabled=True, focused=False, rect=RECT, hitTrace=[],
+                **{'class': 'editor-textarea fake-kat-textarea' if is_edit else 'fixture',
+                   'patterns': ['ValuePatternIdentifiers.Pattern'] if is_edit else []})
+
+
+class AbruptCrash(BaseException):
+    pass
+
+
+class FakeDesktop:
+    cleanup_errors = ()
+    tab_closed = True
+
+    def __init__(self):
+        self.events = []
+        self.buyer = TASK['payload']['buyerName']
+        self.order = ORDER
+        self.case = 'cc=case-fixture'
+        self.inbox_buyer = self.buyer
+        self.messages = [BUYER]
+        self.open_value = ''
+        self.value = ''
+        self.focus = False
+        self.processing = False
+        self.send_enabled = True
+        self.sent = None
+        self.document = '0,4'
+        self.corrupt_paste = False
+        self.crash_on_send = False
+        self.reloaded = False
+        self.keep_document = False
+        self.write_offscreen = False
+        self.scroll_supported = True
+        self.on_scroll = lambda: None
+        self.close_control = None
+        self.fail_clear = False
+        self.elapsed = 0
+
+    def start(self):
+        self.events.append('start')
+
+    def open(self, *, no_typing=False):
+        self.events.append('open_without_typing' if no_typing else 'open')
+        return self.read('reply-inbox')
+
+    def foreground(self, mode, snap=None):
+        return snap if snap is not None else self.read(mode)
+
+    def read(self, mode):
+        self.events.append('read:' + mode)
+        common = dict(tabKey='0,1', documentKey=self.document, foreground=True)
+        if mode == 'tab':
+            return common
+        if mode == 'reply-inbox':
+            row = dict(buyer=self.inbox_buyer, active=False, date='Nov 29, 2026', preview='fixture',
+                       overSla=False, unread=False, rect=RECT)
+            return dict(**common, counters=dict(responseNeeded=1), rows=[row],
+                        pagination=dict(page=1, hasPrevious=False, hasNext=False))
+        reply = dict(caseKey=self.case, processing=self.processing, write=None, field=None, send=None,
+                     value=None, wheelPoint={'x': 100, 'y': 300}, scope=None, close=None, scrolled=False)
+        if mode == 'composer':
+            reply.update(field=dict(element('Reply', 'Edit'), focused=self.focus), value=self.value,
+                         send=dict(element('Send'), enabled=self.send_enabled), close=self.close_control,
+                         scope={'type': 'Group', 'class': 'case-panel case-message-panel', 'historyClass': 'case-messages',
+                                'composerClass': 'case-message-view-composer', 'editorClass': 'editor',
+                                'sendWrapperClass': 'send-message-button', 'dismissWrapperClass': ''})
+        else:
+            reply['write'] = element('Write Message')
+            if self.write_offscreen:
+                reply['write']['rect'] = dict(RECT, offscreen=True, centerHitsRow=False)
+        return dict(**common, buyer=self.buyer, order=self.order, messages=list(self.messages),
+                    controls=dict(writeMessage=True, templates=False, resolve=False), reply=reply)
+
+    def click(self, control, *, final_check=None):
+        sender.point(control)
+        if final_check:
+            self.events.append('guard')
+            final_check()
+        if control.get('name') == 'Send' and self.crash_on_send:
+            raise AbruptCrash
+        name = control.get('name', 'inbox_row')
+        self.events.append(name)
+        if name == 'Write Message':
+            self.value = self.open_value
+        if name == 'Reply':
+            self.focus = True
+
+    def zoom_out(self):
+        self.events.append('zoom_out')
+        self.write_offscreen = False
+
+    def scroll_item(self, mode, snap, name):
+        self.events.append('scroll-item:' + name)
+        if self.scroll_supported:
+            self.write_offscreen = False
+        self.on_scroll()
+        return self.scroll_supported
+
+    def wheel(self, coordinates):
+        self.events.append(('wheel', coordinates))
+        self.write_offscreen = False
+        self.on_scroll()
+
+    def prepare_paste(self, body):
+        self.clipboard = body
+
+    def paste(self):
+        self.events.append('paste')
+        self.value = 'mismatch' if self.corrupt_paste else self.clipboard.replace('\n', '\r\n')
+
+    def clear(self):
+        self.events.append('clear')
+        if not self.fail_clear:
+            self.value = ''
+
+    def reload(self):
+        self.events.append('reload')
+        self.reloaded = True
+        if not self.keep_document:
+            self.document = '0,5'
+        if self.sent:
+            self.messages.append(self.sent)
+
+    def close(self):
+        self.events.append('close')
+
+
+class ReplyTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'state.json'
+        self.state = dict(claimToken='fixture-token')
+        self.desktop = FakeDesktop()
+        self.permit = Mock(side_effect=self.issue_permit)
+        self.switch = Mock(return_value='live')
+        patcher = patch.object(sender.time, 'sleep')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def issue_permit(self, **kwargs):
+        self.desktop.events.append('permit')
+        return PERMIT
+
+    def execute(self, mode='live', task=TASK):
+        if mode == 'dry-run':
+            self.switch.return_value = mode
+        return sender.Reply(task, self.desktop, self.path, self.state, mode, self.permit, self.switch).run()
+
+    def assert_stopped(self, code, outcome='NOT_ATTEMPTED'):
+        result = self.execute()
+        self.assertEqual((result['outcome'], result['error']), (outcome, code))
+        self.assertNotIn('Send', self.desktop.events)
+        self.assertEqual(self.desktop.events[-1], 'close')
+        return result
+
+    def test_exact_order_identity(self):
+        self.desktop.order = '111-1234567-1234567'
+        self.assert_stopped('thread_identity_mismatch')
+        self.assertNotIn('Write Message', self.desktop.events)
+
+    def test_exact_buyer_identity(self):
+        self.desktop.buyer += ' extra'
+        self.assert_stopped('thread_identity_mismatch')
+
+    def test_body_already_present_in_buyer_message(self):
+        self.desktop.messages = [dict(BUYER, text='quoted ' + BODY), BUYER]
+        self.assert_stopped('approved_body_already_present')
+
+    def test_seller_last(self):
+        self.desktop.messages.append(dict(SELLER, text='Different reply'))
+        self.assert_stopped('seller_already_last')
+
+    def test_processing_response_stops(self):
+        self.desktop.processing = True
+        self.assert_stopped('response_processing')
+
+    def test_field_not_empty_preserves_existing_draft(self):
+        self.desktop.open_value = 'Existing draft'
+        self.assert_stopped('composer_not_empty')
+        self.assertNotIn('paste', self.desktop.events)
+        self.assertNotIn('clear', self.desktop.events)
+
+    def test_missing_field_focus_never_pastes(self):
+        original = self.desktop.click
+
+        def lose_focus(control, **kwargs):
+            original(control, **kwargs)
+            self.desktop.focus = False
+
+        self.desktop.click = lose_focus
+        self.assert_stopped('paste_focus_unproven')
+        self.assertNotIn('paste', self.desktop.events)
+
+    def test_dry_run_clears_and_proves_empty_and_never_requests_permit(self):
+        result = self.execute('dry-run')
+        self.assertEqual(result['error'], 'dry_run_completed')
+        self.assertTrue(result['result']['readbackMatched'])
+        self.assertTrue(result['result']['fieldEmpty'])
+        self.assertFalse(json.loads(self.path.read_text())['draftPossible'])
+        self.assertNotIn('Send', self.desktop.events)
+        self.permit.assert_not_called()
+
+    def test_scroll_item_rechecks_control_before_clicking(self):
+        self.desktop.write_offscreen = True
+        result = self.execute('dry-run')
+        self.assertEqual(result['error'], 'dry_run_completed')
+        at = self.desktop.events.index('scroll-item:write')
+        self.assertEqual(self.desktop.events[at:at + 3], ['scroll-item:write', 'read:reply', 'Write Message'])
+        adjustment, = result['result']['fit']['write']
+        self.assertEqual(adjustment['method'], 'ScrollItemPattern')
+        self.assertTrue(adjustment['before']['offscreen'])
+        self.assertTrue(adjustment['after']['centerHitsRow'])
+
+    def test_wheel_rechecks_write_and_uses_hit_tested_thread_point(self):
+        self.desktop.write_offscreen = True
+        self.desktop.scroll_supported = False
+        result = self.execute('dry-run')
+        self.assertEqual(result['error'], 'dry_run_completed')
+        at = self.desktop.events.index(('wheel', (100, 300)))
+        self.assertEqual(self.desktop.events[at:at + 3], [('wheel', (100, 300)), 'read:reply', 'Write Message'])
+        self.assertEqual(result['result']['fit']['write'][-1]['method'], 'mouse wheel')
+
+    def test_both_scroll_paths_reverify_order(self):
+        for via_pattern in (True, False):
+            with self.subTest(via_pattern=via_pattern):
+                self.desktop = FakeDesktop()
+                self.desktop.write_offscreen = True
+                self.desktop.scroll_supported = via_pattern
+
+                def wrong_order():
+                    if via_pattern or ('wheel', (100, 300)) in self.desktop.events:
+                        self.desktop.order = '111-1234567-1234567'
+
+                self.desktop.on_scroll = wrong_order
+                self.assert_stopped('thread_identity_mismatch')
+                self.assertNotIn('Write Message', self.desktop.events)
+
+    def test_past_and_missing_deadlines_do_not_block_task(self):
+        sender.validate_task(dict(TASK, deadline='2000-01-01T00:00:00Z'))
+        missing = {k: v for k, v in TASK.items() if k != 'deadline'}
+        sender.validate_task(missing)
+        self.desktop.sent = SELLER
+        self.assertEqual(self.execute(task=missing)['outcome'], 'DONE')
+
+    def test_supervised_cannot_execute_live(self):
+        with self.assertRaisesRegex(sender.Refused, 'supervised_send_forbidden'):
+            sender.execute(TASK, self.path, self.state, 'live', self.permit, supervised=True)
+
+    def test_latest_buyer_message_must_match(self):
+        self.desktop.messages.append(dict(BUYER, text='Fixture follow-up'))
+        result = self.assert_stopped('last_buyer_message_differs')
+        self.assertEqual(result['result']['phase'], 'precheck')
+        self.assertNotIn('Write Message', self.desktop.events)
+
+    def test_missing_or_blank_answers_refuse(self):
+        for answers in (None, {}, {'text': '  '}):
+            task = dict(TASK, payload=dict(TASK['payload'], answers=answers))
+            self.assertEqual(self.execute(task=task)['error'], 'last_buyer_message_differs')
+        self.assertNotIn('paste', self.desktop.events)
+
+    def test_whitespace_and_minimum_length_for_containment(self):
+        for expected, actual, match in [
+            ('a  b', 'a\n b', True), ('Fixture', 'Fixture incoming', False),
+            ('A sufficiently long buyer message', 'A sufficiently long buyer message plus more', True),
+            ('A sufficiently long buyer message plus more', 'A sufficiently long buyer message', True),
+        ]:
+            with self.subTest(expected=expected, actual=actual):
+                task = dict(TASK, payload=dict(TASK['payload'], answers={'text': expected}))
+                reply = sender.Reply(task, self.desktop, self.path, self.state, 'live')
+                snapshot = self.desktop.read('reply')
+                snapshot['messages'] = [dict(BUYER, text=actual)]
+                if match:
+                    reply.precheck(snapshot)
+                else:
+                    with self.assertRaisesRegex(sender.Refused, 'last_buyer_message_differs'):
+                        reply.precheck(snapshot)
+
+    def test_readback_mismatch_clears_and_proves_empty(self):
+        self.desktop.corrupt_paste = True
+        result = self.assert_stopped('readback_hash_mismatch', 'FAILED')
+        self.assertTrue(result['result']['fieldEmpty'])
+        self.assertEqual(self.desktop.value, '')
+        self.assertEqual(result['result']['phase'], 'fill')
+        self.assertNotIn('sendClickedAt', result['result'])
+
+    def test_unproven_clear_is_draft_left(self):
+        self.desktop.fail_clear = True
+        self.desktop.corrupt_paste = True
+        result = self.assert_stopped('readback_hash_mismatch', 'FAILED')['result']
+        self.assertEqual(result['phase'], 'draft_left')
+        self.assertTrue(result['draftLeft'])
+        self.assertFalse(result['fieldEmpty'])
+        self.assertNotIn('sendClickedAt', result)
+
+    def test_permit_refused_clears_and_proves_empty(self):
+        self.permit.side_effect = sender.Refused('fixture refusal')
+        result = self.assert_stopped('permit_refused_or_expired', 'FAILED')
+        self.assertTrue(result['result']['fieldEmpty'])
+        self.assertNotIn('sendIntent', json.loads(self.path.read_text()))
+
+    def test_switch_can_stop_after_permit_before_durable_arm(self):
+        def issue(**kwargs):
+            self.switch.return_value = 'off'
+            return PERMIT
+
+        self.permit.side_effect = issue
+        self.assert_stopped('permit_or_live_switch_expired', 'FAILED')
+        self.assertNotIn('sendIntent', self.state)
+
+    def test_only_guard_and_final_check_between_permit_and_click(self):
+        self.desktop.sent = SELLER
+        self.assertEqual(self.execute()['outcome'], 'DONE')
+        at = self.desktop.events.index('permit')
+        self.assertEqual(self.desktop.events[at-1:at+3], ['read:composer', 'permit', 'guard', 'Send'])
+
+    def test_expiry_margin_refuses_click_even_after_durable_marker(self):
+        original = sender.save
+
+        def save_then_wait(path, state):
+            original(path, state)
+            if state.get('sendIntent'):
+                self.desktop.elapsed = 28
+
+        with patch.object(sender.time, 'monotonic', side_effect=lambda: self.desktop.elapsed), \
+             patch.object(sender, 'save', side_effect=save_then_wait):
+            result = self.assert_stopped('permit_or_live_switch_expired', 'FAILED')['result']
+        self.assertEqual(result['phase'], 'fill')
+        self.assertNotIn('sendClickedAt', result)
+        self.assertNotIn('sendIntent', self.state)
+
+    def test_hub_clock_starts_when_response_arrives(self):
+        self.desktop.sent = SELLER
+        original = self.desktop.click
+
+        def permit(**kwargs):
+            self.desktop.elapsed = 10
+            return PERMIT
+
+        def click(control, **kwargs):
+            if control.get('name') == 'Send':
+                self.desktop.elapsed = 12
+            return original(control, **kwargs)
+
+        def reload():
+            self.desktop.elapsed = 19
+            FakeDesktop.reload(self.desktop)
+
+        self.permit.side_effect = permit
+        self.desktop.click = click
+        self.desktop.reload = reload
+        with patch.object(sender.time, 'monotonic', side_effect=lambda: self.desktop.elapsed):
+            proof = self.execute()['result']['sentVerification']
+        self.assertEqual(proof['sentAt'], '2000-01-01T00:00:02+00:00')
+        self.assertEqual(proof['observedAt'], '2000-01-01T00:00:09+00:00')
+
+    def test_second_send_refused_even_after_completion(self):
+        self.state.update(sendIntent='2026-11-29T22:00:00Z', phase='send_verified')
+        self.assertEqual(self.execute()['outcome'], 'UNKNOWN')
+        self.assertEqual(self.desktop.events, [])
+
+    def test_crash_after_fsync_before_click_does_not_resend(self):
+        self.desktop.crash_on_send = True
+        with self.assertRaises(AbruptCrash):
+            self.execute()
+        self.state = json.loads(self.path.read_text())
+        self.assertIn('sendIntent', self.state)
+        self.assertEqual(self.state['phase'], 'send')
+        self.assertEqual(self.execute()['outcome'], 'UNKNOWN')
+        self.assertNotIn('Send', self.desktop.events)
+        self.permit.assert_called_once()
+
+    def test_text_after_reload_only_in_buyer_message_does_not_count(self):
+        self.desktop.sent = dict(SELLER, author='buyer')
+        result = self.execute()
+        self.assertEqual(result['outcome'], 'UNKNOWN')
+        self.assertEqual(self.desktop.events.count('Send'), 1)
+        self.assertNotIn('sentVerification', result['result'])
+        self.assertEqual(result['result']['phase'], 'verify')
+        self.assertTrue(result['result']['sendClickedAt'])
+
+    def test_reload_must_change_document(self):
+        self.desktop.sent = SELLER
+        self.desktop.keep_document = True
+        self.assertEqual(self.execute()['outcome'], 'UNKNOWN')
+
+    def test_send_done_requires_thread_proof_and_durable_permit_link(self):
+        self.desktop.sent = SELLER
+        result = self.execute()
+        self.assertEqual(result['outcome'], 'DONE')
+        proof = result['result']['sentVerification']
+        self.assertEqual(proof['permit'], PERMIT['permit'])
+        self.assertEqual(proof['bodySha256'], TASK['bodySha256'])
+        self.assertTrue(proof['afterReload'] and proof['sellerMessageVisible'] and proof['followsBuyerMessage'])
+        self.assertEqual(self.desktop.events.count('Send'), 1)
+        self.assertEqual(self.desktop.events.count('reload'), 1)
+        self.assertNotIn('permit', json.loads(self.path.read_text())['evidence'])
+
+    def test_disabled_send_never_gets_permit(self):
+        self.desktop.send_enabled = False
+        self.assert_stopped('control_missing_or_disabled', 'FAILED')
+        self.permit.assert_not_called()
+
+    def test_hit_test_failure_never_clicks_row_or_field(self):
+        with patch.dict(RECT, centerHitsRow=False):
+            with patch.object(sender.worker, 'UIA_ZOOM_OUT_MAX', 0):
+                self.assert_stopped('buyer_row_not_visible')
+        self.assertNotIn('inbox_row', self.desktop.events)
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for target, value in [('STATE', Path(folder.name)), ('mode_switch', Mock(return_value='live'))]:
+            patcher = patch.object(sender, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.hours = patch.object(reader, 'require_live_hours')
+        self.hours.start()
+        self.addCleanup(self.hours.stop)
+
+    def test_off_checks_in_and_ignores_returned_tasks(self):
+        with patch.object(runner, 'hub', return_value=[TASK]) as hub:
+            self.assertEqual(runner.run('off'), 'off')
+            hub.assert_called_once_with('cs_tasks_list', store_index=1, kind='SEND', executor_mode='off')
+
+    def test_mode_mismatch_still_checks_in_with_actual_file_mode(self):
+        with patch.object(runner, 'hub', return_value=[TASK]) as hub:
+            with self.assertRaisesRegex(sender.Refused, 'mode_switch_mismatch'):
+                runner.run('off', required_mode='live')
+            hub.assert_called_once_with('cs_tasks_list', store_index=1, kind='SEND', executor_mode='off')
+
+    def test_runner_prefers_oldest_deadline_and_missing_sorts_last(self):
+        absent = dict(TASK, id='missing', deadline=None)
+        old = dict(TASK, id='old', deadline='2000-01-01T00:00:00Z')
+        with patch.object(runner, 'hub', return_value=[absent, TASK, old]) as hub, \
+             patch.object(runner, 'run_live_task', return_value='DONE') as execute:
+            self.assertEqual(runner.run('live'), 'DONE')
+            execute.assert_called_once_with(old)
+            self.assertEqual(sorted([absent, TASK, old], key=runner.deadline_key), [old, TASK, absent])
+            hub.assert_called_once_with('cs_tasks_list', store_index=1, kind='SEND', executor_mode='live')
+
+    def test_runner_dry_run_checks_in_then_reads_without_writes(self):
+        sender.mode_switch.return_value = 'dry-run'
+        desktop = FakeDesktop()
+        with patch.object(runner, 'hub', return_value=[TASK]) as hub, patch.object(sender, 'Desktop', return_value=desktop):
+            self.assertEqual(runner.run('dry-run', TASK['id']), 'dry_run_completed')
+        self.assertEqual([c.args for c in hub.call_args_list], [('cs_tasks_list',), ('cs_tasks_list',)])
+        self.assertEqual(hub.call_args_list[0].kwargs['executor_mode'], 'dry-run')
+        self.assertNotIn('executor_mode', hub.call_args_list[1].kwargs)
+        self.assertNotIn('Send', desktop.events)
+
+    def test_claim_one_then_report_with_same_token(self):
+        claim = dict(TASK, status='CLAIMED', payloadJson=json.dumps(TASK['payload']), claimToken='fixture-token')
+        report = dict(outcome='FAILED', result={'phase': 'fill'}, error='fixture')
+        with patch.object(runner, 'hub', side_effect=[[TASK], claim, {'ok': True}]) as hub, \
+             patch.object(sender, 'execute', return_value=report) as execute:
+            self.assertEqual(runner.run('live'), 'FAILED')
+            execute.assert_called_once()
+        self.assertEqual([call.args[0] for call in hub.call_args_list],
+                         ['cs_tasks_list', 'cs_task_claim', 'cs_task_complete'])
+        self.assertEqual(hub.call_args.kwargs['claim_token'], 'fixture-token')
+        self.assertNotIn('claimToken', json.loads((sender.STATE / 'sample-task.json').read_text()))
+
+    def test_recovery_after_click_intent_reports_unknown_and_does_not_claim(self):
+        with sender.journal(TASK['id']) as (path, state):
+            sender.save(path, dict(sendIntent='2026-11-29T22:00:00Z', claimToken='fixture-token'))
+        with patch.object(runner, 'hub', side_effect=[[], {'ok': True}]) as hub:
+            self.assertEqual(runner.run('live'), 'UNKNOWN')
+            self.assertEqual(hub.call_count, 2)
+            self.assertEqual(hub.call_args.args, ('cs_task_complete',))
+            self.assertEqual(hub.call_args.kwargs['outcome'], 'UNKNOWN')
+        self.assertIn('sendIntent', json.loads(path.read_text()))
+
+    def test_competing_per_task_lock_refuses(self):
+        with sender.journal(TASK['id']):
+            with self.assertRaisesRegex(sender.Refused, 'task_already_running'):
+                with sender.journal(TASK['id']):
+                    self.fail('second writer entered')
+
+
+class SupervisedTest(unittest.TestCase):
+    def test_explore_opens_and_dismisses_composer_without_paste_or_hub_write(self):
+        desktop = FakeDesktop()
+        desktop.close_control = element('Cancel')
+        status = {'stale': False, 'threads': [dict(order=ORDER, storeIndex=1, status='response_needed')],
+                  'notIngested': []}
+        hub = Mock(return_value=status)
+        with patch.object(sender, 'Desktop', return_value=desktop):
+            result = sender.supervised_explore(ORDER, desktop.buyer, hub)
+        hub.assert_called_once_with('cs_inbox_status')
+        self.assertEqual(desktop.events, ['start', 'open_without_typing', 'read:reply-inbox', 'inbox_row',
+                                          'read:reply', 'Write Message', 'read:composer', 'Cancel', 'read:reply',
+                                          'close'])
+        self.assertEqual(result['composer']['close']['name'], 'Cancel')
+        self.assertTrue(result['fieldEmpty'])
+        self.assertTrue(result['tabClosed'])
+
+    def test_explore_refuses_absent_order_before_opening_screen(self):
+        hub = Mock(return_value={'stale': False, 'threads': [], 'notIngested': []})
+        with patch.object(sender, 'Desktop') as desktop:
+            with self.assertRaisesRegex(sender.Refused, 'order_not_waiting'):
+                sender.supervised_explore(ORDER, 'Fixture buyer', hub)
+            desktop.assert_not_called()
+
+    def test_dry_run_requires_exact_task_present_in_live_response(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(sender, 'STATE', Path(folder)), \
+             patch.object(sender, 'Desktop') as desktop:
+            with self.assertRaisesRegex(sender.Refused, 'task_not_waiting_for_automatic_send'):
+                sender.supervised_dry_run('different-task', Mock(return_value=[TASK]))
+            desktop.assert_not_called()
+
+
+class ConnectedGuardTest(unittest.TestCase):
+    def test_active_owner_or_reconnect_refused(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        winrm = Mock()
+        with patch.object(reader, 'require_live_hours'), patch.object(sender.lease, 'locked'), \
+             patch.object(sender.lease, 'guard'), patch.object(sender.worker, 'transport_owner') as owner:
+            owner.return_value = None
+            winrm.run_cmd.return_value = SimpleNamespace(status_code=0, std_out=b'USERNAME\n user console 2 Active')
+            with self.assertRaisesRegex(sender.Refused, 'windows_session_busy'):
+                desktop.guard(winrm, connected=False)
+            winrm.run_cmd.return_value.std_out = b'USERNAME\n user 2 Disc'
+            desktop.guard(winrm, connected=False)
+            owner.return_value = desktop.owner
+            winrm.run_cmd.return_value.std_out = b'USERNAME\n user rdp-tcp#1 2 Active'
+            desktop.guard(winrm)
+            winrm.run_cmd.return_value.std_out = b'USERNAME\n user rdp-tcp#2 2 Active'
+            with self.assertRaisesRegex(sender.Refused, 'windows_rdp_session_changed'):
+                desktop.guard(winrm)
+
+
+class ComposerEnvelopeTest(unittest.TestCase):
+    def test_scroll_requires_own_guard_and_named_mode_control(self):
+        scope = dict(buyer=TASK['payload']['buyerName'], order=ORDER, tabKey='0,1',
+                     documentKey='0,4', caseKey='cc=fixture', control='write')
+        for mode, guard, target in [
+            ('reply', None, 'write'), ('reply', Mock(), 'field'), ('composer', Mock(), 'write'),
+            ('composer', Mock(), 'close'), ('inbox', Mock(), 'send'), ('composer', Mock(), 'template'),
+        ]:
+            with self.subTest(mode=mode, target=target), self.assertRaisesRegex(ValueError, 'scroll scope'):
+                reader.read(mode, guard=guard, scroll=dict(scope, control=target))
+
+    def test_opening_saved_route_uses_only_navigation_and_hit_tested_ok(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        with patch.object(desktop, 'hands') as hands, patch.object(desktop, 'click') as click, \
+             patch.object(desktop, 'read', side_effect=[
+                 dict(ready=True, open=element('OK')), {'tabKey': '0,1'}, 'inbox'
+             ]), patch.object(sender.worker, 'own_tab_in_front', return_value=True), \
+             patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
+            self.assertEqual(desktop.open(no_typing=True), 'inbox')
+        click.assert_called_once_with(element('OK'))
+        self.assertEqual([call.args[0] for call in hands.call_args_list], ['key', 'shot'])
+
+
+    def test_composer_back_requires_the_measured_dismiss_wrapper(self):
+        data = FakeDesktop().read('composer')
+        data['reply']['close'] = dict(element('Exit editor'), **{'class': 'button'})
+        raw = dict(id='request', mode='composer', data=data)
+        with self.assertRaisesRegex(ValueError, 'composer dismiss control'):
+            reader.validate(raw, 'request', 'composer')
+        data['reply']['scope']['dismissWrapperClass'] = 'case-message-composer-back-to-experience-selection'
+        self.assertEqual(reader.validate(raw, 'request', 'composer'), data)
+
+    def test_requires_the_exact_send_label_and_value_pattern(self):
+        data = FakeDesktop().read('composer')
+        data['messages'][0] = dict(BUYER)
+        raw = dict(id='request', mode='composer', data=data)
+        self.assertEqual(reader.validate(raw, 'request', 'composer'), data)
+        for field, key, value in [('send', 'name', 'Resolve'), ('field', 'patterns', []),
+                                  ('field', 'class', 'placeholder'), ('scope', 'composerClass', 'unrelated')]:
+            changed = copy.deepcopy(raw)
+            changed['data']['reply'][field][key] = value
+            with self.assertRaises(ValueError):
+                reader.validate(changed, 'request', 'composer')
