@@ -5,7 +5,9 @@ import datetime as dt
 import hashlib
 import json
 import signal
+import subprocess
 import sys
+import time
 from uuid import uuid4
 
 import cs_reply_uia as sender
@@ -173,6 +175,22 @@ def run_live_task(task):
         return report_claim(path, state, tid)
 
 
+MAIL_CHECK = 'cs_mail_publish.py'
+MAIL_LOCK = '/tmp/cs-mail-inbox.lock'  # the same lock the every-minute mail cron takes
+
+
+def confirm_by_mail(wait=45):
+    """After a Send click: give Amazon's confirmation email time to arrive, then run the
+    mail check now, so the hub closes the case in about a minute instead of waiting for
+    the ten-minute schedule. Read-only towards Amazon; best effort, never an error."""
+    try:
+        time.sleep(wait)
+        subprocess.run(['/usr/bin/flock', '-w', '90', MAIL_LOCK, sys.executable, str(worker.SCRIPTS / MAIL_CHECK)],
+                       timeout=300, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=['dry-run', 'live'], help='require mode explicitly or use the mode file')
@@ -181,7 +199,10 @@ def main():
     try:
         sender.require(args.task_id is None or sender.TASK_ID.fullmatch(args.task_id), 'invalid_task_id')
         mode = sender.mode_switch()
-        print(run(mode, args.task_id, required_mode=args.mode))
+        outcome = run(mode, args.task_id, required_mode=args.mode)
+        print(outcome, flush=True)
+        if outcome in ('DONE', 'UNKNOWN'):
+            confirm_by_mail()
         return 0
     except Exception as exc:
         print(sender.error_code(exc), file=sys.stderr)

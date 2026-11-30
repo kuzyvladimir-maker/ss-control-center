@@ -1,5 +1,6 @@
 import copy
 import json
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -538,6 +539,22 @@ class RunnerTest(unittest.TestCase):
             with patch.object(sender.lease, 'locked'), patch.object(sender.lease, 'read', return_value=held), \
                  patch.object(runner.worker, 'transport_owner', return_value=transport):
                 self.assertIs(runner.screen_free(), expected)
+
+    def test_mail_is_checked_at_once_only_after_a_send_click(self):
+        for outcome, expected in (('DONE', 1), ('UNKNOWN', 1), ('FAILED', 0), ('NOT_ATTEMPTED', 0),
+                                  ('no_eligible_task', 0), ('screen_busy', 0), ('off', 0)):
+            with patch.object(runner, 'run', return_value=outcome), patch.object(runner, 'confirm_by_mail') as mail, \
+                 patch.object(sys, 'argv', ['runner']), patch('builtins.print'):
+                self.assertEqual(runner.main(), 0)
+            self.assertEqual(mail.call_count, expected, outcome)
+
+    def test_mail_check_takes_the_cron_lock_and_never_raises(self):
+        with patch.object(runner.time, 'sleep') as sleep, patch.object(runner.subprocess, 'run', side_effect=OSError('x')) as proc:
+            runner.confirm_by_mail()
+        sleep.assert_called_once_with(45)
+        command = proc.call_args.args[0]
+        self.assertEqual(command[:4], ['/usr/bin/flock', '-w', '90', '/tmp/cs-mail-inbox.lock'])
+        self.assertTrue(command[-1].endswith('cs_mail_publish.py'))
 
     def test_recovery_after_click_intent_reports_unknown_and_does_not_claim(self):
         with sender.journal(TASK['id']) as (path, state):

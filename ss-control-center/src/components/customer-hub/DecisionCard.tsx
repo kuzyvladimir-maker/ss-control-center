@@ -129,6 +129,7 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
     const head = "Approved — NOT sent yet";
     if (send.approvalExpired) return { tone: "wait", head: "Approval expired — approve again", title: "This approval is older than 24 hours", detail: "Nothing is sent on an approval that old. Read the reply once more and approve it again, or send it yourself." };
     if (!auto?.enabled) return { tone: "wait", head, title: "Approved, NOT sent — auto-send is off", detail: "Nothing has gone to the buyer. Turn auto-send on and the VPS agent sends it, or take it back and send it yourself." };
+    if (auto.nightPause) return { tone: "wait", head, title: "Approved, NOT sent yet — it goes out after 8:00 AM Eastern", detail: "The sender works 8 AM to 10 PM Eastern. Nothing has gone to the buyer; to send it now, take it back and send it yourself." };
     if (!auto.executorLive) return { tone: "wait", head, title: "Approved, NOT sent yet — the sender is not on duty", detail: "Nothing has gone to the buyer. The reply goes out as soon as the sender on the VPS is running; to send it yourself, take it back first." };
     return { tone: "wait", head, title: "Approved, NOT sent yet — the VPS agent takes it within a few minutes", detail: "It types the reply in Seller Central, presses Send once, and this line changes to “Sent”." };
   }

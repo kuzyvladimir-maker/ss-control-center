@@ -175,7 +175,7 @@ const CARD_TINT: Record<StatusTone, string> = {
  * Where the case stands, as one line: whose move it is. An approved reply
  * shows who sends it (the VPS agent or the owner) and how that is going.
  */
-function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; tone: StatusTone; mine: boolean } {
+function statusBadge(item: OpenCaseItem, autoSendOn: boolean, night = false): { label: string; tone: StatusTone; mine: boolean } {
   const stuck = item.urgencyFlags?.includes("send_stuck");
   // `mine` = the owner has something to do; otherwise the hub or the sender is on it.
   const yours = (label: string, tone: StatusTone) => ({ label, tone, mine: true });
@@ -187,6 +187,8 @@ function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; 
       if (item.sendMode === "manual") return yours("Approved · you send it", "plain");
       if (item.sendApprovalExpired) return yours("Approval expired · approve again", "act");
       if (!autoSendOn) return yours("Approved · NOT sent, auto-send is off", "act");
+      // The sender rests 10 PM–8 AM Eastern: a reply approved at night is waiting, not stuck.
+      if (night) return theirs("Approved · goes out after 8 AM ET", "plain");
       return stuck ? yours("NOT sent · waiting too long", "bad") : theirs("Approved · NOT sent yet", "plain");
     case "MANUAL":
       return yours("Approved · you send it", "plain");
@@ -237,6 +239,7 @@ export default function OpenCasesPanel({
   const [internalFilter, setInternalFilter] = useState<QueueFilter>("all");
   const autoSend = useAutoSend();
   const autoSendOn = Boolean(autoSend.state?.enabled);
+  const night = Boolean(autoSend.state?.nightPause);
   const nowMs = useSyncExternalStore(
     subscribeClock,
     getClockSnapshot,
@@ -342,7 +345,7 @@ export default function OpenCasesPanel({
   const nextMine = (() => {
     for (let step = 1; step <= activeCases.length; step++) {
       const m = activeCases[(Math.max(position, -1) + step) % activeCases.length];
-      if (idOf(m) !== selectedCaseId && statusBadge(m, autoSendOn).mine) return m;
+      if (idOf(m) !== selectedCaseId && statusBadge(m, autoSendOn, night).mine) return m;
     }
     return null;
   })();
@@ -357,8 +360,8 @@ export default function OpenCasesPanel({
     if (!selectedCaseId || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return;
     window.requestAnimationFrame(() => topRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" }));
   }, [selectedCaseId]);
-  const yourMove = filteredActiveCases.filter((m) => statusBadge(m, autoSendOn).mine);
-  const inProgress = filteredActiveCases.filter((m) => !statusBadge(m, autoSendOn).mine);
+  const yourMove = filteredActiveCases.filter((m) => statusBadge(m, autoSendOn, night).mine);
+  const inProgress = filteredActiveCases.filter((m) => !statusBadge(m, autoSendOn, night).mine);
 
   /**
    * The queue as cards on half-tones: the tone says whose move it is, the
@@ -370,7 +373,7 @@ export default function OpenCasesPanel({
         const id = idOf(item);
         const selected = Boolean(id && selectedCaseId === id);
         const countdown = formatCountdown(liveHoursLeft(item, nowMs));
-        const status = statusBadge(item, autoSendOn);
+        const status = statusBadge(item, autoSendOn, night);
         return (
           <li key={`${id}:${item.order || "no-order"}`}>
             <button
@@ -425,7 +428,7 @@ export default function OpenCasesPanel({
           <ol className="order-last flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] sm:order-none sm:w-auto sm:flex-1 sm:flex-wrap sm:overflow-visible sm:pb-0 [&::-webkit-scrollbar]:hidden">
             {activeCases.map((m) => {
               const id = idOf(m);
-              const st = statusBadge(m, autoSendOn);
+              const st = statusBadge(m, autoSendOn, night);
               const here = id === selectedCaseId;
               return (
                 <li key={id} className="shrink-0">

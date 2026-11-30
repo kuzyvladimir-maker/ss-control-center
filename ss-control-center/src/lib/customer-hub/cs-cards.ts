@@ -137,7 +137,9 @@ function mainOffersMoney(cardJson: string, shown: string): boolean {
 
 async function sendNoteRu(mode: SendMode): Promise<string> {
   if (mode === "manual") return "Ответ утверждён. Отправьте этот текст сами в Seller Central — хаб закроет обращение, когда придёт письмо-подтверждение Amazon.";
-  return (await autoSendState(prisma)).executorLive
+  const auto = await autoSendState(prisma);
+  if (auto.nightPause) return "Ответ утверждён, но ЕЩЁ НЕ ОТПРАВЛЕН: отправщик работает с 8:00 до 22:00 по восточному времени. Ответ уйдёт утром после 8:00.";
+  return auto.executorLive
     ? "Ответ утверждён. Агент на VPS отправит его в Seller Central в ближайшие минуты и подтвердит, что текст виден в переписке."
     : "Ответ утверждён и стоит в очереди на автоотправку. Отправщик на VPS сейчас не на связи — ответ уйдёт, как только он заработает.";
 }
