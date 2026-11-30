@@ -147,3 +147,5 @@ The Set product type dialog, the AI dialog, the card chip and the save APIs acce
 - **Сохранение `rateOverrides` при ошибке `buySelected`:** неудачные строки при массовой покупке не теряют выбранный оператором тариф.
 - **Merged Orders (`merge/buy`):** переведён на ретрай пустого пула и `matchLiveRate`.
 - **Подтверждено владельцем:** `hasIncident` остаётся не подключённым в `plan/route.ts`, `budgetMax` отменён (`null`), правила `Live` (`$0` премия внутри окна, `summerCapDays`-пол, `chooseTodayOrMonday` `$3` / `>15%`) сохраняются.
+
+Что в тексте выше устарело: Monday-shift в `Live` **не отключён** (сравнивает понедельник тем же погодным движком), а перекотировка с весом льда из «Remaining before `live`» и «Caveat» сделана.

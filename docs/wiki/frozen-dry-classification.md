@@ -19,7 +19,7 @@
    - `frozen` → `FROZEN`
    - `chilled` / `refriger*` / `fridge` / `cold` → `CHILLED`
    - `dry` / `ambient` / `shelf` → `DRY`
-4. **Нет сигнала** → **`FROZEN`** (безопасный дефолт; на карточке выставляется флаг `unknown` — *«type unknown → treated as Frozen»*). В боевом режиме `Live` это **не останавливает** заказ, а страхует холодовую цепь до правки оператором.
+4. **Нет сигнала** → **`FROZEN`** (безопасный дефолт; на карточке выставляется флаг `unknown` — *«type unknown → treated as Frozen»*). В боевом режиме `Live` это **не останавливает** заказ, а страхует холодовую цепь до правки оператором. В `Summer` / `Shadow` заказ Amazon без тега и без override по-прежнему останавливается (`Missing Frozen/Dry tag`).
 
 ## Правило для заказа с несколькими строками (Mixed Orders)
 - Проверяется **каждая** строка заказа (старый баг «читать только `line_items[0]`» исправлен 2026-10-23).
@@ -28,7 +28,7 @@
 
 ## Правила по каналам
 - **Walmart:** эффективный класс **всегда принудительно `DRY`** (`FROZEN` и `CHILLED` на Walmart запрещены). Если у какой-либо строки Walmart-заказа есть **реальный** холодовый сигнал (`manual`, `legacy` или `tag` = `FROZEN`/`CHILLED`, не дефолт), выставляется флаг `walmartColdConflict = true` и на карточке показывается предупреждение.
-- **Прочие каналы (eBay, TikTok, Shopify, direct):** в legacy-ветке без тега по умолчанию считаются `Dry` (если не переопределено вручную).
+- **Прочие каналы (eBay, TikTok, Shopify, direct):** в `Summer` / `Shadow` без тега считаются `Dry` (если не переопределено вручную). В `Live` действует общий резолв: без сигнала такой заказ получает `FROZEN` и потолок транзита как у заморозки, поэтому сухим SKU этих каналов нужен класс `DRY` (ручной или тег).
 - **Режимы `Summer` / `Shadow`:** для обратной совместимости сохраняют legacy-вычисление `productType` по первой строке (`CHILLED`/`refrigerated`-тег засчитывается как `Frozen`, чтобы не вызывать стоп). В боевом **`Live`** закупкой управляет полный 3-классовый резолв.
 
 ## Управление в UI и API
@@ -47,6 +47,7 @@
 - **Связано с:** [Frozen Analytics](frozen-analytics.md), [Frozen shipping rules](frozen-shipping-rules.md), [Walmart ограничения](walmart-restrictions.md), [Реализация погодного движка](temp-class-rate-engine-implementation-2026-10-23.md)
 
 ## История
+- 2026-11-30: Уточнено по коду поведение заказов без тега в `Live` и в `Summer` / `Shadow`.
 - 2026-11-27: Статья обновлена с 2-классовой теговой стоп-логики на актуальную 3-классовую модель (`FROZEN / CHILLED / DRY`, приоритет `SkuTemperatureClass > ProductTypeOverride > Veeqo tag > FROZEN default`, mixed → strictest, Walmart forced `DRY` + `walmartColdConflict`).
 - 2026-10-30: `Chilled` добавлен во все диалоги ручной и AI-классификации ([shipping-chilled-manual-class-2026-10-30](shipping-chilled-manual-class-2026-10-30.md)).
 - 2026-10-23: Внедрены 3 класса, таблица `SkuTemperatureClass`, проверка всех строк заказа и безопасный дефолт `FROZEN`.

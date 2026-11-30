@@ -27,18 +27,20 @@
 5. **Выбор лучшей ставки** — канонический алгоритм в [Выбор ставки](shipping-rate-selection.md) (профиль `Live` с погодной таблицей, кулерами, доп. льдом и летним полом; откат в 1 клик на `Summer` v3.5; для Frozen/Chilled — [Ship Date Trick](ship-date-trick.md)). Проверка процентного бюджета (`budgetMax`) **отменена** — см. [budget-check-algorithm.md](budget-check-algorithm.md).
 6. **План** — запись в Prisma `ShippingPlan` и `ShippingPlanItem`. Оператор видит диагностику, погоду, кулер и доп. лёд, может отредактировать даты и выбрать тариф через `PickRateDialog`. Кнопка `clear` сбрасывает ручные даты и тариф и пересчитывает автоматический план.
 7. **Покупка** — `Buy label` на карточке или массовая `Buy selected` (`BUY_CONCURRENCY = 4`). Для Veeqo `buildBuyOverrideWithDates` передаёт в `/api/shipping/buy` обе даты в `BuyOverride`, в том числе при правке только дат. После частичного сбоя массовой покупки `retainFailedOrderKeys` сохраняет тарифы и ручные даты (`labelDateByOrder` и `shipDateByOrder`) для некупленных заказов. Ручные правки очищаются только у успешно купленных. Walmart покупается через `/api/shipping/walmart/buy`, NAN Health — через `/api/shipping/nan-buy` прямо из Command Center (любой перевозчик при `supportsAllCarriers`; PDF в Drive по `shipDate` и автопечать DYMO), ссылка `Open in Shopify` — запасной выход.
-8. **Перекотировка и покупка в Veeqo** — пуш финального веса (с учётом доп. льда и FedEx One Rate `+20%`), котировка по `physicalShipDate`, ретрай пустого пула, сопоставление через `matchLiveRate` и извлечение VAS из живого тарифа. Сервер применяет выбранную `labelDate` к `dispatch_date` в Veeqo перед `POST /shipping/shipments`, если дата в Veeqo отличается. Сама покупка — строго **1 POST, 0 retry**. Подробности в [каноне выбора тарифа, §7](shipping-rate-selection.md).
+8. **Перекотировка и покупка в Veeqo** — пуш финального веса (с учётом доп. льда и FedEx One Rate `+20%`), котировка по `physicalShipDate`, ретрай пустого пула, сопоставление через `matchLiveRate` и извлечение VAS из живого тарифа. До покупки сервер проверяет принадлежность allocation, отсутствие этикетки, защиты Still Frozen и ставит маркер покупки. Выбранная вручную или отличающаяся от `Ship` дата `Label` ставится в `dispatch_date` в Veeqo перед `POST /shipping/shipments`. Сама покупка — строго **1 POST, 0 retry**. Подробности в [каноне выбора тарифа, §7](shipping-rate-selection.md).
 9. **Сохранение после покупки в Veeqo** — PDF сохраняется в Google Drive по `physicalShipDate` в [папку дня фактической отгрузки](label-filename-format.md). Резервные варианты — локальный диск в dev и proxy `/api/shipping/label-pdf`. В employee note добавляется `Label: <labelDate> · 📅 SHIP ON <physicalShipDate>` при разных датах или `Ship: <physicalShipDate>` при совпадении. В Turso в `ShippingPlanItem` фиксируются `labelDate`, `physicalShipDate` и `actualShipDay`.
-10. **Post-buy modal** — обязательный отчёт `BuyReportDialog` со счётчиками Bought / PDF saved / Failed + tracking + per-order ошибки + автопечать DYMO. Audit-лог в `logs/shipping-buy.jsonl`.
+10. **Post-buy modal** — обязательный отчёт `BuyReportDialog` со счётчиками Bought / PDF saved / Failed + tracking + per-order ошибки + автопечать DYMO. Файловый audit-лог `logs/shipping-buy.jsonl` пишется только вне Vercel.
+11. **Merged Orders** — одна этикетка на группу, затем трек-номер уходит во все заказы (Amazon — напрямую через SP-API `confirmShipment`); при сбое — кнопка `Resend tracking`, без повторной покупки. См. [канон, §5.7](shipping-rate-selection.md) и [Merge Orders](merge-orders.md).
 
 ## Ключевые бизнес-правила
 - **Walmart в weekend** → не включать в план и не покупать.
 - **Смешанные заказы (`Frozen + Dry`)** → **НЕ стоп**; весь заказ идёт по самому строгому классу (`FROZEN > CHILLED > DRY`).
-- **Нет тега/класса** → в `Live` **НЕ стоп**; безопасный дефолт **`FROZEN`** с пометкой `unknown` на карточке.
+- **Нет тега/класса** → в `Live` **НЕ стоп**; безопасный дефолт **`FROZEN`** с пометкой `unknown` на карточке (для всех каналов, кроме Walmart). В откате `Summer` / `Shadow` Amazon без тега останавливается.
+- **Still Frozen** → подарочную записку 4×6″, дату отгрузки по Нью-Йорку и взаимодействие с закупкой описывает [инструкция по заказам Still Frozen](still-frozen-gift-fulfillment.md).
 - **Проверка бюджета (`budgetMax`)** → **отменена** (`budgetMax: null`).
 - **FedEx One Rate** → вес этикетки **`+20%` (`×1.20`)**.
 - **VAS** — не хардкод, читать из `rate.shipping_service_options[]` (USPS Ground Advantage требует `DELIVERY_CONFIRMATION`, `null` → без VAS-полей).
-- **Защита от дублей** — статус заказа в Veeqo (`status === "shipped"`), а не append-only employee note `"Label Purchased"` (отменённая этикетка откатывает статус на `awaiting_fulfillment`).
+- **Защита от дублей** — статус заказа в Veeqo (`status === "shipped"`), а не append-only employee note `"Label Purchased"` (отменённая этикетка откатывает статус на `awaiting_fulfillment`). При покупке дополнительно действуют маркер покупки и проверка активной этикетки.
 - **`tracking_number`** может быть объектом, не строкой → `pickTrackingString()` ([veeqo-api-quirks §8](veeqo-api-quirks.md)).
 
 ## Связанные файлы
@@ -46,7 +48,7 @@
 - `src/app/api/shipping/plan/route.ts` — формирование плана, погодный движок, Ship Date Trick
 - `src/app/api/shipping/buy/route.ts` — покупка с пушем пакета, re-quote (`matchLiveRate`), VAS extraction, 3-layer PDF persistence, audit log
 - `src/app/api/shipping/rates/route.ts` — живые тарифы для `PickRateDialog`
-- `src/app/api/shipping/merge/rates/route.ts` и `merge/buy/route.ts` — объединённые заказы
+- `src/app/api/shipping/merge/rates/route.ts`, `merge/buy/route.ts` и `merge/resend/route.ts` — объединённые заказы
 - `src/lib/shipping/rate-selection.ts` и `src/lib/shipping/temp-class/*` — алгоритмы выбора ставки
 - `src/lib/shipping/requote-match.ts`, `buy-override.ts`, `rate-pool-merge.ts` — перекотировка, ручные override, мердж пулов
 - `src/lib/veeqo/client.ts` — `buyShippingLabel`, `getShippingRates`, `getRatesForShipDate`, `getRatesForLaterShipDay`, `extractVasFromRate`, `updateOrderDispatchDate`
@@ -62,6 +64,8 @@
 - **Архив:** [Бюджет (отменено)](budget-check-algorithm.md), [Weekend распределение (legacy n8n)](weekend-distribution.md)
 
 ## История
+- 2026-11-30: Повторная сверка с кодом: защиты перед покупкой, рассылка трек-номера Merged Orders и поведение заказов без тега по профилям.
+- 2026-11-27: Статья очищена от устаревших правил («план в Google Sheets», «Mixed → СТОП», «Без тега → СТОП»), алгоритм выбора вынесен в канон.
 - 2026-11-29: NAN Health — живой мост Shopify (перекотировка ~1–2 с при правке коробки/веса и даты `Ship`), одно поле `Ship` на карточке NAN, покупка любого перевозчика (FedEx и международные через Shopify Admin Bridge) из Command Center: [shipping-nan-health-rate-snapshots](shipping-nan-health-rate-snapshots.md)
 - 2026-11-27: Добавлены инструкции по независимой правке `Label` и `Ship`, сохранению ручных дат при ошибке массовой покупки и проверке папки PDF, заметки Veeqo и записи в Turso после покупки.
 - 2026-11-27: Аудит и унификация документации (канон в [shipping-rate-selection.md](shipping-rate-selection.md)) + фиксы надёжности в проде: ретрай пустого пула Veeqo (`liveRatesCount=0`), мердж FedEx после 11:00 ET в `plan/route.ts`, проброс `quoteAnchorDay` в `Live`, перекотировка веса доп. льда и FedEx One Rate `+20%` в плане, сохранение `rateOverrides` при ошибке в `buySelected`, `matchLiveRate` + ретрай в `merge/buy`. Закреплены решения владельца: отмена `budgetMax`, FedEx One Rate = `+20%`, правила `Live` без изменений.
@@ -77,5 +81,3 @@
 - 2026-05-14: Sprint покупки этикеток в продакшене (Ship Date Trick, VAS из живого rate, `tracking_number` object-shape, `BuyReportDialog` + audit log, Google Drive upload, упрощение Dry-правил).
 - 2026-05-12: SKU migration Google Sheets → внутренняя БД (см. [sku-database-migration](sku-database-migration.md)).
 - 2026-04-10: Wiki-статья создана при полной индексации проекта.
-
-Подарочную записку 4×6″, дату отгрузки по Нью-Йорку и взаимодействие с закупкой описывает [инструкция по заказам Still Frozen](still-frozen-gift-fulfillment.md).
