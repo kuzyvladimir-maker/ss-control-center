@@ -1,149 +1,65 @@
 "use client";
 
-import { MessageSquare, Scale, CreditCard, Star } from "lucide-react";
+/**
+ * The section bar of Customer Hub: one compact row instead of a grid of
+ * plaques (owner, 2026-11-29: the hub opens on a dashboard, then the cases
+ * that wait, then the history). The three everyday sections come first; the
+ * rarely used archives sit after a divider in a quieter voice. On a phone the
+ * row scrolls sideways.
+ */
 import { cn } from "@/lib/utils";
 
-interface CustomerHubTabsProps {
-  counts: {
-    messages: number | null | undefined;
-    atoz: number | null;
-    chargebacks: number | null;
-    feedback: number | null;
-  };
-  messagesContent: React.ReactNode;
-  atozContent: React.ReactNode;
-  chargebacksContent: React.ReactNode;
-  feedbackContent: React.ReactNode;
-  activeTab: string;
-  onTabChange: (tab: string) => void;
-}
-
-interface TabDef {
+export interface HubTab {
   key: string;
   title: string;
-  meta: string;
   icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
-  count: number | null | undefined;
-  showUnknownBadge?: boolean;
+  /** A number is shown as a badge when above zero; null = the source is unavailable; undefined = no badge. */
+  count?: number | null;
+  /** The count is something the owner must act on. */
   urgent?: boolean;
+  /** A rarely used section: after the divider, in a quieter voice. */
+  secondary?: boolean;
 }
 
-export default function CustomerHubTabs({
-  counts,
-  messagesContent,
-  atozContent,
-  chargebacksContent,
-  feedbackContent,
-  activeTab,
-  onTabChange,
-}: CustomerHubTabsProps) {
-  const tabs: TabDef[] = [
-    {
-      key: "messages",
-      title: "Messages",
-      meta: "Open cases · 24h Amazon SLA",
-      icon: MessageSquare,
-      count: counts.messages,
-      showUnknownBadge: true,
-      urgent: (counts.messages ?? 0) > 0,
-    },
-    {
-      key: "atoz",
-      title: "A-to-Z claims",
-      meta: "No live source · manual archive",
-      icon: Scale,
-      count: counts.atoz,
-    },
-    {
-      key: "chargebacks",
-      title: "Chargebacks",
-      meta: "No live source · mail archive",
-      icon: CreditCard,
-      count: counts.chargebacks,
-    },
-    {
-      key: "feedback",
-      title: "Feedback",
-      meta: "No live source · manual records",
-      icon: Star,
-      count: counts.feedback,
-    },
-  ];
-
+export default function CustomerHubTabs({ tabs, activeTab, onTabChange }: { tabs: HubTab[]; activeTab: string; onTabChange: (tab: string) => void }) {
+  const firstSecondary = tabs.findIndex((t) => t.secondary);
   return (
-    <div className="space-y-4">
-      {/* Tabbar — plaque style, one per tab */}
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        {tabs.map((t) => {
-          const Icon = t.icon;
-          const active = t.key === activeTab;
-          const showBadge =
-            typeof t.count === "number"
-              ? t.count > 0
-              : t.count === null && Boolean(t.showUnknownBadge);
-          return (
+    <div role="tablist" aria-label="Customer Hub sections" className="flex items-center gap-1 overflow-x-auto rounded-xl border border-rule bg-surface p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {tabs.map((t, i) => {
+        const Icon = t.icon;
+        const active = t.key === activeTab;
+        const unknown = t.count === null;
+        const showBadge = unknown || (typeof t.count === "number" && t.count > 0);
+        return (
+          <div key={t.key} className="flex shrink-0 items-center gap-1">
+            {i === firstSecondary && i > 0 && <span aria-hidden className="mx-1.5 h-5 w-px bg-rule" />}
             <button
-              key={t.key}
-              onClick={() => onTabChange(t.key)}
               type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onTabChange(t.key)}
               className={cn(
-                "group flex items-center gap-3 rounded-lg border px-4 py-3 text-left transition-colors",
-                active
-                  ? "border-green bg-green-soft"
-                  : "border-rule bg-surface hover:border-silver-line hover:bg-surface-tint"
+                "inline-flex h-9 items-center gap-2 rounded-lg px-3.5 text-[13.5px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-green-soft2",
+                active ? "bg-green font-semibold text-green-cream" : cn("font-medium hover:bg-bg-elev hover:text-ink", t.secondary ? "text-ink-3" : "text-ink-2"),
               )}
             >
-              <div
-                className={cn(
-                  "grid h-9 w-9 shrink-0 place-items-center rounded-md",
-                  active
-                    ? "bg-green text-green-cream"
-                    : "bg-bg-elev text-ink-2 group-hover:bg-surface-tint"
-                )}
-              >
-                <Icon size={16} strokeWidth={1.7} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div
-                  className={cn(
-                    "text-[13px] font-semibold truncate",
-                    active ? "text-green-ink" : "text-ink"
-                  )}
-                >
-                  {t.title}
-                </div>
-                <div className="mt-0.5 truncate text-[10px] font-mono uppercase tracking-wider text-ink-3">
-                  {t.meta}
-                </div>
-              </div>
+              <Icon size={15} strokeWidth={1.8} />
+              {t.title}
               {showBadge && (
                 <span
                   className={cn(
-                    "inline-flex h-[20px] min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-semibold tabular",
-                    t.urgent
-                      ? "bg-warn-tint text-warn-strong"
-                      : t.count === null
-                        ? "bg-danger-tint text-destructive"
-                        : active
-                          ? "bg-green text-green-cream"
-                          : "bg-bg-elev text-ink-2"
+                    "inline-flex h-[19px] min-w-[19px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums",
+                    active ? "bg-white/20 text-green-cream" : unknown ? "bg-danger-tint text-destructive" : t.urgent ? "bg-warn-tint text-warn-strong" : "bg-bg-elev text-ink-2",
                   )}
+                  title={unknown ? "This count is unavailable right now" : undefined}
                 >
-                  {t.count ?? "!"}
+                  {unknown ? "!" : t.count}
                 </span>
               )}
             </button>
-          );
-        })}
-      </div>
-
-      {/* Active tab content */}
-      <div>
-        {activeTab === "messages" && messagesContent}
-        {activeTab === "atoz" && atozContent}
-        {activeTab === "chargebacks" && chargebacksContent}
-        {activeTab === "feedback" && feedbackContent}
-      </div>
+          </div>
+        );
+      })}
     </div>
   );
 }

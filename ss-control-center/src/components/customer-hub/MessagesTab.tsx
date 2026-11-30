@@ -2,8 +2,6 @@
 
 import { useState } from "react";
 import { ChevronDown } from "lucide-react";
-import ExecutionPanel from "./ExecutionPanel";
-import MailInboxPanel from "./MailInboxPanel";
 import DecisionCard from "./DecisionCard";
 import MessageDetail from "./MessageDetail";
 import OpenCasesPanel, { type CaseNav, type QueueFilter } from "./OpenCasesPanel";
@@ -11,14 +9,12 @@ import ScreenQueuePanel from "./ScreenQueuePanel";
 import { openCaseInUrl, useSelectedCaseId } from "./case-navigation";
 
 interface MessagesTabProps {
-  period?: number;
   storeFilter?: string;
   queueFilter?: QueueFilter;
   onQueueFilterChange?: (filter: QueueFilter) => void;
 }
 
 export default function MessagesTab({
-  period = 30,
   storeFilter = "all",
   queueFilter = "all",
   onQueueFilterChange,
@@ -82,19 +78,9 @@ export default function MessagesTab({
         onCloseCase={handleCloseCase}
       />
 
-      {/* An open case has the screen to itself; the rest belongs to the list view. */}
-      {!caseId && (
-        <>
-          {/* 2. Compact Seller Central cross-check line right below open cases */}
-          <ScreenQueuePanel />
-
-          {/* 3. Mail history archive (rows with messageId open the case too) */}
-          <MailInboxPanel period={period} onOpenCase={handleOpenCase} />
-
-          {/* 4. Preserved reply execution journal */}
-          <ExecutionPanel />
-        </>
-      )}
+      {/* An open case has the screen to itself. Under the list: only the one-line Seller
+          Central cross-check — the mail archive and the send journal live on History. */}
+      {!caseId && <ScreenQueuePanel />}
     </div>
   );
 }

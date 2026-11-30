@@ -21,6 +21,8 @@ export function openCaseInUrl(messageId: string | null): void {
     const url = new URL(window.location.href);
     if (messageId) {
       url.searchParams.set("message", messageId);
+      // A case lives on the Cases section: closing it returns there, not to the dashboard.
+      url.searchParams.set("tab", "cases");
     } else {
       url.searchParams.delete("message");
     }
@@ -47,4 +49,37 @@ export function useSelectedCaseId(): string | null {
     readMessageIdFromLocation,
     () => null
   );
+}
+
+// ── Sections of the hub (the tab in the address) ─────────────────────
+
+export const HUB_TABS = ["dashboard", "cases", "history", "atoz", "chargebacks", "feedback"] as const;
+export type HubTabKey = (typeof HUB_TABS)[number];
+
+function readTabFromLocation(): HubTabKey {
+  if (typeof window === "undefined" || !window.location || typeof window.location.search !== "string") return fallbackMessageId ? "cases" : "dashboard";
+  const sp = new URLSearchParams(window.location.search);
+  if (sp.get("message")) return "cases";
+  const tab = sp.get("tab");
+  // "messages" is what this section was called before the three-tab layout: old links keep working.
+  if (tab === "messages") return "cases";
+  return (HUB_TABS as readonly string[]).includes(tab ?? "") ? (tab as HubTabKey) : "dashboard";
+}
+
+/** Switch the section. Leaving Cases closes the open case; the dashboard is the address without a tab. */
+export function openHubTab(tab: HubTabKey): void {
+  if (typeof window === "undefined") return;
+  if (tab !== "cases") fallbackMessageId = null;
+  if (window.location && window.history && typeof window.history.pushState === "function") {
+    const url = new URL(window.location.href);
+    if (tab === "dashboard") url.searchParams.delete("tab");
+    else url.searchParams.set("tab", tab);
+    if (tab !== "cases") url.searchParams.delete("message");
+    window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+  }
+  window.dispatchEvent(new CustomEvent(CASE_URL_EVENT, { detail: { tab } }));
+}
+
+export function useHubTab(): HubTabKey {
+  return useSyncExternalStore(subscribeCaseId, readTabFromLocation, () => "dashboard" as HubTabKey);
 }

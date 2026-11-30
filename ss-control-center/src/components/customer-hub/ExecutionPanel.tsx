@@ -13,7 +13,7 @@ export default function ExecutionPanel(){
  for(const t of data?.tasks||[])groups.set(t.order,[...(groups.get(t.order)||[]),t]);
  return <section className="border border-rule rounded p-4 space-y-2">
   <h2 className="font-semibold">Reply instructions</h2>
-  <p className="text-sm">Execution history is separate from the current Response needed queue. Automatic sending remains disabled.</p>
+  <p className="text-sm">Execution history is separate from the current Response needed queue.</p>
   {error?<p role="alert">Execution journal unavailable. Refresh to retry.</p>:!data?<p>Loading…</p>:<>
    {data.intents.filter(t=>t.status!=='blocked').map(t=><div key={t.order}>
     <p>{t.buyer} · {t.order} · <strong>{t.status}</strong></p>

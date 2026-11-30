@@ -1,48 +1,66 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
-import HubStatsCards, {
-  type HubStatsData,
-} from "@/components/customer-hub/HubStatsCards";
+import { ChevronDown, CreditCard, History, Inbox, LayoutDashboard, RefreshCw, Scale, Star } from "lucide-react";
+import { type HubStatsData } from "@/components/customer-hub/HubStatsCards";
 import StoreFilter from "@/components/customer-hub/StoreFilter";
 import PeriodFilter from "@/components/customer-hub/PeriodFilter";
-import LossesDashboard from "@/components/customer-hub/LossesDashboard";
-import CustomerHubTabs from "@/components/customer-hub/CustomerHubTabs";
+import HubDashboard, { type HubHistoryFilter } from "@/components/customer-hub/dashboard/HubDashboard";
+import HubHistory from "@/components/customer-hub/history/HubHistory";
+import CustomerHubTabs, { type HubTab } from "@/components/customer-hub/CustomerHubTabs";
 import MessagesTab from "@/components/customer-hub/MessagesTab";
+import MailInboxPanel from "@/components/customer-hub/MailInboxPanel";
+import ExecutionPanel from "@/components/customer-hub/ExecutionPanel";
 import type { QueueFilter } from "@/components/customer-hub/OpenCasesPanel";
-import { useSelectedCaseId } from "@/components/customer-hub/case-navigation";
+import { openCaseInUrl, openHubTab, useHubTab, useSelectedCaseId } from "@/components/customer-hub/case-navigation";
 import AtozTab from "@/components/customer-hub/AtozTab";
 import ChargebacksTab from "@/components/customer-hub/ChargebacksTab";
 import FeedbackTab from "@/components/customer-hub/FeedbackTab";
 import WalmartCaseModal from "@/components/customer-hub/WalmartCaseModal";
 import WalmartSyncButton from "@/components/customer-hub/WalmartSyncButton";
-import { Btn, PageHead, Sep } from "@/components/kit";
+import { Btn, PageHead } from "@/components/kit";
+import { cn } from "@/lib/utils";
 
 const STATS_REFRESH_MS = 120_000;
+/** The periods the dashboard counts. */
+const DASHBOARD_PERIODS = [7, 30, 90] as const;
 
-function readInitialTab(): string {
-  if (typeof window === "undefined") return "messages";
-  const sp = new URLSearchParams(window.location.search);
-  if (sp.get("message")) return "messages";
-  const t = sp.get("tab");
-  if (t && ["messages", "atoz", "chargebacks", "feedback"].includes(t)) {
-    return t;
-  }
-  return "messages";
+/**
+ * A rarely needed block: one line until it is asked for, and then a window of
+ * its own height with its own scroll — the page never grows by its length.
+ */
+function Fold({ title, hint, children }: { title: string; hint: string; children: React.ReactNode }) {
+  // Its content is loaded when it is first opened, not with the page.
+  const [opened, setOpened] = useState(false);
+  return (
+    <details className="group rounded-xl border border-rule bg-surface" onToggle={(e) => e.currentTarget.open && setOpened(true)}>
+      <summary className="flex cursor-pointer select-none list-none items-center justify-between gap-3 rounded-xl px-4 py-3 hover:bg-surface-tint sm:px-5 [&::-webkit-details-marker]:hidden">
+        <span className="min-w-0">
+          <span className="text-[13.5px] font-semibold text-ink">{title}</span>
+          <span className="ml-2 text-[12.5px] text-ink-3">{hint}</span>
+        </span>
+        <ChevronDown size={16} className="shrink-0 text-ink-3 transition-transform group-open:rotate-180" />
+      </summary>
+      <div className="max-h-[620px] overflow-y-auto border-t border-rule p-3 sm:p-4">{opened ? children : null}</div>
+    </details>
+  );
 }
 
 export default function CustomerHubPage() {
   const [storeFilter, setStoreFilter] = useState("all");
   const [period, setPeriod] = useState(30);
-  const [activeTab, setActiveTab] = useState<string>(readInitialTab);
+  const [dashboardPeriod, setDashboardPeriod] = useState<(typeof DASHBOARD_PERIODS)[number]>(30);
+  // What a click on a dashboard figure asks the History to show.
+  const [historyFilter, setHistoryFilter] = useState<HubHistoryFilter | undefined>(undefined);
+  // The section lives in the address: a link opens the hub where it points, Back works.
+  const activeTab = useHubTab();
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
   const [stats, setStats] = useState<HubStatsData | null>(null);
   const [syncedAt, setSyncedAt] = useState<string>("initial");
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
-  // An open case takes the screen: the overview tiles step aside until it is closed.
+  // An open case takes the screen: the header controls step aside until it is closed.
   const openCaseId = useSelectedCaseId();
 
   useEffect(() => {
@@ -120,20 +138,49 @@ export default function CustomerHubPage() {
     }
   }
 
-  const handleQueueFilterSelect = (filter: QueueFilter) => {
-    setActiveTab("messages");
-    setQueueFilter(filter);
-    if (
-      typeof window !== "undefined" &&
-      typeof window.requestAnimationFrame === "function"
-    ) {
-      window.requestAnimationFrame(() => {
-        document
-          .getElementById("open-cases-panel")
-          ?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    }
-  };
+  const waiting = typeof stats?.responseNeeded === "number" ? stats.responseNeeded : null;
+  const tabs: HubTab[] = [
+    { key: "dashboard", title: "Dashboard", icon: LayoutDashboard },
+    { key: "cases", title: "Cases", icon: Inbox, count: stats ? stats.responseNeeded : undefined, urgent: (waiting ?? 0) > 0 },
+    { key: "history", title: "History", icon: History },
+    { key: "atoz", title: "A-to-Z claims", icon: Scale, count: stats?.activeAtoz ?? undefined, secondary: true },
+    { key: "chargebacks", title: "Chargebacks", icon: CreditCard, count: stats?.activeChargebacks ?? undefined, secondary: true },
+    { key: "feedback", title: "Feedback", icon: Star, count: stats?.newFeedback ?? undefined, secondary: true },
+  ];
+
+  // Each section brings only its own controls: the dashboard its period, the three
+  // archives the old period and account pickers; Cases and History have theirs inside.
+  const refreshButton = (
+    <Btn icon={<RefreshCw size={13} />} onClick={syncNow} loading={syncing}>
+      {syncing ? "Refreshing…" : "Refresh"}
+    </Btn>
+  );
+  const headerActions = openCaseId ? undefined : activeTab === "dashboard" ? (
+    <>
+      <div role="group" aria-label="Period" className="inline-flex rounded-lg border border-rule bg-surface p-0.5">
+        {DASHBOARD_PERIODS.map((days) => (
+          <button
+            key={days}
+            type="button"
+            aria-pressed={dashboardPeriod === days}
+            onClick={() => setDashboardPeriod(days)}
+            className={cn("h-7 rounded-md px-3 text-[12.5px] font-medium transition-colors", dashboardPeriod === days ? "bg-green text-green-cream" : "text-ink-2 hover:bg-bg-elev hover:text-ink")}
+          >
+            {days} days
+          </button>
+        ))}
+      </div>
+      {refreshButton}
+    </>
+  ) : activeTab === "atoz" || activeTab === "chargebacks" || activeTab === "feedback" ? (
+    <>
+      <PeriodFilter value={period} onChange={setPeriod} />
+      <StoreFilter value={storeFilter} onChange={setStoreFilter} />
+      {refreshButton}
+      <WalmartSyncButton />
+      <WalmartCaseModal />
+    </>
+  ) : undefined;
 
   const title =
     typeof stats?.responseNeeded === "number"
@@ -141,33 +188,11 @@ export default function CustomerHubPage() {
       : "Customer Hub";
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHead
         title={title}
-        subtitle={
-          <>
-            <span>Amazon 24-hour buyer messaging</span>
-            <Sep />
-            <span className="font-mono text-[10.5px] uppercase tracking-wider text-ink-3">
-              Mail-driven queue · Seller Central cross-check
-            </span>
-          </>
-        }
-        actions={
-          <>
-            <PeriodFilter value={period} onChange={setPeriod} />
-            <StoreFilter value={storeFilter} onChange={setStoreFilter} />
-            <Btn
-              icon={<RefreshCw size={13} />}
-              onClick={syncNow}
-              loading={syncing}
-            >
-              {syncing ? "Refreshing…" : "Refresh view"}
-            </Btn>
-            <WalmartSyncButton />
-            <WalmartCaseModal />
-          </>
-        }
+        subtitle={<span>Amazon buyer messages · 24 hours to reply</span>}
+        actions={headerActions}
       />
 
       {refreshError && (
@@ -181,63 +206,42 @@ export default function CustomerHubPage() {
         </p>
       )}
 
-      {/* KPI tiles: 3 live queue drill-down tiles + 3 plain no-source tiles */}
-      {!openCaseId && (
-      <HubStatsCards
-        period={period}
-        store={storeFilter}
-        stats={stats}
-        activeTab={activeTab}
-        activeQueueFilter={queueFilter}
-        onQueueFilterSelect={handleQueueFilterSelect}
-        onCardClick={(tab: string, history?: boolean) => {
-          setActiveTab(tab);
-          if (history) setPeriod(365);
-        }}
-      />
+      <CustomerHubTabs tabs={tabs} activeTab={activeTab} onTabChange={(tab) => openHubTab(tab as Parameters<typeof openHubTab>[0])} />
+
+      {activeTab === "dashboard" && (
+        <HubDashboard
+          period={dashboardPeriod}
+          store={storeFilter}
+          queue={stats ? { waiting: stats.responseNeeded, overdue: stats.overSla } : null}
+          onOpenHistory={(filter) => {
+            setHistoryFilter(filter);
+            openHubTab("history");
+          }}
+          onOpenCase={(id) => openCaseInUrl(id)}
+          onOpenQueue={(filter) => {
+            setQueueFilter(filter === "overdue" ? "overdue" : "all");
+            openHubTab("cases");
+          }}
+        />
       )}
 
-      {/* Tabs — Messages opens with OpenCasesPanel as primary block */}
-      <CustomerHubTabs
-        activeTab={activeTab}
-        onTabChange={setActiveTab}
-        counts={{
-          messages: stats ? stats.responseNeeded : undefined,
-          atoz: stats?.activeAtoz ?? null,
-          chargebacks: stats?.activeChargebacks ?? null,
-          feedback: stats?.newFeedback ?? null,
-        }}
-        messagesContent={
-          <MessagesTab
-            period={period}
-            storeFilter={storeFilter}
-            queueFilter={queueFilter}
-            onQueueFilterChange={setQueueFilter}
-          />
-        }
-        atozContent={
-          <AtozTab
-            key={`atoz-${period}-${storeFilter}-${syncedAt}`}
-            period={period}
-            store={storeFilter}
-          />
-        }
-        chargebacksContent={
-          <ChargebacksTab
-            key={`cb-${period}-${storeFilter}-${syncedAt}`}
-            period={period}
-            store={storeFilter}
-          />
-        }
-        feedbackContent={<FeedbackTab key={syncedAt} />}
-      />
+      {activeTab === "cases" && <MessagesTab storeFilter={storeFilter} queueFilter={queueFilter} onQueueFilterChange={setQueueFilter} />}
 
-      {/* Collapsible historical losses summary */}
-      <LossesDashboard
-        key={`${period}-${storeFilter}-${syncedAt}`}
-        period={period}
-        store={storeFilter}
-      />
+      {activeTab === "history" && (
+        <div className="space-y-3">
+          <HubHistory initialFilter={historyFilter} store={storeFilter} onOpenCase={(id) => openCaseInUrl(id)} />
+          <Fold title="Amazon mail, last 30 days" hint="the raw threads the queue is built from">
+            <MailInboxPanel period={period} onOpenCase={(id) => openCaseInUrl(id)} />
+          </Fold>
+          <Fold title="Send journal" hint="technical record of every send instruction">
+            <ExecutionPanel />
+          </Fold>
+        </div>
+      )}
+
+      {activeTab === "atoz" && <AtozTab key={`atoz-${period}-${storeFilter}-${syncedAt}`} period={period} store={storeFilter} />}
+      {activeTab === "chargebacks" && <ChargebacksTab key={`cb-${period}-${storeFilter}-${syncedAt}`} period={period} store={storeFilter} />}
+      {activeTab === "feedback" && <FeedbackTab key={syncedAt} />}
     </div>
   );
 }
