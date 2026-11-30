@@ -13,6 +13,7 @@ import { SEND_APPROVAL_TTL_H, autoSendState } from "@/lib/customer-hub/send-veri
 import { approvalExpired, nothingSent, sendModeOf } from "@/lib/customer-hub/cs-tasks";
 import { caseEvidence, loadQueueSources, newerBuyerMessages, openSiblings } from "@/lib/customer-hub/case-queue";
 import { buildCardSummary } from "@/lib/customer-hub/card-summary";
+import { productPhoto } from "@/lib/customer-hub/product-photo";
 
 /** What the sender reported about the Send click itself. */
 function sendReport(resultJson: string | null): { leftResponseNeeded: boolean; sendClickedAt: string | null } {
@@ -24,15 +25,6 @@ function sendReport(resultJson: string | null): { leftResponseNeeded: boolean; s
   }
 }
 
-/** The main photo of a listing by ASIN: the listing-health mirror first, then the listing snapshots. */
-async function listingPhoto(asin: string): Promise<{ mainImageUrl: string | null } | null> {
-  const where = { asin, mainImageUrl: { not: null } };
-  return (
-    (await prisma.amazonListingHealthItem.findFirst({ where, select: { mainImageUrl: true } })) ||
-    (await prisma.amazonListingSnapshot.findFirst({ where, orderBy: { capturedAt: "desc" }, select: { mainImageUrl: true } }))
-  );
-}
-
 export async function GET(request: NextRequest) {
   const user = await getCurrentUser(request);
   if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
@@ -42,14 +34,14 @@ export async function GET(request: NextRequest) {
   if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
   // The relay email often hides the buyer's name; the mail history has it.
   const buyerName = message.customerName || caseEvidence(message, await loadQueueSources()).buyer;
-  const [cards, task, autoSend, siblings, newer, listing] = await Promise.all([
+  const [cards, task, autoSend, siblings, newer, productImage] = await Promise.all([
     prisma.csCard.findMany({ where: { buyerMessageId: messageId }, orderBy: { version: "desc" }, take: 5 }),
     prisma.csTask.findFirst({ where: { buyerMessageId: messageId, kind: "SEND" }, orderBy: { createdAt: "desc" } }),
     autoSendState(prisma),
     openSiblings(message),
     newerBuyerMessages(message),
     // The listing's main photo, so the owner sees at a glance what was bought.
-    message.asin ? listingPhoto(message.asin) : Promise.resolve(null),
+    productPhoto(message.asin, message.storeIndex).catch(() => null),
   ]);
   // The buyer wrote again after this message: its card and reply are out of date.
   const newerMessage = newer.length ? { id: newer[newer.length - 1].id, receivedAt: newer[newer.length - 1].at.toISOString(), count: newer.length } : null;
@@ -76,7 +68,7 @@ export async function GET(request: NextRequest) {
         ? { id: latest.id, version: latest.version, status: latest.status, createdAt: latest.createdAt, publishedAt: latest.publishedAt, decision: latest.decision, decidedAt: latest.decidedAt, ownerComment: latest.ownerComment, payload }
         : null,
       summary: buildCardSummary(message, { buyerName, payload }),
-      productImage: listing?.mainImageUrl ?? null,
+      productImage,
       factsMatchCard,
       newerMessage,
       // Only the signed-in owner (admin) decides; token clients never do.

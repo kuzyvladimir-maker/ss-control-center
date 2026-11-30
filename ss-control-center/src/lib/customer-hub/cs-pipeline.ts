@@ -39,6 +39,7 @@ import { FACT_LABEL_RU, renderCardText, verdictFromBrief } from "./card-format";
 import { cancelAlertRu, cancelFactRu, easternDay } from "./cancel-rules";
 import { buildOffer, offerBriefRu, ourErrorClaimed, wantsTwoOptions, type Offer } from "./two-options";
 import { splitDecision } from "./card-summary";
+import { productPhoto } from "./product-photo";
 import { requestsPhotos } from "./reply-policy";
 import { STALE_EVIDENCE, evidenceOnlyStale, factsFingerprint } from "./decision-send-gate";
 export { enqueueSendTask } from "./cs-tasks";
@@ -416,6 +417,8 @@ export async function createCard(
   });
   await prisma.csCard.update({ where: { id: card.id }, data: { cardJson: JSON.stringify({ ...payload, queueSource: queueEvidence?.source ?? null, queueObservedAt: queueEvidence?.lastScanAt ?? null, screenCheck: queueEvidence?.screen ?? null }) } });
   if (!opts.infoOnly) await prisma.buyerMessage.update({ where: { id: m.id }, data: { caseStage: missingRu ? "NEEDS_OWNER_DATA" : "CARD_PENDING" } });
+  // The product photo is looked up now, so it is already there when the owner opens the card.
+  await productPhoto(m.asin, m.storeIndex).catch(() => null);
   return card.id;
 }
 

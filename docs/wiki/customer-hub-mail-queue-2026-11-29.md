@@ -417,3 +417,36 @@ Run right after the rule went live, before the first card was rebuilt with it.
 | A linked case did not open until the queue answered; it could jump between the list and the top and lose edits | Where the case is drawn is decided once per opening (`placementRef`); a link opens at once above the list |
 
 Not done: variants on a card the model failed to draft (no reply to switch from); a cancellation notice or a refund that appears within the 24 hours a delivered order's facts stand — the approval re-checks buyer messages (hub and mail) but not those two.
+
+## First live sends and the sender on duty (2026-11-29, 20:20–20:50 ET)
+
+The owner approved five replies with "Approve and send", opened Seller Central and found none of them sent: the screen said "Approved — queued for auto-send", which he read as "sent", and nothing was running on the server side — the sender existed but had no schedule. His words: «в командном центре нарисовано, что всё [approved] и отправлено, а там по факту не отправлено. Это косяк.»
+
+What was done the same evening:
+
+| What | How it stands now |
+|---|---|
+| The five replies | Sent one by one under supervision; Send pressed at 20:20 (Jason), 20:28 (Cassandra), 20:34 (Janis), 20:37 (Doris), 20:41 (Daniel) ET. Amazon's "Your e-mail to…" confirmation came 12–40 seconds after each click and closed each case |
+| Wording | A queued reply reads "Approved — NOT sent yet" everywhere; after the click "Sent — waiting for Amazon's confirmation email". "Queued" is never shown without NOT SENT |
+| The sender is on duty | `cs-reply-sender.timer` on OpenClawHelper: every 3 minutes 08:05–21:53 ET, clear of the read-only screen check at :00 and :30 that owns the same screen. One reply per run. Unit files: `ops/customer-service/cs-reply-sender.{service,timer}`; log `/var/log/cs-reply-sender.log` |
+| Kill switches | The owner's Auto-send switch in the hub (nothing is listed, claimed or permitted while it is off) and the mode file on the server, `/root/.openclaw/workspace/.state/cs-reply-uia/mode` (`off` · `dry-run` · `live`). Not `scripts/.state/…` — a file there is ignored and the runner refuses with `mode_switch_mismatch` |
+| A busy screen costs nothing | `screen_free()` in the runner is asked before the claim: a lease on file or an active RDP unit → `screen_busy`, no claim, no "not attempted" counted (the hub blocks a task after six of those) |
+| The case closes within about a minute | After a Send the runner waits 45 s and runs the mail check itself (`confirm_by_mail`, same lock as the every-minute cron) instead of leaving the case for the ten-minute schedule |
+| Night | The sender works 08:00–22:00 Eastern (`SEND_LIVE_HOURS_ET`, `sendNightPause`). A reply approved at night reads "goes out after 8 AM ET" on the card, the queue and the switch — not "sender off duty", not "stuck" |
+
+What the live runs showed about Seller Central:
+
+- **An answered thread leaves the "Response needed" list at once.** Reopening the buyer's row after the reload therefore cannot prove the send; the row being gone is itself the sign (`leftResponseNeeded` in the task result).
+- **The reader does not know the layout of a thread after Send** (`UIA refused: message_layout`), and an empty "Response needed" list reads as `empty_unproven`. So the exact text is not read back from the screen and every send so far was reported `UNKNOWN`; Amazon's confirmation email is what closes the case. `UNKNOWN` is never retried. Open: teach the reader the post-send layout so a send can be recorded `DONE`.
+- **Opening the inbox by typing the address is fragile** (the account check read the wrong zoom). The Run dialog route, verified through UI Automation, is used first; typing is the fallback.
+- One send takes 3–5.5 minutes end to end, of which the click comes at about 1 min 40 s.
+
+## One case per screen (2026-11-29, late evening)
+
+Owner: «надо… чтобы одно сообщение было на одном экране, а потом… кнопку Next»; later: the folded cards under the open one were not found «нативно»; he wants the product photo next to the order, and less text.
+
+- An open case has the screen to itself. Above it — one row: "← All cases", a chip per waiting case (a dot = his move, a tick = already approved), the Auto-send switch. The KPI tiles and the lists below step aside until the case is closed.
+- The action bar ends with "Next: {buyer} →" (the next case that needs his decision) or "Nothing else to decide — all cases".
+- The order block opens with the listing's main photo, title, order total and Frozen/Dry (`productImage` from `AmazonListingHealthItem`, then `AmazonListingSnapshot`; no photo → a neutral tile).
+- Folded by default: carrier scans (open while the parcel is still moving), "Why this decision", details and sources.
+- The list is two groups: cases that wait for his decision, and "Approved, on its way" — those leave the list when Amazon confirms the reply.
