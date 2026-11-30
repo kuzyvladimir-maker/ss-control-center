@@ -137,6 +137,12 @@ case "$cmd" in
   dclick) lease_check; xdotool mousemove "$1" "$2" click --repeat 2 --delay 120 1; echo "dclick $1 $2" ;;
   type) lease_check; xdotool type --delay 40 "$1"; echo typed ;;
   key) lease_check; xdotool key "$@"; echo "key $*" ;;
-  scroll) lease_check; n="${1:-5}"; for ((i=0; i<n; i++)); do xdotool mousemove 680 400 click 5; done; echo "scrolled $n" ;;
-  *) echo "usage: $0 {up|down|status|logs [lines]|shot [file]|click X Y|dclick X Y|type TEXT|key KEYS|scroll N}" >&2; exit 2 ;;
+  scroll)
+    lease_check
+    n="${1:-5}"; x="${2:-680}"; y="${3:-400}"
+    [[ "$x" =~ ^[0-9]{1,4}$ && "$y" =~ ^[0-9]{1,3}$ ]] && ((10#$x < 1366 && 10#$y < 768)) || exit 2
+    for ((i=0; i<n; i++)); do xdotool mousemove "$x" "$y" click 5; done
+    echo "scrolled $n"
+    ;;
+  *) echo "usage: $0 {up|down|status|logs [lines]|shot [file]|click X Y|dclick X Y|type TEXT|key KEYS|scroll N [X Y]}" >&2; exit 2 ;;
 esac
