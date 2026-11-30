@@ -68,7 +68,7 @@ export function MoneyBlock({
         {/* Lost */}
         <div className="flex min-w-0 flex-col px-5 pb-3.5 pt-4 sm:px-6">
           <HeroLabel>
-            Lost <span className="text-green-cream/45">· estimate · {rangeLabel(period.from, period.to)}</span>
+            Promised or offered <span className="text-green-cream/45">· estimate · {rangeLabel(period.from, period.to)}</span>
           </HeroLabel>
           <div className="mt-2 flex flex-wrap items-end gap-x-3.5 gap-y-2">
             <span className="text-[56px] font-semibold leading-[0.9] tracking-[-0.035em]" title={formula}>
@@ -116,21 +116,21 @@ export function MoneyBlock({
               </ul>
             </>
           ) : (
-            <p className="mt-4 text-[13.5px] text-green-cream/80">No refund or replacement went out in this period.</p>
+            <p className="mt-4 text-[13.5px] text-green-cream/80">No refund or replacement was promised in this period.</p>
           )}
           {lostNotes.length > 0 && <p className="mt-auto pt-1 text-[11.5px] leading-snug text-green-cream/55">{lostNotes.join(" ")}</p>}
         </div>
 
         {/* Saved */}
         <div className="flex min-w-0 flex-col border-t border-green-cream/15 px-5 pb-3.5 pt-4 sm:px-6 md:border-l md:border-t-0">
-          <HeroLabel>Saved</HeroLabel>
+          <HeroLabel>Not paid · order value</HeroLabel>
           <div className="mt-2 flex flex-wrap items-end gap-x-3 gap-y-2">
             <span className="text-[38px] font-semibold leading-[0.9] tracking-[-0.03em]">{dollars(money.saved.total)}</span>
             <span className="pb-px">
               <Change side={money.saved} betterWhenUp against={against} short />
             </span>
           </div>
-          <p className="mt-1.5 text-[12.5px] text-green-cream/65">Orders answered without paying out</p>
+          <p className="mt-1.5 text-[12.5px] text-green-cream/65">Orders answered without a payout — their value, not a proven saving</p>
           {money.saved.parts.length > 0 ? (
             <ul className="mt-2 border-t border-green-cream/15 pt-1 [&>li]:-mx-2">
               {money.saved.parts.map((p) => {
