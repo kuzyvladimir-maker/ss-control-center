@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
+import { NextResponse } from "next/server";
+import { prismaReports as prisma } from "@/lib/prisma";
 import { toZonedTime, fromZonedTime } from "date-fns-tz";
 import {
   startOfDay,
@@ -70,12 +71,12 @@ interface ForecastResult extends PeriodResult {
   };
 }
 
-export async function GET(request: NextRequest) {
+export const GET = dashboardSnapshot("sales", build);
+
+async function build(rawStoreIds: string | null) {
   try {
-    const url = request.nextUrl;
-    const storeIdsParam = url.searchParams.get("storeIds");
-    const storeIds = storeIdsParam
-      ? storeIdsParam.split(",").map((s) => s.trim()).filter(Boolean)
+    const storeIds = rawStoreIds !== null
+      ? rawStoreIds.split(",").map((s) => s.trim()).filter(Boolean)
       : null;
 
     // Explicit empty selection → zeroes, no DB hit.

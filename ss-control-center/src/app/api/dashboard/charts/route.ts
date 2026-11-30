@@ -1,3 +1,4 @@
+import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 /**
  * GET /api/dashboard/charts?storeIds=…
  *
@@ -16,7 +17,7 @@
  * Days without orders are real zeros (the feed is checked via `feed`);
  * the client shows an empty state with the reason when a series has no rows.
  */
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { prismaReports as prisma } from "@/lib/prisma";
 import { BOARD_STORE_IDS } from "@/lib/adjustments/dispute-board";
 
@@ -47,10 +48,11 @@ function mondayOf(ymd: string): string {
   return addDays(ymd, -((dow + 6) % 7));
 }
 
-export async function GET(request: NextRequest) {
+export const GET = dashboardSnapshot("charts", build);
+
+async function build(rawStoreIds: string | null) {
   try {
-    const raw = request.nextUrl.searchParams.get("storeIds");
-    const storeIds = raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : null;
+    const storeIds = rawStoreIds !== null ? rawStoreIds.split(",").map((s) => s.trim()).filter(Boolean) : null;
     const stores = storeIds
       ? await prisma.store.findMany({ where: { id: { in: storeIds } } })
       : await prisma.store.findMany({ where: { active: true } });

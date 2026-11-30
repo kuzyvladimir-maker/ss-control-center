@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useMe } from "@/lib/auth/use-me";
 import { LogOut, Menu, Search, ShieldCheck, Settings } from "lucide-react";
 import { CriticalAlertsBell } from "@/components/critical-alerts/CriticalAlertsBell";
 import { useMounted } from "@/lib/use-mounted";
@@ -10,31 +10,12 @@ import { useMobileNav } from "@/lib/mobile-nav-context";
 import { useStoreFilter } from "@/lib/store-filter/StoreFilterContext";
 import { cn } from "@/lib/utils";
 
-interface MeUser {
-  username: string;
-  displayName: string | null;
-  role: string;
-}
-
 export default function Header() {
   const router = useRouter();
   const pathname = usePathname();
   const mounted = useMounted();
-  const [me, setMe] = useState<MeUser | null>(null);
+  const { user: me } = useMe();
   const { setOpen: setMobileNavOpen } = useMobileNav();
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/auth/me")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j) => {
-        if (!cancelled && j?.user) setMe(j.user);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   async function logout() {
     await fetch("/api/auth/logout", { method: "POST" });

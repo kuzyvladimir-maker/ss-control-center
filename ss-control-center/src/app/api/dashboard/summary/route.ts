@@ -1,5 +1,9 @@
-import { screenInbox, SCREEN_KEY } from "@/lib/customer-hub/screen-inbox";
-import { NextRequest, NextResponse, after } from "next/server";
+import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
+import { ACTIVE_CS_STORES } from "@/lib/customer-hub/config";
+import { openThreads } from "@/lib/customer-hub/inbox-watch";
+import { dashboardCustomerQueue } from "@/lib/dashboard/customer-queue";
+import { SCREEN_KEY } from "@/lib/customer-hub/screen-inbox";
+import { NextResponse } from "next/server";
 // Its own DB clients: these ~29 reads (several full scans) took 25–65 s on a
 // cold Turso cache and must not hold the clients /shipping runs on.
 import { prismaReports as prisma } from "@/lib/prisma";
@@ -14,72 +18,23 @@ import {
   activeClaimsWhere,
 } from "@/lib/customer-hub/live-counts";
 
-// Resolve a CSV `storeIds` param into the native filter keys used by
-// AmazonOrder / WalmartOrder / etc. Returns `null` for "no filter — show all"
-// when the param is missing OR every active store is selected.
-async function resolveStoreFilter(searchParams: URLSearchParams) {
-  const raw = searchParams.get("storeIds");
-  const allStores = await prisma.store.findMany({ where: { active: true } });
-  const total = allStores.length;
-
-  // Missing or empty CSV → show everything.
-  // Amazon side always narrows to ACTIVE stores (allStores is active-only):
-  // blocked accounts (store2-5 as of 2026-10-18) must not feed totals.
-  if (!raw) {
-    return {
-      amazonStoreIndexes: allStores
-        .filter((s) => s.channel === "Amazon" && s.storeIndex != null)
-        .map((s) => s.storeIndex as number) as number[] | null,
-      walmartStoreIndexes: null as number[] | null,
-      walmartSellerIds: null as string[] | null,
-      noneSelected: false,
-      total,
-    };
-  }
-
-  const requested = new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
-  if (requested.size === 0) {
-    return {
-      amazonStoreIndexes: [] as number[],
-      walmartStoreIndexes: [] as number[],
-      walmartSellerIds: [] as string[],
-      noneSelected: true,
-      total,
-    };
-  }
-
-  // If the caller selected every store, treat as null (no filter) so we
-  // skip the IN-list overhead.
-  if (requested.size === total && allStores.every((s) => requested.has(s.id))) {
-    return {
-      amazonStoreIndexes: allStores
-        .filter((s) => s.channel === "Amazon" && s.storeIndex != null)
-        .map((s) => s.storeIndex as number) as number[] | null,
-      walmartStoreIndexes: null,
-      walmartSellerIds: null,
-      noneSelected: false,
-      total,
-    };
-  }
-
-  const chosen = allStores.filter((s) => requested.has(s.id));
-  const amazonStoreIndexes = chosen
-    .filter((s) => s.channel === "Amazon" && s.storeIndex != null)
-    .map((s) => s.storeIndex as number);
-  const walmartStores = chosen.filter((s) => s.channel === "Walmart");
-  const walmartStoreIndexes = walmartStores
-    .map((s) => s.storeIndex)
-    .filter((x): x is number => x != null);
-  const walmartSellerIds = walmartStores
-    .map((s) => s.sellerId)
-    .filter((x): x is string => !!x);
-
+// The same active-store directory drives the selector, channel queries and health.
+async function resolveStoreFilter(raw: string | null) {
+  const stores = await prisma.store.findMany({
+    where: { active: true },
+    select: { id: true, name: true, channel: true, storeIndex: true },
+    orderBy: { storeIndex: "asc" },
+  });
+  const ids = raw === null ? null : new Set(raw.split(",").map(id => id.trim()).filter(Boolean));
+  const chosen = ids ? stores.filter(store => ids.has(store.id)) : stores;
+  const amazonStores = stores.filter(store => store.channel === "Amazon" && store.storeIndex != null);
+  const walmartStores = chosen.filter(store => store.channel === "Walmart");
   return {
-    amazonStoreIndexes,
-    walmartStoreIndexes,
-    walmartSellerIds,
-    noneSelected: false,
-    total,
+    amazonStores,
+    amazonStoreIndexes: chosen.flatMap(s => s.channel === "Amazon" && s.storeIndex != null ? [s.storeIndex] : []),
+    walmartStoreIndexes: walmartStores.flatMap(s => s.storeIndex != null ? [s.storeIndex] : []),
+    walmartSelected: walmartStores.length > 0,
+    noneSelected: chosen.length === 0,
   };
 }
 
@@ -105,16 +60,6 @@ const STALE_MS = 2 * 86400000;
 // 32h with `invalid_client` — an expired Amazon LWA client secret for
 // store1 — before anyone noticed because this tile had no stale state).
 const ORDERS_STALE_MS = 2 * 3600000;
-
-function fmtTimeET(d: Date): string {
-  return d.toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZone: "America/New_York",
-  }) + " ET";
-}
 
 // Last successful Seller Central screen read, straight from the stored
 // snapshot (metrics/threads are kept when a later check fails).
@@ -159,62 +104,9 @@ function fmtDay(d: Date): string {
 // 25–65 s while Turso is degraded. Serve the last good answer at once (up to
 // 10 min old) and rebuild in the background, one rebuild per query string at
 // a time; only the very first call on a fresh instance waits for a build.
-const SUMMARY_FRESH_MS = 30_000;
-const SUMMARY_MAX_STALE_MS = 10 * 60_000;
-type CachedSummary = { at: number; body: unknown; timing: string | null };
-const summaryState = globalThis as unknown as {
-  summaryCache?: Map<string, CachedSummary>;
-  summaryBuilds?: Map<string, Promise<NextResponse>>;
-};
-const summaryCache = (summaryState.summaryCache ??= new Map());
-const summaryBuilds = (summaryState.summaryBuilds ??= new Map());
+export const GET = dashboardSnapshot("summary", buildSummary);
 
-function rebuildSummary(key: string, request: NextRequest): Promise<NextResponse> {
-  let build = summaryBuilds.get(key);
-  if (!build) {
-    build = buildSummary(request)
-      .then(async (res) => {
-        if (res.status === 200) {
-          summaryCache.set(key, {
-            at: Date.now(),
-            body: await res.clone().json(),
-            timing: res.headers.get("Server-Timing"),
-          });
-        }
-        return res;
-      })
-      .finally(() => summaryBuilds.delete(key));
-    summaryBuilds.set(key, build);
-  }
-  return build;
-}
-
-export async function GET(request: NextRequest) {
-  // `fresh=1` is sent by the Dashboard right after its on-load orders sync
-  // finishes: the cached body predates that sync, so it must be rebuilt now
-  // (2026-11-20: the page showed "Updated 1h ago" because it rendered the
-  // SWR copy and never re-read after the sync landed). Not part of the key.
-  const params = new URLSearchParams(request.nextUrl.search);
-  const forceFresh = params.get("fresh") === "1";
-  params.delete("fresh");
-  const key = params.toString() ? `?${params.toString()}` : "";
-  const hit = summaryCache.get(key);
-  const age = hit ? Date.now() - hit.at : Infinity;
-  if (hit && age < SUMMARY_MAX_STALE_MS && !(forceFresh && age >= 5_000)) {
-    if (age >= SUMMARY_FRESH_MS) {
-      after(() => rebuildSummary(key, request).then(() => undefined, () => undefined));
-    }
-    return NextResponse.json(hit.body, {
-      headers: {
-        "X-Summary-Age-S": String(Math.round(age / 1000)),
-        ...(hit.timing ? { "Server-Timing": hit.timing } : {}),
-      },
-    });
-  }
-  return (await rebuildSummary(key, request)).clone();
-}
-
-async function buildSummary(request: NextRequest): Promise<NextResponse> {
+async function buildSummary(rawStoreIds: string | null) {
   try {
     // Stage timings (2026-10-26): this is polled every 60 s by the sidebar of
     // every open tab, so a slow stage here is felt everywhere. Returned in
@@ -222,57 +114,28 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
     const t0 = Date.now();
     const timing: Record<string, number> = {};
     const mark = (k: string, since: number) => (timing[k] = Date.now() - since);
-    const filter = await resolveStoreFilter(request.nextUrl.searchParams);
+    const filter = await resolveStoreFilter(rawStoreIds);
     const now = new Date();
     const todayStart = startOfTodayET(now);
     const todayYmd = todayNY();
     const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000);
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 86400000);
 
-    // Walmart is only "live" when the Store row is active. While it's off,
-    // its 300+ August messages must not inflate the customer counts.
+    if (filter.noneSelected) return NextResponse.json(emptyResponse());
 
-
-    // When the caller explicitly selected zero stores, short-circuit with
-    // zeroed-out values rather than running every aggregation.
-    if (filter.noneSelected) {
-      return NextResponse.json(emptyResponse());
-    }
-
-    // Build Amazon filter clause once — every Amazon-side aggregation reuses it.
-    const amazonStoreFilter =
-      filter.amazonStoreIndexes !== null
-        ? filter.amazonStoreIndexes.length > 0
-          ? { storeIndex: { in: filter.amazonStoreIndexes } }
-          : { storeIndex: { in: [-1] } } // matches nothing
-        : {};
-
-    // Walmart side — gate every Walmart query on at least one Walmart store
-    // being selected. When none, return empty Walmart payload (the Dashboard
-    // hides that row entirely via the hasWalmart flag client-side).
-    const walmartSelected =
-      filter.walmartStoreIndexes === null ||
-      filter.walmartStoreIndexes.length > 0 ||
-      (filter.walmartSellerIds?.length ?? 0) > 0;
-
-    const walmartStoreFilter =
-      filter.walmartStoreIndexes !== null
-        ? walmartSelected
-          ? filter.walmartStoreIndexes.length > 0
-            ? { storeIndex: { in: filter.walmartStoreIndexes } }
-            : {}
-          : { storeIndex: { in: [-1] } }
-        : {};
+    const queueInScope = filter.amazonStoreIndexes.some(index => ACTIVE_CS_STORES.includes(index));
+    const amazonStoreFilter = { storeIndex: { in: filter.amazonStoreIndexes } };
+    const { walmartSelected, amazonStores } = filter;
+    const walmartStoreFilter = filter.walmartStoreIndexes.length
+      ? { storeIndex: { in: filter.walmartStoreIndexes } } : {};
 
     const [
-      totalOrders,
       awaitingShipment,
       shippedToday,
       mailSource,
       activeClaims,
       healthSnapshots,
-      adjustmentsSum,
-      adjustmentsUnreviewed,
+      adjustments,
       frozenIncidents30d,
       // Walmart
       walmartOrdersTotal30d,
@@ -281,9 +144,6 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
       walmartRefundsSum7d,
       walmartPerfLatest,
     ] = await Promise.all([
-      prisma.amazonOrder.count({
-        where: { purchaseDate: { gte: thirtyDaysAgo }, ...amazonStoreFilter },
-      }),
       prisma.amazonOrder.count({
         where: { status: "Unshipped", ...amazonStoreFilter },
       }),
@@ -294,69 +154,29 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
           ...amazonStoreFilter,
         },
       }),
-      // "Cases open" = the Customer Hub's own "Unread messages" card, same
-      // definition (src/lib/customer-hub/live-counts.ts) so the tile, the
-      // sidebar badge and the hub always agree.
-      screenInbox(),
+      // Same authority as Customer Hub / Cases. The Seller Central screen
+      // is an independent cross-check; a failed OCR read is not a mail outage.
+      queueInScope
+        ? openThreads(now).then(dashboardCustomerQueue).catch(() => dashboardCustomerQueue(null))
+        : { ...dashboardCustomerQueue(null), state: "out_of_scope" },
       // Active A-to-Z — same definition as the hub's "Active A-to-Z" card.
       prisma.atozzClaim.count({
-        where: activeClaimsWhere(
-          "A_TO_Z",
-          filter.amazonStoreIndexes !== null
-            ? {
-                storeIndex: {
-                  in: filter.amazonStoreIndexes.length > 0 ? filter.amazonStoreIndexes : [-1],
-                },
-              }
-            : {}
-        ),
+        where: activeClaimsWhere("A_TO_Z", amazonStoreFilter),
       }),
-      // Latest snapshot per selected active Amazon store — exactly what the
-      // /account-health hero reads (any syncStatus, no take:10 cut-off).
-      prisma.store
-        .findMany({
-          where: {
-            channel: "Amazon",
-            active: true,
-            storeIndex: { not: null },
-            ...(filter.amazonStoreIndexes !== null
-              ? { storeIndex: { in: filter.amazonStoreIndexes } }
-              : {}),
-          },
-          select: { storeIndex: true },
+      Promise.all(filter.amazonStoreIndexes.map(index =>
+        prisma.accountHealthSnapshot.findFirst({
+          where: { storeId: `store${index}` },
+          orderBy: { createdAt: "desc" },
+          select: { storeId: true, createdAt: true, accountHealthRating: true, accountState: true },
         })
-        .then((stores) =>
-          Promise.all(
-            stores.map((st) =>
-              prisma.accountHealthSnapshot.findFirst({
-                where: { storeId: `store${st.storeIndex}` },
-                orderBy: { createdAt: "desc" },
-                select: {
-                  storeId: true,
-                  createdAt: true,
-                  accountHealthRating: true,
-                  accountState: true,
-                },
-              })
-            )
-          )
-        )
-        .then((rows) => rows.filter((r): r is NonNullable<typeof r> => r !== null)),
-      prisma.shippingAdjustment.aggregate({
-        _sum: { adjustmentAmount: true },
-        where: { createdAt: { gte: thirtyDaysAgo } },
-      }),
-      // Actionable adjustments in the last 30d — drives the sidebar pill
-      // badge. "Actionable" = unreviewed AND not yet disputed (filed
-      // disputes are off Vladimir's queue). The badge was previously
-      // bound to A-to-Z claim count by mistake (pre-2026-05-29).
-      prisma.shippingAdjustment.count({
-        where: {
-          createdAt: { gte: thirtyDaysAgo },
-          reviewed: false,
-          disputeCaseId: null,
-        },
-      }),
+      )).then(rows => rows.filter(row => row !== null)),
+      // Both figures cover the same rolling window. Read those rows once.
+      prisma.$queryRaw<Array<{ amount: number | null; unreviewed: bigint | number }>>`
+        SELECT SUM("adjustmentAmount") AS amount,
+               COUNT(CASE WHEN "reviewed" = 0 AND "disputeCaseId" IS NULL THEN 1 END) AS unreviewed
+        FROM "ShippingAdjustment"
+        WHERE "createdAt" >= ${thirtyDaysAgo.toISOString().replace("Z", "+00:00")}`
+        .then(rows => rows[0]),
       // Frozen incidents in the last 30 days (complaint log). Kept for the
       // sidebar/API contract; the Dashboard tile now leads with the nightly
       // risk forecast below because nothing auto-populates this table. Excludes `outcome: ok` because those are non-incidents (we
@@ -421,13 +241,10 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
       latestSnapshot,
       recentReportJobs,
       lastAmazonMessage,
-      amazonStores,
       labelsBoughtToday,
       adjustmentsCharged30d,
-      _hubChargebacks,
-      _hubNewFeedback,
       lastOrdersSync,
-      screenRow,
+      latestOrdersAttempt,
       mail24h,
     ] = await Promise.all([
       prisma.amazonOrder.groupBy({
@@ -458,11 +275,6 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
         where: { channel: "Amazon" },
         orderBy: { createdAt: "desc" },
         select: { createdAt: true },
-      }),
-      prisma.store.findMany({
-        where: { channel: "Amazon", active: true, storeIndex: { not: null } },
-        select: { storeIndex: true, name: true },
-        orderBy: { storeIndex: "asc" },
       }),
       // Labels actually bought today (ET) through the Shipping Labels page —
       // /api/shipping/buy flips the plan item to "bought". There is no
@@ -512,10 +324,6 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
           },
         },
       }),
-      // Remaining two terms of the Customer Hub headline ("N items need
-      // your attention") so the sidebar badge can show that same total.
-      prisma.atozzClaim.count({ where: activeClaimsWhere("CHARGEBACK") }),
-      prisma.sellerFeedback.count({ where: { status: "NEW" } }),
       // Freshness of the Amazon ORDERS feed specifically (cron writes
       // jobName "orders-amazon" since 2026-10-18).
       prisma.syncLog.findFirst({
@@ -523,10 +331,11 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
         orderBy: { completedAt: "desc" },
         select: { completedAt: true },
       }),
-      // Raw screen snapshot — screenInbox() blanks the metrics once the check
-      // is stale, but the Dashboard still shows the last verified numbers,
-      // clearly labelled "as of …", instead of "Unknown".
-      prisma.setting.findUnique({ where: { key: SCREEN_KEY } }),
+      prisma.syncLog.findFirst({
+        where: { jobName: "orders-amazon" },
+        orderBy: { startedAt: "desc" },
+        select: { status: true, error: true, startedAt: true },
+      }),
       // Buyer mail that arrived in the last 24h (store1) — history, shown as
       // a secondary hint next to the last verified screen count.
       prisma.buyerMessage.count({
@@ -539,17 +348,6 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
       }),
     ]);
 
-    // Most recent orders-amazon attempt of ANY outcome (done or error) — used
-    // to surface a credential/auth failure even when a last-success exists
-    // from hours ago (2026-10-21: `invalid_client` on every run for 32h,
-    // every cron wrote a SyncLog "error" row, but the data-issues banner only
-    // looked at ReportSyncJob 403s, so the dead orders feed was invisible —
-    // Sales/Awaiting tiles kept rendering stale numbers with no stale flag).
-    const latestOrdersAttempt = await prisma.syncLog.findFirst({
-      where: { jobName: "orders-amazon" },
-      orderBy: { startedAt: "desc" },
-      select: { status: true, error: true, startedAt: true },
-    });
     // Last known-good run — used to report how long the feed has ACTUALLY
     // been down when the latest attempt errored (latestOrdersAttempt.startedAt
     // is misleadingly recent since the cron keeps retrying on schedule).
@@ -638,19 +436,15 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
         `Account Health: no fresh report${latestSnapshot ? ` since ${fmtDay(latestSnapshot.createdAt)}` : ""}.`
       );
     }
-    const csLastKnown = mailSource.stale ? lastKnownScreen(screenRow?.value) : null;
-    if (mailSource.stale) {
-      const failure = csLastKnown?.failure;
-      dataIssues.push(
-        csLastKnown?.observedAt
-          ? `Customer Hub: Seller Central check ${failure ? `failing (${failure.reason}, last attempt ${fmtTimeET(new Date(failure.observedAt))})` : "not run"} — last verified snapshot ${fmtTimeET(new Date(csLastKnown.observedAt))}; counts below are as of that time.`
-          : "Customer Hub: no verified Seller Central snapshot yet — mail is history only."
-      );
+    const csLastKnown = queueInScope && mailSource.stale ? lastKnownScreen(
+      (await prisma.setting.findUnique({ where: { key: SCREEN_KEY }, select: { value: true } }).catch(() => null))?.value
+    ) : null;
+    if (queueInScope && mailSource.stale) {
+      dataIssues.push("Customer Hub: the current reply queue could not be verified from Amazon mail or Hub intake. Check Cases before acting.");
     }
 
     // Procurement (Veeqo) is unfiltered — the API doesn't expose a per-store
     // dimension that maps to our Store table cleanly. Surface it as-is.
-    void _hubChargebacks; void _hubNewFeedback;
     mark("db_batch2", tBatch2);
     let procurementOrdersToBuy = 0;
     let procurementError: string | null = null;
@@ -727,7 +521,7 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
 
     return NextResponse.json({
       orders: {
-        total30d: totalOrders,
+        total30d: ordersByStore.reduce((sum, row) => sum + row.count, 0),
         awaitingShipment,
         shippedToday,
         // From the per-store groupBy: the old storeIndex:1/2 counts spread
@@ -737,11 +531,7 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
         store2: ordersByStore.find((r) => r.storeIndex === 2)?.count ?? 0,
       },
       customerService: {
-        openCases: mailSource.stale ? null : mailSource.metrics.responseNeeded,
-        source: mailSource.source,
-        lastSuccessfulCheckAt: mailSource.lastSuccessfulCheckAt,
-        // Last verified screen counts while the live check is stale — never
-        // presented as current (the UI labels them "as of …").
+        ...mailSource,
         lastKnown: csLastKnown,
         mail24h,
       },
@@ -750,7 +540,7 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
       labelsBoughtToday,
       customerHub: {
         // Response needed only; independent metrics must never be summed.
-        attention: mailSource.metrics.responseNeeded,
+        attention: mailSource.openCases,
         mailCountUnknown: mailSource.stale,
         lastSuccessfulCheckAt: mailSource.lastSuccessfulCheckAt,
         lastAmazonMessageAt: lastAmazonMessage?.createdAt.toISOString() ?? null,
@@ -774,8 +564,8 @@ async function buildSummary(request: NextRequest): Promise<NextResponse> {
           amount: Math.abs(adjustmentsCharged30d._sum.adjustmentAmount ?? 0),
           count: adjustmentsCharged30d._count._all,
         },
-        monthlyTotal: adjustmentsSum._sum.adjustmentAmount || 0,
-        unreviewed: adjustmentsUnreviewed,
+        monthlyTotal: Number(adjustments?.amount ?? 0),
+        unreviewed: Number(adjustments?.unreviewed ?? 0),
       },
       walmart: walmartPayload,
       syncedAt,
@@ -809,7 +599,7 @@ function emptyResponse() {
       store1: 0,
       store2: 0,
     },
-    customerService: { openCases: null, source:"seller_central_screen", lastSuccessfulCheckAt:null },
+    customerService: { ...dashboardCustomerQueue(null), state: "out_of_scope" },
     claims: { active: 0 },
     ordersByStore: [],
     labelsBoughtToday: 0,

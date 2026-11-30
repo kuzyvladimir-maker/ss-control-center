@@ -3,7 +3,6 @@ import { Inter_Tight, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import AppShell from "@/components/layout/AppShell";
 import { MobileNavProvider } from "@/lib/mobile-nav-context";
-import { StoreFilterProvider } from "@/lib/store-filter/StoreFilterContext";
 import { Toaster } from "@/components/ui/toast";
 
 const interTight = Inter_Tight({
@@ -58,11 +57,9 @@ export default function RootLayout({
         suppressHydrationWarning={true}
         className="flex h-screen overflow-hidden bg-bg text-ink"
       >
-        <StoreFilterProvider>
-          <MobileNavProvider>
-            <AppShell>{children}</AppShell>
-          </MobileNavProvider>
-        </StoreFilterProvider>
+        <MobileNavProvider>
+          <AppShell>{children}</AppShell>
+        </MobileNavProvider>
         <Toaster />
       </body>
     </html>

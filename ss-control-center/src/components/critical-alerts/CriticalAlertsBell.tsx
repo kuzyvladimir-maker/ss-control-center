@@ -39,6 +39,7 @@ export function CriticalAlertsBell() {
   useEffect(() => {
     let cancelled = false;
     const tick = async () => {
+      if (document.visibilityState !== "visible") return;
       try {
         const r = await fetch("/api/alerts/unacknowledged");
         if (!r.ok) return;
@@ -50,9 +51,11 @@ export function CriticalAlertsBell() {
     };
     tick();
     const id = setInterval(tick, 30_000);
+    document.addEventListener("visibilitychange", tick);
     return () => {
       cancelled = true;
       clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
     };
   }, []);
 

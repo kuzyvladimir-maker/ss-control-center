@@ -91,7 +91,7 @@ export const ALERT_RULES: AlertRule[] = [
     channel: "Amazon",
     threshold: { value: 1, direction: "gte" },
     severity: "CRITICAL",
-    title: (v) => `New IP violation${v > 1 ? "s" : ""}: ${v}`,
+    title: (v) => `Suspected IP violation${v > 1 ? "s" : ""}: ${v}`,
     message: (v, store) =>
       `${v} new suspected IP violations on ${store}.`,
   },

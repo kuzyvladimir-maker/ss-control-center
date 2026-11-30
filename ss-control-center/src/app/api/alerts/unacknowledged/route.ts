@@ -10,7 +10,9 @@ export async function GET() {
     take: 20,
   });
   return NextResponse.json({
-    alerts,
+    alerts: alerts.map(alert => alert.alertType === "newPolicyViolation_SUSPECTED_IP"
+      ? { ...alert, title: alert.title.replace(/^New IP violation/, "Suspected IP violation") }
+      : alert),
     counts: {
       critical: alerts.filter((a) => a.severity === "CRITICAL").length,
       high: alerts.filter((a) => a.severity === "HIGH").length,

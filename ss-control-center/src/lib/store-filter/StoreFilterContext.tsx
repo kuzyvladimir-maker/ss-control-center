@@ -97,7 +97,7 @@ export function StoreFilterProvider({ children }: { children: ReactNode }) {
     const toQueryString = () =>
       selectedStoreIds.length === 0 || isAllSelected
         ? ""
-        : `storeIds=${selectedStoreIds.join(",")}`;
+        : `storeIds=${[...selectedStoreIds].sort().join(",")}`;
     return {
       allStores,
       selectedStoreIds,

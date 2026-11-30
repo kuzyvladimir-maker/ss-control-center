@@ -26,7 +26,9 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useEffect, useState } from "react";
+import { useMobileNav } from "@/lib/mobile-nav-context";
+import { useDashboardRead } from "@/lib/dashboard/use-dashboard-read";
+import type { FulfilmentOverview } from "@/lib/dashboard/fulfilment";
 import { StoreFilterSelector } from "@/components/layout/StoreFilterSelector";
 import { useMe } from "@/lib/auth/use-me";
 import { canAccessModule } from "@/lib/rbac/access";
@@ -271,7 +273,8 @@ function DivisionBlock({
       <button
         type="button"
         onClick={onToggle}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5"
+        className={cn("flex w-full items-center gap-2 px-2.5 py-1.5", collapsed && visibleItems.some(item => isActive(item.href)) && "bg-green-soft")}
+        aria-current={collapsed && visibleItems.some(item => isActive(item.href)) ? "location" : undefined}
         aria-expanded={!collapsed}
       >
         <span
@@ -316,21 +319,9 @@ export default function SidebarContent({
 }) {
   const pathname = usePathname();
   const { user } = useMe();
-  const [summary, setSummary] = useState<DashboardSummary>({});
-  // All seven divisions default to expanded. Never hydrate from localStorage:
-  // legacy saved collapsed groups must not override this default. Kept in memory:
-  // it survives client-side navigation (this component stays mounted in the
-  // layout) and resets only on a full page reload.
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
-  const toggleDiv = (num: string) => {
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(num)) next.delete(num);
-      else next.add(num);
-      return next;
-    });
-  };
+  // Start each page session with Executive, Production and Public open.
+  const { collapsed, toggleDiv } = useMobileNav();
 
   // Show a nav item only if the user's role may open its module. Always-on
   // modules (Dashboard) and non-module paths stay visible; while `/api/auth/me`
@@ -354,86 +345,29 @@ export default function SidebarContent({
       return canSee(item.href);
     });
 
-  useEffect(() => {
-    let cancelled = false;
-    // Two parallel fetches:
-    //   1. /api/dashboard/summary — fast, reads counts from our DB.
-    //   2. /api/shipping/dashboard — slow, live-fetches Veeqo, used ONLY to
-    //      override the shipping-labels count so the sidebar matches the
-    //      Shipping Labels page ("Awaiting fulfillment").
-    const load = async () => {
-      try {
-        const [summaryRes, shippingRes] = await Promise.all([
-          fetch("/api/dashboard/summary"),
-          fetch("/api/shipping/dashboard"),
-        ]);
-        if (cancelled) return;
-        const summaryJson: DashboardSummary | null = summaryRes.ok
-          ? await summaryRes.json()
-          : null;
-        const shippingJson: { orders?: unknown[] } | null = shippingRes.ok
-          ? await shippingRes.json()
-          : null;
-        if (cancelled) return;
-        const liveShippingCount = Array.isArray(shippingJson?.orders)
-          ? shippingJson.orders.length
-          : undefined;
-        setSummary((prev) => ({
-          ...(summaryJson ?? {}),
-          orders: {
-            ...(summaryJson?.orders ?? {}),
-            awaitingShipment:
-              liveShippingCount ?? summaryJson?.orders?.awaitingShipment,
-          },
-          // Owned by the slower autopilot poll below — keep it.
-          adjustments: {
-            ...(summaryJson?.adjustments ?? {}),
-            fileable: prev?.adjustments?.fileable,
-          },
-        }));
-      } catch {
-        /* sidebar refresh is best-effort */
-      }
-    };
-    load();
-    const id = setInterval(load, 60_000);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
-  }, []);
-
-  // Adjustments badge = dispute batches ready to file (same list as the
-  // /adjustments "Очередь споров" tab). Computed from the whole registry,
-  // so it polls every 15 min, not every minute.
-  useEffect(() => {
-    let cancelled = false;
-    const loadAutopilot = async () => {
-      try {
-        const res = await fetch("/api/adjustments/autopilot", { cache: "no-store" });
-        if (!res.ok || cancelled) return;
-        const j: {
-          queue?: { ready?: Array<{ choice?: { verdict?: string } }> };
-        } = await res.json();
-        const fileable = (j.queue?.ready ?? []).filter(
-          (d) => d.choice?.verdict === "FILE" || d.choice?.verdict === "FILE_CAUTION"
-        ).length;
-        if (cancelled) return;
-        setSummary((prev) => ({
-          ...(prev ?? {}),
-          adjustments: { ...(prev?.adjustments ?? {}), fileable },
-        }));
-      } catch {
-        /* best-effort */
-      }
-    };
-    loadAutopilot();
-    const id = setInterval(loadAutopilot, 15 * 60_000);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
-  }, []);
+  const needsSummary = (!collapsed.has("4") && canSee("/procurement")) ||
+    (!collapsed.has("5") && (canSee("/adjustments") || canSee("/account-health"))) ||
+    (!collapsed.has("6") && canSee("/customer-hub"));
+  const stats = useDashboardRead<DashboardSummary>(needsSummary ? "/api/dashboard/summary" : null, { poll: 60_000 });
+  const queue = useDashboardRead<FulfilmentOverview>(!collapsed.has("4") && canSee("/shipping") ? "/api/shipping/dashboard?view=overview" : null, { poll: 60_000 });
+  // The dispute registry is secondary and only useful to an operator who can
+  // open Adjustments. Keep it off the first wave of executive dashboard reads.
+  const autopilot = useDashboardRead<{ queue?: { ready?: Array<{ choice?: { verdict?: string } }> } }>(
+    !collapsed.has("5") && canSee("/adjustments") ? "/api/adjustments/autopilot" : null,
+    { poll: 15 * 60_000, maxAge: 15 * 60_000 },
+  );
+  const fileable = autopilot.data?.queue?.ready?.filter(d =>
+    d.choice?.verdict === "FILE" || d.choice?.verdict === "FILE_CAUTION"
+  ).length;
+  const summary: DashboardSummary = {
+    ...stats.data,
+    orders: {
+      awaitingShipment: queue.data
+        ? Object.values(queue.data.counts).reduce((sum, n) => sum + n, 0)
+        : stats.data?.orders?.awaitingShipment,
+    },
+    adjustments: { ...stats.data?.adjustments, fileable },
+  };
 
   const isActive = (href: string) =>
     href === "/" ? pathname === "/" : pathname.startsWith(href);

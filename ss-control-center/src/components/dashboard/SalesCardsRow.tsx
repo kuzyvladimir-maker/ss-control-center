@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useDashboardRead } from "@/lib/dashboard/use-dashboard-read";
 import Link from "next/link";
 import { TrendingUp, TrendingDown, Minus } from "lucide-react";
 import { useStoreFilter } from "@/lib/store-filter/StoreFilterContext";
@@ -59,57 +59,27 @@ interface SalesResponse {
  */
 export function SalesCardsRow({
   refreshKey = 0,
+  now,
   sparks = null,
 }: {
+  now: number;
   /** Bumped by the Dashboard when its on-load orders sync lands → refetch. */
   refreshKey?: number;
   /** Sparkline series from /api/dashboard/charts (null = not loaded). */
   sparks?: { daily14: number[]; mtd: number[]; months: number[] } | null;
-} = {}) {
+}) {
   const {
     selectedStoreIds,
     isLoading: storeLoading,
-    isAllSelected,
+    toQueryString,
     allStores,
   } = useStoreFilter();
-  const [data, setData] = useState<SalesResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  // Stable key so toggling stores re-runs the effect, but reordering selection
-  // (which can't happen in our UI but defensively) doesn't.
-  const filterKey = [...selectedStoreIds].sort().join(",");
-
-  useEffect(() => {
-    if (storeLoading) return;
-    if (selectedStoreIds.length === 0) {
-      setData(null);
-      setLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    // Keep showing the current numbers while a post-sync refetch runs.
-    if (refreshKey === 0) setLoading(true);
-    const qs = isAllSelected ? "" : `?storeIds=${selectedStoreIds.join(",")}`;
-    fetch(`/api/dashboard/sales${qs}`)
-      .then((r) => (r.ok ? r.json() : Promise.reject(`HTTP ${r.status}`)))
-      .then((j: SalesResponse) => {
-        if (cancelled) return;
-        setData(j);
-        setError(null);
-        setLoading(false);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setError(String(e));
-        setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey, storeLoading, isAllSelected, refreshKey]);
+  const enabled = storeLoading || selectedStoreIds.length > 0;
+  const query = toQueryString();
+  const qs = query ? `?${query}` : "";
+  const { data, error } = useDashboardRead<SalesResponse>(
+    enabled ? `/api/dashboard/sales${qs}` : null, { refresh: refreshKey },
+  );
 
   // Hide entirely when the user has unselected everything — Dashboard
   // already shows an empty-state panel in that branch.
@@ -131,7 +101,7 @@ export function SalesCardsRow({
     );
   }
 
-  if ((loading && !data) || !data) return <SalesCardsSkeleton />;
+  if (!data) return <SalesCardsSkeleton />;
 
   // Each sales card is a Link to /analytics scoped to that period. The
   // analytics page reads `?period=` to scope its tables and charts to
@@ -147,63 +117,68 @@ export function SalesCardsRow({
   const wmtLast = data.breakdown?.walmart?.lastMonth ?? null;
 
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-      <SalesCard
-        title="Sales today"
-        href="/analytics?period=today"
-        value={data.today.value}
-        count={data.today.count}
-        amazon={amzToday}
-        walmart={wmtToday}
-        comparison={data.today.comparison}
-        comparisonLabel="vs yesterday same time"
-        sparkline={sparks?.daily14}
-        sparklineTitle="Daily sales, last 14 full days"
-      />
-      <SalesCard
-        title="Sales yesterday"
-        href="/analytics?period=yesterday"
-        value={data.yesterday.value}
-        count={data.yesterday.count}
-        amazon={amzYest}
-        walmart={wmtYest}
-        comparison={data.yesterday.comparison}
-        comparisonLabel="vs last week"
-      />
-      <SalesCard
-        title="Month to date"
-        href="/analytics?period=mtd"
-        value={data.mtd.value}
-        count={data.mtd.count}
-        amazon={amzMtd}
-        walmart={wmtMtd}
-        comparison={data.mtd.comparison}
-        comparisonLabel="vs last mo. same period"
-        sparkline={sparks?.mtd}
-        sparklineTitle="Running total this month"
-      />
-      <SalesCard
-        title="Last month"
-        href="/analytics?period=lastMonth"
-        value={data.lastMonth.value}
-        count={data.lastMonth.count}
-        amazon={amzLast}
-        walmart={wmtLast}
-        comparison={null}
-      />
-      <SalesCard
-        title="Forecast"
-        href="/analytics?period=forecast"
-        value={data.forecast.value}
-        comparison={data.forecast.comparison}
-        comparisonLabel="vs last month"
-        forecastReason={data.forecast.meta?.reason}
-        isForecast
-        sparkline={sparks?.months}
-        sparklineTitle="Monthly sales, last 5 full months"
-        sparkBars
-      />
-    </div>
+    <>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <SalesCard
+          title="Sales today"
+          href="/analytics?period=today"
+          value={data.today.value}
+          count={data.today.count}
+          amazon={amzToday}
+          walmart={wmtToday}
+          comparison={data.today.comparison}
+          comparisonLabel="vs yesterday same time"
+          sparkline={sparks?.daily14}
+          sparklineTitle="Daily sales, last 14 full days"
+        />
+        <SalesCard
+          title="Sales yesterday"
+          href="/analytics?period=yesterday"
+          value={data.yesterday.value}
+          count={data.yesterday.count}
+          amazon={amzYest}
+          walmart={wmtYest}
+          comparison={data.yesterday.comparison}
+          comparisonLabel="vs last week"
+        />
+        <SalesCard
+          title="Month to date"
+          href="/analytics?period=mtd"
+          value={data.mtd.value}
+          count={data.mtd.count}
+          amazon={amzMtd}
+          walmart={wmtMtd}
+          comparison={data.mtd.comparison}
+          comparisonLabel="vs last mo. same period"
+          sparkline={sparks?.mtd}
+          sparklineTitle="Running total this month"
+        />
+        <SalesCard
+          title="Last month"
+          href="/analytics?period=lastMonth"
+          value={data.lastMonth.value}
+          count={data.lastMonth.count}
+          amazon={amzLast}
+          walmart={wmtLast}
+          comparison={null}
+        />
+        <SalesCard
+          title="Forecast"
+          href="/analytics?period=forecast"
+          value={data.forecast.value}
+          comparison={data.forecast.comparison}
+          comparisonLabel="vs last month"
+          forecastReason={data.forecast.meta?.reason}
+          isForecast
+          sparkline={sparks?.months}
+          sparklineTitle="Monthly sales, last 5 full months"
+          sparkBars
+        />
+      </div>
+      {(error || now - Date.parse(data.meta.asOf) > 60_000) && (
+        <p className="mt-1 text-[11px] text-ink-3">{error ? "Sales update unavailable · as of" : "Sales as of"} {new Date(data.meta.asOf).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/New_York" })} ET</p>
+      )}
+    </>
   );
 }
 

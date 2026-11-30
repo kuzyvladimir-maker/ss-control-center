@@ -1,3 +1,5 @@
+import { revalidateTag } from "next/cache";
+import { DASHBOARD_TAG } from "@/lib/dashboard/snapshot";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { syncOrders } from "@/lib/sync/orders-sync";
@@ -122,6 +124,7 @@ export async function POST(request: NextRequest) {
       },
     });
 
+    revalidateTag(DASHBOARD_TAG, { expire: 0 });
     return NextResponse.json({
       success: true,
       results,

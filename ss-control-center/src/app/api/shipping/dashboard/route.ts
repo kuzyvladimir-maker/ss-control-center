@@ -1,3 +1,5 @@
+import { fillOverviewTypes, productTag } from "@/lib/dashboard/fulfilment-types";
+import { fulfilmentOverview } from "@/lib/dashboard/fulfilment";
 import { shippingGiftDetails } from "@/lib/shipping/still-frozen-label";
 /**
  * GET /api/shipping/dashboard
@@ -14,7 +16,7 @@ import { shippingGiftDetails } from "@/lib/shipping/still-frozen-label";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { NextResponse } from "next/server";
+import { type NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
   fetchAllOrders,
@@ -102,7 +104,132 @@ function isMixedOrder(items: Array<{ knownType: string | null }>): boolean {
   return new Set(types).size > 1;
 }
 
-export async function GET() {
+async function walmartShippingState(veeqoOrders: any[], mark: (stage: string, start: number) => void) {
+  // Walmart orders come into Veeqo under store names like "SIRIUS TRADING
+  // INTERNATIONAL LLC" (NOT "Walmart"), and their Veeqo order `number` is
+  // the Walmart customerOrderId. Map customerOrderId → purchaseOrderId here
+  // so the UI can route Walmart rows to the Walmart-direct rate/buy flow
+  // (and skip Veeqo) — channel-name matching is unreliable.
+  //
+  // Also map customerOrderId → Walmart status. Walmart-direct buy + ship
+  // bypasses Veeqo, so the Veeqo order stays at `awaiting_fulfillment`
+  // forever even after we've already marked the PO Shipped on Walmart.
+  // We use the DB-cached status (orders-walmart-light cron refreshes
+  // every 2h) to prune Shipped rows from the dashboard at the source —
+  // otherwise the sidebar count diverges from the page count by exactly
+  // the number of Walmart-direct-Shipped rows.
+  const orderNumbers = veeqoOrders.map((o) => String(o.number ?? o.id));
+  const walmartPoByCustomer = new Map<string, string>();
+  const walmartShippedCustomerIds = new Set<string>();
+  const tWm = Date.now();
+  if (orderNumbers.length > 0) {
+    const wmRows = await prisma.walmartOrder.findMany({
+      where: { customerOrderId: { in: orderNumbers } },
+      select: {
+        customerOrderId: true,
+        purchaseOrderId: true,
+        status: true,
+      },
+    });
+    for (const r of wmRows) {
+      walmartPoByCustomer.set(r.customerOrderId, r.purchaseOrderId);
+      if (r.status === "Shipped") walmartShippedCustomerIds.add(r.customerOrderId);
+    }
+  }
+
+  // On-demand Walmart PO resolution. The walmartOrder table is filled by a
+  // 2-hourly cron, so a brand-new Walmart order sits in Veeqo (channel
+  // type_code = "walmart") for minutes before it lands in our table. Until
+  // then `isWalmart` was false → the row was treated as a Veeqo order, shown
+  // a Veeqo rate, and the buy got refused server-side ("bought via Walmart,
+  // not Veeqo") — unbuyable BOTH ways. So for any walmart-channel order we
+  // don't yet have a PO for, look it up straight from Walmart and cache it
+  // (so the next load + the cron don't re-fetch). Bounded + fully non-fatal:
+  // a lookup failure just leaves the order as before.
+  mark("db_walmart_orders", tWm);
+  const tWmLookup = Date.now();
+  const unresolvedWalmart = veeqoOrders.filter(
+    (o) =>
+      (o.channel?.type_code ?? "").toLowerCase() === "walmart" &&
+      !walmartPoByCustomer.has(String(o.number ?? o.id)),
+  );
+  if (unresolvedWalmart.length > 0) {
+    try {
+      const wmApi = new WalmartOrdersApi(getWalmartClient(1));
+      const POOL = 6; // cap concurrency so a burst of new orders can't hammer Walmart
+      for (let i = 0; i < unresolvedWalmart.length; i += POOL) {
+        await Promise.all(
+          unresolvedWalmart.slice(i, i + POOL).map(async (o) => {
+            const custId = String(o.number ?? o.id);
+            try {
+              const page = await wmApi.getAllOrders({ customerOrderId: custId });
+              const wmOrder =
+                page.orders.find((w) => w.customerOrderId === custId) ??
+                page.orders[0];
+              if (!wmOrder?.purchaseOrderId) return;
+              walmartPoByCustomer.set(custId, wmOrder.purchaseOrderId);
+              if (wmOrder.status === "Shipped")
+                walmartShippedCustomerIds.add(custId);
+              // Cache so subsequent loads hit the DB, not Walmart.
+              const ship = wmOrder.shippingInfo?.postalAddress;
+              await prisma.walmartOrder
+                .upsert({
+                  where: { purchaseOrderId: wmOrder.purchaseOrderId },
+                  create: {
+                    purchaseOrderId: wmOrder.purchaseOrderId,
+                    customerOrderId: wmOrder.customerOrderId,
+                    customerEmailId: wmOrder.customerEmailId,
+                    storeIndex: 1,
+                    status: wmOrder.status,
+                    shipNodeType: wmOrder.shipNodeType,
+                    orderType: wmOrder.orderType,
+                    orderDate: wmOrder.orderDate,
+                    estimatedShipDate: wmOrder.shippingInfo?.estimatedShipDate,
+                    estimatedDeliveryDate:
+                      wmOrder.shippingInfo?.estimatedDeliveryDate,
+                    orderTotal: wmOrder.orderTotal,
+                    currency: wmOrder.currency || "USD",
+                    shipCity: ship?.city,
+                    shipState: ship?.state,
+                    shipZip: ship?.postalCode,
+                    shipCountry: ship?.country,
+                    numberOfItems: wmOrder.orderLines.reduce(
+                      (s, l) => s + (l.orderedQty || 0),
+                      0,
+                    ),
+                    rawData: JSON.stringify(wmOrder.raw),
+                  },
+                  update: {
+                    customerOrderId: wmOrder.customerOrderId,
+                    status: wmOrder.status,
+                    rawData: JSON.stringify(wmOrder.raw),
+                  },
+                })
+                .catch(() => {
+                  /* cache write is best-effort; in-memory map already set */
+                });
+            } catch (e) {
+              console.warn(
+                `[dashboard] Walmart PO lookup failed for ${custId}:`,
+                e instanceof Error ? e.message : e,
+              );
+            }
+          }),
+        );
+      }
+    } catch (e) {
+      console.warn(
+        "[dashboard] on-demand Walmart PO resolution skipped:",
+        e instanceof Error ? e.message : e,
+      );
+    }
+  }
+
+  mark("walmart_po_lookup", tWmLookup);
+  return { walmartPoByCustomer, walmartShippedCustomerIds };
+}
+
+export async function GET(request?: NextRequest) {
   try {
     const refreshedAt = new Date().toISOString();
     // Stage timings (owner 2026-10-26: "/shipping is very slow"): returned in
@@ -111,9 +238,13 @@ export async function GET() {
     const timing: Record<string, number> = {};
     const mark = (k: string, since: number) => (timing[k] = Date.now() - since);
     const tStores = Date.now();
-    const stores = await prisma.store.findMany({
-      where: { active: true },
-    });
+    const [stores, veeqoOrders] = await Promise.all([
+      prisma.store.findMany({
+        where: { active: true },
+        select: { id: true, name: true, storeIndex: true },
+      }).then(rows => { mark("db_stores", tStores); return rows; }),
+      fetchAllOrders("awaiting_fulfillment").then(rows => { mark("veeqo_orders", t0); return rows; }),
+    ]);
     // Map Veeqo channel name → our internal Store.
     const channelToStore = (channelName: string | undefined) => {
       if (!channelName) return null;
@@ -128,10 +259,14 @@ export async function GET() {
       );
     };
 
-    mark("db_stores", tStores);
-    const tVeeqo = Date.now();
-    const veeqoOrders: any[] = await fetchAllOrders("awaiting_fulfillment");
-    mark("veeqo_orders", tVeeqo);
+    if (request?.nextUrl.searchParams.get("view") === "overview") {
+      const { walmartShippedCustomerIds } = await walmartShippingState(veeqoOrders, mark);
+      const overview = fulfilmentOverview(veeqoOrders, walmartShippedCustomerIds, channelToStore);
+      await fillOverviewTypes(overview, veeqoOrders);
+      return NextResponse.json(overview, {
+        headers: { "Cache-Control": "private, no-store" },
+      });
+    }
 
     // ── Bulk-fetch the tagged Veeqo products to figure out Frozen/Dry tags
     // without N requests. Dedupe by productId.
@@ -175,17 +310,7 @@ export async function GET() {
           const pid = idsToProbe[next++];
           try {
             const product: any = await getProduct(pid);
-            const names: string[] = (product?.tags ?? []).map((t: any) =>
-              String(t?.name ?? "").toLowerCase(),
-            );
-            veeqoProductType.set(
-              pid,
-              names.some((n) => n === "frozen")
-                ? "Frozen"
-                : names.some((n) => n === "dry")
-                  ? "Dry"
-                  : null,
-            );
+            veeqoProductType.set(pid, productTag(product?.tags));
           } catch {
             veeqoProductType.set(pid, null);
           }
@@ -353,127 +478,7 @@ export async function GET() {
       later: 0,
     };
 
-    // Walmart orders come into Veeqo under store names like "SIRIUS TRADING
-    // INTERNATIONAL LLC" (NOT "Walmart"), and their Veeqo order `number` is
-    // the Walmart customerOrderId. Map customerOrderId → purchaseOrderId here
-    // so the UI can route Walmart rows to the Walmart-direct rate/buy flow
-    // (and skip Veeqo) — channel-name matching is unreliable.
-    //
-    // Also map customerOrderId → Walmart status. Walmart-direct buy + ship
-    // bypasses Veeqo, so the Veeqo order stays at `awaiting_fulfillment`
-    // forever even after we've already marked the PO Shipped on Walmart.
-    // We use the DB-cached status (orders-walmart-light cron refreshes
-    // every 2h) to prune Shipped rows from the dashboard at the source —
-    // otherwise the sidebar count diverges from the page count by exactly
-    // the number of Walmart-direct-Shipped rows.
-    const orderNumbers = veeqoOrders.map((o) => String(o.number ?? o.id));
-    const walmartPoByCustomer = new Map<string, string>();
-    const walmartShippedCustomerIds = new Set<string>();
-    const tWm = Date.now();
-    if (orderNumbers.length > 0) {
-      const wmRows = await prisma.walmartOrder.findMany({
-        where: { customerOrderId: { in: orderNumbers } },
-        select: {
-          customerOrderId: true,
-          purchaseOrderId: true,
-          status: true,
-        },
-      });
-      for (const r of wmRows) {
-        walmartPoByCustomer.set(r.customerOrderId, r.purchaseOrderId);
-        if (r.status === "Shipped") walmartShippedCustomerIds.add(r.customerOrderId);
-      }
-    }
-
-    // On-demand Walmart PO resolution. The walmartOrder table is filled by a
-    // 2-hourly cron, so a brand-new Walmart order sits in Veeqo (channel
-    // type_code = "walmart") for minutes before it lands in our table. Until
-    // then `isWalmart` was false → the row was treated as a Veeqo order, shown
-    // a Veeqo rate, and the buy got refused server-side ("bought via Walmart,
-    // not Veeqo") — unbuyable BOTH ways. So for any walmart-channel order we
-    // don't yet have a PO for, look it up straight from Walmart and cache it
-    // (so the next load + the cron don't re-fetch). Bounded + fully non-fatal:
-    // a lookup failure just leaves the order as before.
-    mark("db_walmart_orders", tWm);
-    const tWmLookup = Date.now();
-    const unresolvedWalmart = veeqoOrders.filter(
-      (o) =>
-        (o.channel?.type_code ?? "").toLowerCase() === "walmart" &&
-        !walmartPoByCustomer.has(String(o.number ?? o.id)),
-    );
-    if (unresolvedWalmart.length > 0) {
-      try {
-        const wmApi = new WalmartOrdersApi(getWalmartClient(1));
-        const POOL = 6; // cap concurrency so a burst of new orders can't hammer Walmart
-        for (let i = 0; i < unresolvedWalmart.length; i += POOL) {
-          await Promise.all(
-            unresolvedWalmart.slice(i, i + POOL).map(async (o) => {
-              const custId = String(o.number ?? o.id);
-              try {
-                const page = await wmApi.getAllOrders({ customerOrderId: custId });
-                const wmOrder =
-                  page.orders.find((w) => w.customerOrderId === custId) ??
-                  page.orders[0];
-                if (!wmOrder?.purchaseOrderId) return;
-                walmartPoByCustomer.set(custId, wmOrder.purchaseOrderId);
-                if (wmOrder.status === "Shipped")
-                  walmartShippedCustomerIds.add(custId);
-                // Cache so subsequent loads hit the DB, not Walmart.
-                const ship = wmOrder.shippingInfo?.postalAddress;
-                await prisma.walmartOrder
-                  .upsert({
-                    where: { purchaseOrderId: wmOrder.purchaseOrderId },
-                    create: {
-                      purchaseOrderId: wmOrder.purchaseOrderId,
-                      customerOrderId: wmOrder.customerOrderId,
-                      customerEmailId: wmOrder.customerEmailId,
-                      storeIndex: 1,
-                      status: wmOrder.status,
-                      shipNodeType: wmOrder.shipNodeType,
-                      orderType: wmOrder.orderType,
-                      orderDate: wmOrder.orderDate,
-                      estimatedShipDate: wmOrder.shippingInfo?.estimatedShipDate,
-                      estimatedDeliveryDate:
-                        wmOrder.shippingInfo?.estimatedDeliveryDate,
-                      orderTotal: wmOrder.orderTotal,
-                      currency: wmOrder.currency || "USD",
-                      shipCity: ship?.city,
-                      shipState: ship?.state,
-                      shipZip: ship?.postalCode,
-                      shipCountry: ship?.country,
-                      numberOfItems: wmOrder.orderLines.reduce(
-                        (s, l) => s + (l.orderedQty || 0),
-                        0,
-                      ),
-                      rawData: JSON.stringify(wmOrder.raw),
-                    },
-                    update: {
-                      customerOrderId: wmOrder.customerOrderId,
-                      status: wmOrder.status,
-                      rawData: JSON.stringify(wmOrder.raw),
-                    },
-                  })
-                  .catch(() => {
-                    /* cache write is best-effort; in-memory map already set */
-                  });
-              } catch (e) {
-                console.warn(
-                  `[dashboard] Walmart PO lookup failed for ${custId}:`,
-                  e instanceof Error ? e.message : e,
-                );
-              }
-            }),
-          );
-        }
-      } catch (e) {
-        console.warn(
-          "[dashboard] on-demand Walmart PO resolution skipped:",
-          e instanceof Error ? e.message : e,
-        );
-      }
-    }
-
-    mark("walmart_po_lookup", tWmLookup);
+    const { walmartPoByCustomer, walmartShippedCustomerIds } = await walmartShippingState(veeqoOrders, mark);
     // Ensure the Veeqo product-type probe (kicked off above, overlapping the
     // DB + Walmart work) has finished before the loop reads veeqoProductType.
     const tProbe = Date.now();

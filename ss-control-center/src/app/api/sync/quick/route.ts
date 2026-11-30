@@ -1,3 +1,5 @@
+import { revalidateTag } from "next/cache";
+import { DASHBOARD_TAG } from "@/lib/dashboard/snapshot";
 /**
  * POST /api/sync/quick
  *
@@ -41,7 +43,7 @@ export async function POST() {
       if (latest.status !== "running" && age < MIN_INTERVAL_MS) {
         return NextResponse.json({
           skipped: true,
-          reason: "recently-synced",
+          reason: latest.status === "done" ? "recently-synced" : "recent-attempt-failed",
           syncedAt: latest.completedAt?.toISOString() ?? latest.startedAt.toISOString(),
         });
       }
@@ -81,6 +83,7 @@ export async function POST() {
       },
     });
 
+    if (results.some(r => r.success)) revalidateTag(DASHBOARD_TAG, { expire: 0 });
     return NextResponse.json({ skipped: false, results });
   } catch (error) {
     console.error("[sync/quick] POST failed:", error);
