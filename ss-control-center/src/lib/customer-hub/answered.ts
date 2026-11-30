@@ -16,16 +16,23 @@ type Via = "SELLER_CENTRAL" | "VPS_AGENT";
 
 /**
  * Amazon's confirmation email that follows the sender's own Send click is the
- * agent's reply, not one typed by hand. The click is on the hub clock, the
- * email on the mail clock: two minutes of slack before, fifteen after (the
- * confirmations of 29.11 came 12–40 seconds after the click).
+ * agent's reply, not one typed by hand. Two things must hold:
+ * - the sender got PAST the click: its last recorded phase is "verify" (the
+ *   phase "send" is written before the click, so an attempt that died there
+ *   proves nothing — a manual reply minutes later would otherwise be credited
+ *   to the agent);
+ * - the email follows the click closely. The click is on the hub clock, the
+ *   email on the mail clock: two minutes of slack before, five after (the
+ *   confirmations of 29.11 came 12–40 seconds after the click).
+ * Anything else stays "sent in Seller Central" — by whom is not known.
  */
 const AGENT_CLICK_BEFORE_MS = 2 * 60_000;
-const AGENT_CLICK_AFTER_MS = 15 * 60_000;
+const AGENT_CLICK_AFTER_MS = 5 * 60_000;
 export function agentClickedThis(resultJson: string | null | undefined, sentAt: Date): boolean {
   try {
-    const clicked = Date.parse((JSON.parse(resultJson || "{}") as { sendClickedAt?: unknown }).sendClickedAt as string);
-    const gap = sentAt.getTime() - clicked;
+    const result = JSON.parse(resultJson || "{}") as { sendClickedAt?: unknown; phase?: unknown };
+    if (result.phase !== "verify" || typeof result.sendClickedAt !== "string") return false;
+    const gap = sentAt.getTime() - Date.parse(result.sendClickedAt);
     return Number.isFinite(gap) && gap >= -AGENT_CLICK_BEFORE_MS && gap <= AGENT_CLICK_AFTER_MS;
   } catch {
     return false;

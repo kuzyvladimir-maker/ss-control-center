@@ -454,8 +454,13 @@ test("Amazon's confirmation right after the sender's own Send click is the agent
   // The mail clock may run a little behind the hub clock.
   assert.equal(agentClickedThis(click, new Date("2026-11-30T01:40:10Z")), true);
   assert.equal(agentClickedThis(click, new Date("2026-11-30T01:38:00Z")), false, "a reply from before the click is someone else's");
-  assert.equal(agentClickedThis(click, new Date("2026-11-30T02:10:00Z")), false, "half an hour later is another reply");
+  assert.equal(agentClickedThis(click, new Date("2026-11-30T01:47:00Z")), false, "six minutes later is another reply");
+  // The attempt stopped before the click (phase "send" is written first): a manual reply
+  // three minutes later must not be credited to the agent.
+  const intentOnly = JSON.stringify({ phase: "send", sendClickedAt: "2026-11-30T01:41:01Z" });
+  assert.equal(agentClickedThis(intentOnly, new Date("2026-11-30T01:44:00Z")), false);
   assert.equal(agentClickedThis(JSON.stringify({ phase: "fill" }), new Date("2026-11-30T01:41:13Z")), false, "no click, no claim");
+  assert.equal(agentClickedThis(JSON.stringify({ phase: "verify", sendClickedAt: 5 }), new Date("2026-11-30T01:41:13Z")), false);
   assert.equal(agentClickedThis(null, new Date("2026-11-30T01:41:13Z")), false);
   assert.equal(agentClickedThis("not json", new Date("2026-11-30T01:41:13Z")), false);
 });
