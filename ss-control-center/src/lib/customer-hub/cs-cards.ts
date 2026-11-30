@@ -1,5 +1,7 @@
-import { assertCaseOpen, loadQueueSources, openSiblings } from "./case-queue";
+import { assertCaseOpen, assertReplyCurrent, loadQueueSources, openSiblings } from "./case-queue";
 import { assertSendPolicy } from "./reply-policy";
+import { offersRefund } from "./refund-rule";
+import { MONEY_OFFER_RE } from "./two-options";
 import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
 /**
  * Telegram approval cards for Customer Hub (topic 42). The hub writes cards;
@@ -109,12 +111,27 @@ export interface CardActionResult {
 }
 
 /** The ready variant of the card whose reply is exactly the approved text, if any. */
-function pickedVariant(cardJson: string, shown: string): { labelEn: string; headlineRu: string } | null {
+function pickedVariant(cardJson: string, shown: string): { labelEn: string; headlineRu: string; refund?: boolean } | null {
   try {
-    const variants = (JSON.parse(cardJson) as { variants?: Array<{ labelEn: string; headlineRu: string; draftEn: string }> }).variants || [];
+    const variants = (JSON.parse(cardJson) as { variants?: Array<{ labelEn: string; headlineRu: string; draftEn: string; refund?: boolean }> }).variants || [];
     return variants.find((v) => normalizeBody(v.draftEn) === shown) ?? null;
   } catch {
     return null;
+  }
+}
+
+/** Money offered to the buyer, in the usual refund wording or in the wording of the hub's own offers. */
+export function offersMoney(text: string): boolean {
+  return offersRefund(text) || MONEY_OFFER_RE.test(text);
+}
+
+/** The card's own reply is a money offer (the owner-instructed offer) and the approved text is that reply. */
+function mainOffersMoney(cardJson: string, shown: string): boolean {
+  try {
+    const p = JSON.parse(cardJson) as { mainRefund?: boolean; draftEn?: string };
+    return Boolean(p.mainRefund) && normalizeBody(p.draftEn || "") === shown;
+  } catch {
+    return false;
   }
 }
 
@@ -197,12 +214,25 @@ export async function cardAction(
       const again = await prisma.csCard.findUnique({ where: { id: cardId } });
       m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
       if (!again || !m) throw new Error("Card not found after the facts were re-checked");
+      // Another approval may have gone through while the facts were being
+      // collected: an already decided card is not a state to approve from.
+      if (!["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(again.status)) throw new Error(`Card ${cardId} is ${again.status} — it was decided meanwhile; refresh the case`);
       Object.assign(card, again);
     }
+    // Open, and still the buyer's latest word — by the hub's rows and by mail,
+    // which can know of a follow-up before the hub has taken it in.
+    await assertReplyCurrent(m);
     const stored = normalizeBody(m.editedResponse || m.suggestedResponse || "");
     const shown = normalizeBody(shownText ?? overrideText ?? stored);
     if (!shown) throw new Error("No reply text to approve");
     const ownerEdited = shown !== normalizeBody(m.suggestedResponse || "");
+    // One of the hub's own ready variants, picked with a click: his choice of
+    // decision, recorded as such — not an edit of the wording.
+    const variant = pickedVariant(card.cardJson, shown);
+    // Money offered to a buyer — any amount, in any of the hub's wordings — is
+    // approved only with the owner's explicit authorization of THIS text.
+    if ((variant?.refund || offersMoney(shown) || mainOffersMoney(card.cardJson, shown)) && !ownerRefundAuthorized)
+      throw new Error("This reply offers money: tick the box to authorize the refund it names, then approve");
     assertSendPolicy(shown, m.orderTotal, ownerRefundAuthorized);
     // The card is taken first, and only from the state it was read in: a
     // rework or another approval that got there earlier makes this one fail.
@@ -211,23 +241,31 @@ export async function cardAction(
       data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
     });
     if (taken.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
+    const before = { editedResponse: m.editedResponse, caseStage: m.caseStage };
+    let task: Awaited<ReturnType<typeof enqueueSendTask>>;
     try {
       if (shown !== stored) await prisma.buyerMessage.update({ where: { id: m.id }, data: { editedResponse: shown } });
       m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
       if (!m) throw new Error("Buyer message not found");
       assertActiveCsStore(m.storeIndex);
-      const task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized, sendMode: mode, expectedBody: shown });
-      // One of the hub's own ready variants, picked with a click: his choice of
-      // decision, recorded as such — not an edit of the wording.
-      const variant = pickedVariant(card.cardJson, shown);
-      if (variant) await prisma.csCard.update({ where: { id: cardId }, data: { ownerComment: [comment, `Выбран вариант: ${variant.labelEn}`].filter(Boolean).join(" · ") } });
-      await learnOwnerReply(m, shown, cardId, variant ? `${comment ? `${comment}. ` : ""}Владелец выбрал готовый вариант решения: ${variant.headlineRu}` : comment, variant ? false : ownerEdited);
-      return { ok: true, taskId: task.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
+      task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized, sendMode: mode, expectedBody: shown });
     } catch (e) {
-      // Nothing was queued: the card goes back to where the owner found it.
+      // Nothing was queued: the card and the reply text go back to where the
+      // owner found them — a text he picked must not stay on the case as if
+      // it were the card's own.
       await prisma.csCard.updateMany({ where: { id: cardId, status: "APPROVED" }, data: { status: card.status, decision: card.decision, decidedAt: card.decidedAt, ownerComment: card.ownerComment } });
+      await prisma.buyerMessage.updateMany({ where: { id: card.buyerMessageId, editedResponse: shown }, data: { editedResponse: before.editedResponse } });
       throw e;
     }
+    // The approval stands from here on: the record of how it was made must
+    // not be able to undo it.
+    try {
+      if (variant) await prisma.csCard.update({ where: { id: cardId }, data: { ownerComment: [comment, `Выбран вариант: ${variant.labelEn}`].filter(Boolean).join(" · ") } });
+      await learnOwnerReply(m, shown, cardId, variant ? `${comment ? `${comment}. ` : ""}Владелец выбрал готовый вариант решения: ${variant.headlineRu}` : comment, variant ? false : ownerEdited);
+    } catch (e) {
+      console.error("[customer-hub] approval recorded, its audit note failed:", e);
+    }
+    return { ok: true, taskId: task.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
   }
 
   const text = (comment || "").trim();

@@ -198,10 +198,26 @@ export interface CardVariant {
   fullAmount?: number | null;
 }
 
-/** The listing title in full: the order line the facts carry (one-item orders), else the message's own field. */
-function listingTitle(m: Msg, snap: CaseDataSnapshot): string | null {
+/**
+ * The listing title in full — only from the order line the facts carry, and
+ * only for a one-item order. The message's own `product` field is a display
+ * string cut to fit: a letter goes without a title rather than with that.
+ */
+function listingTitle(snap: CaseDataSnapshot): string | null {
   const lines = (snap.evidence as { orderLines?: Array<{ title?: string | null }> } | undefined)?.orderLines || [];
-  return lines.length === 1 && lines[0].title?.trim() ? lines[0].title.trim() : m.product;
+  return lines.length === 1 && lines[0].title?.trim() ? lines[0].title.trim() : null;
+}
+
+/** Rules that answer the complaint in their own way: the money offer is not put next to them. */
+const NO_OFFER_PATTERNS = new Set(["PACK_SIZE_RULE", "PACK_SIZE_PHOTO", "BUYER_SATISFIED", "FOOD_CHANGE_OF_MIND", "CANCEL_BEFORE_LABEL", "CANCEL_MESSAGE_HOLD", "CANCEL_MESSAGE_SHIPPED", "CANCEL_LABEL_HOLD", "MISSING_FACTS", "POLICY_CONFLICT"]);
+
+/**
+ * "Keep it or send it back" makes sense only for goods the buyer holds: the
+ * parcel is delivered, and no rule of its own (pack size, cancellation,
+ * satisfied buyer) already answers the message.
+ */
+function offerFits(snap: CaseDataSnapshot): boolean {
+  return snap.decision?.delivery?.delivered === true && !NO_OFFER_PATTERNS.has(snap.decision?.pattern || "");
 }
 
 const asVariant = (o: Offer): CardVariant => ({
@@ -359,7 +375,7 @@ export async function createCard(
   // two-options.ts): the offer in two shapes, one click away from the card's
   // own decision. Never on an information card or one without a reply.
   if (!opts.infoOnly && !missingRu && payload.draftEn) {
-    const offerInput = { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(m, snap), productType: m.productType, percent: opts.offer?.percent };
+    const offerInput = { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(snap), productType: m.productType, percent: opts.offer?.percent };
     const frozen = m.productType === "Frozen";
     if (opts.offer) {
       payload.mainLabelEn = opts.offer.labelEn;
@@ -367,7 +383,7 @@ export async function createCard(
       payload.mainOffer = { key: opts.offer.key, percent: opts.offer.percent, partialAmount: opts.offer.partialAmount, fullAmount: opts.offer.fullAmount };
       payload.mainWarningsRu = opts.offer.warningsRu;
       payload.variants = frozen && opts.offer.key === "two_options" ? [asVariant(buildOffer("partial_only", offerInput))] : [];
-    } else if (!m.editedResponse && ourErrorClaimed([m.customerMessage], m.problemType)) {
+    } else if (!m.editedResponse && offerFits(snap) && ourErrorClaimed([m.customerMessage], m.problemType)) {
       payload.mainLabelEn = requestsPhotos(payload.draftEn) ? "Ask for photos first" : "Reply as proposed";
       payload.variants = [asVariant(buildOffer("two_options", offerInput)), ...(frozen ? [asVariant(buildOffer("partial_only", offerInput))] : [])];
     }
@@ -455,7 +471,9 @@ export async function refreshCardEvidence(messageId: string, cardId: string): Pr
   if (!evidenceOnlyStale(m.caseDataJson)) return "fresh";
   const prev = parseSnapshot(m.caseDataJson) as CaseDataSnapshot;
   const { snapshot, patch } = await collectCaseData(m, prev);
-  if (!snapshot.decision?.ready || missingKeys(snapshot).length > missingKeys(prev).length) return "unavailable";
+  // Fewer facts than before — a missing item, a lost label record, a shorter
+  // scan list — is a source that did not answer, not a change in the case.
+  if (!snapshot.decision?.ready || missingKeys(snapshot).length > missingKeys(prev).length || factCount(snapshot) < factCount(prev)) return "unavailable";
   if (factsFingerprint(snapshot) !== factsFingerprint(prev)) return "changed";
   const json = JSON.stringify(snapshot);
   let payload: Record<string, unknown>;
@@ -465,11 +483,22 @@ export async function refreshCardEvidence(messageId: string, cardId: string): Pr
     return "changed";
   }
   payload.evidenceHash = createHash("sha256").update(json).digest("hex");
-  await prisma.$transaction([
-    prisma.buyerMessage.update({ where: { id: m.id }, data: { ...patch, caseDataJson: json } }),
-    prisma.csCard.update({ where: { id: card.id }, data: { cardJson: JSON.stringify(payload) } }),
-  ]);
-  return "refreshed";
+  // Both rows exactly as they were read: a rebuild that wrote newer facts
+  // while the sources were answering is never overwritten by this stamp.
+  const written = await prisma.$transaction(async (tx) => {
+    const a = await tx.buyerMessage.updateMany({ where: { id: m.id, caseDataJson: m.caseDataJson, updatedAt: m.updatedAt }, data: { ...patch, caseDataJson: json } });
+    if (a.count !== 1) return false;
+    const b = await tx.csCard.updateMany({ where: { id: card.id, updatedAt: card.updatedAt, status: card.status }, data: { cardJson: JSON.stringify(payload) } });
+    if (b.count !== 1) throw new Error("card changed during the evidence refresh");
+    return true;
+  }).catch(() => false);
+  return written ? "refreshed" : "changed";
+}
+
+/** How many facts a collection holds — the structured evidence and the delivery assessment. */
+function factCount(s: CaseDataSnapshot): number {
+  const count = (v: unknown): number => (Array.isArray(v) ? v.reduce<number>((n, x) => n + count(x), 0) : v && typeof v === "object" ? Object.values(v as object).reduce<number>((n, x) => n + count(x), 0) : v === null || v === undefined || v === "" ? 0 : 1);
+  return count(s.evidence) + count(s.decision?.delivery);
 }
 export { STALE_EVIDENCE };
 
@@ -556,7 +585,13 @@ export async function processCase(
   // he gave it — by the hub's own wording with computed amounts, not by the
   // model, whose rules ("food is not asked back", "over $50 the owner
   // decides") exist for cases where he has NOT decided. Here he has.
-  const offerAsked = wantsTwoOptions(ownerInstruction);
+  //
+  // Only his LATEST word counts: "offer two options" followed by "no, just
+  // ask for photos" must not bring the offer back. And only for goods the
+  // buyer holds — an order not delivered yet, or one a rule of its own
+  // answers, goes the normal way with his comment.
+  const latestInstruction = opts.ownerInstruction?.trim() || caseRules[caseRules.length - 1]?.text || "";
+  const offerAsked = offerFits(snapshot) ? wantsTwoOptions(latestInstruction) : null;
   if (offerAsked) {
     const prevCard = await prisma.csCard.findFirst({ where: { buyerMessageId: m.id }, orderBy: { version: "desc" }, select: { cardJson: true } });
     let prevPayload: Partial<CardPayload> = {};
@@ -565,12 +600,17 @@ export async function processCase(
     } catch {
       prevPayload = {};
     }
-    const offer = buildOffer("two_options", { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(m, snapshot), productType: m.productType, percent: offerAsked.percent });
-    const facts = prevPayload.decisionRu ? splitDecision(prevPayload.decisionRu).reasons : snapshot.decision?.factsRu || [];
+    const offer = buildOffer("two_options", { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(snapshot), productType: m.productType, percent: offerAsked.percent });
+    // The previous card's fact lines are reused only while the facts are the
+    // ones it was written from; after a new scan the rule's own fact lines
+    // of the fresh collection stand in.
+    const sameFacts = Boolean(prevSnap && factsFingerprint(prevSnap) === factsFingerprint(snapshot));
+    const facts = sameFacts && prevPayload.decisionRu ? splitDecision(prevPayload.decisionRu).reasons : snapshot.decision?.factsRu || [];
     const brief = offerBriefRu(offer, facts, { byOwnerInstruction: true });
     m = await prisma.buyerMessage.update({
       where: { id: m.id },
-      data: { action: "partial_refund", whoShouldPay: "us", suggestedResponse: offer.draftEn, suggestedResponseRu: offer.draftRu, editedResponse: null, editedResponseRu: null, ownerBrief: brief, status: "ANALYZED" },
+      // The model's fact check belonged to its own draft, which this reply replaces.
+      data: { action: "partial_refund", whoShouldPay: "us", suggestedResponse: offer.draftEn, suggestedResponseRu: offer.draftRu, editedResponse: null, editedResponseRu: null, ownerBrief: brief, status: "ANALYZED", factCheckJson: null, reasoning: null },
     });
     // The buyer's words and the thread summary stay as the previous card had them.
     const historyRu = (prevPayload.historyRu || "").split("\n").filter((l) => l.trim() && !/запись хаба|служебная пометка/i.test(l)).join("\n") || null;

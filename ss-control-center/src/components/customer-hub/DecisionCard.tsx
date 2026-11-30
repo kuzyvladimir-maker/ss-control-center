@@ -21,6 +21,7 @@ import type { CardSummary } from "@/lib/customer-hub/card-summary";
 import AutoSendSwitch, { useAutoSend, type AutoSendState } from "./AutoSendSwitch";
 import { BlockLabel, BuyerBlock, FactsRail, TypeTag } from "./DecisionCardFacts";
 import { openCaseInUrl } from "./case-navigation";
+import { MONEY_OFFER_RE } from "@/lib/customer-hub/two-options";
 import DecisionCardReply from "./DecisionCardReply";
 import { actionLabel, countdown, formatEt, formatScan, money, payerLabel } from "./decision-card-format";
 
@@ -144,7 +145,7 @@ const usd = (n: number | null | undefined) => (typeof n === "number" ? `$${n.toF
 
 /** What the owner authorizes when the reply names money, in his terms. */
 function refundLine(o: { key: string; percent?: number; partialAmount?: number | null; fullAmount?: number | null } | null): string {
-  if (!o) return "I authorize the refund this reply offers";
+  if (!o) return "I authorize the refund this reply offers, exactly as it is written above";
   const part = `${o.percent ?? 30}% back${usd(o.partialAmount) ? ` (${usd(o.partialAmount)})` : ""}`;
   if (o.key === "partial_only") return `I authorize this offer: ${part}, the buyer keeps the order`;
   return `I authorize this offer: ${part} if the buyer keeps the order, or a full refund${usd(o.fullAmount) ? ` (${usd(o.fullAmount)})` : ""} on return`;
@@ -169,11 +170,15 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   rebuildRef.current = rebuild;
   const autoSend = useAutoSend();
 
+  /** Only the newest request may write to the screen: a slow earlier answer must not bring an old card back. */
+  const requestRef = useRef(0);
   const load = useCallback(
     async (keepText = false) => {
+      const request = ++requestRef.current;
       try {
         const res = await fetch(`/api/customer-hub/cards?messageId=${encodeURIComponent(messageId)}`, { cache: "no-store" });
         const body = (await res.json()) as CardResponse;
+        if (request !== requestRef.current) return;
         if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
         const waitingFor = rebuildRef.current;
         const arrived = Boolean(waitingFor && body.card && body.card.version > waitingFor.from && body.actionable);
@@ -186,12 +191,13 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
         if (!keepText || arrived) {
           const reply = body.finalReply || body.card?.payload?.draftEn || "";
           setText(reply);
-          // An approved reply may be one of the ready variants: show that decision, not the card's own.
+          // The reply on the case may be one of the ready variants: show that decision, not the card's own.
           const picked = (body.card?.payload?.variants || []).find((v) => v.draftEn.trim() === reply.trim());
-          setVariantKey(picked && body.card?.status === "APPROVED" ? picked.key : null);
+          setVariantKey(picked ? picked.key : null);
           setRefundOk(false);
         }
       } catch (e) {
+        if (request !== requestRef.current) return;
         setError(e instanceof Error ? e.message : "Card unavailable");
       }
     },
@@ -235,7 +241,17 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const rebuilding = Boolean(rebuild);
   useEffect(() => {
     if (!rebuilding) return;
-    const timer = setInterval(() => void load(true), 8_000);
+    const timer = setInterval(() => {
+      // A rebuild that has not arrived in seven minutes did not finish: stop
+      // waiting and say so, rather than poll for ever.
+      const since = rebuildRef.current?.since ?? Date.now();
+      if (Date.now() - since > 7 * 60_000) {
+        setRebuild(null);
+        setError("The new card did not arrive — the rebuild did not finish. Press Refresh; if the card is still the old one, send your comment again.");
+        return;
+      }
+      void load(true);
+    }, 8_000);
     return () => clearInterval(timer);
   }, [rebuilding, load]);
 
@@ -325,10 +341,17 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const sending = sendStatus(data.send, auto);
   const sendMode: SendMode = data.send?.mode === "manual" || data.send?.status === "MANUAL" || !data.send ? "manual" : "auto";
   const outdated = !answered ? (data.newerMessage ?? null) : null;
-  // A reply that names money is approved only with the owner's explicit tick.
-  const refundOffer = chosen?.refund ? chosen : !chosen && p?.mainRefund ? (p.mainOffer ?? { key: "main" }) : null;
-  const refundAsked = Boolean(refundOffer) || Boolean(error && /refund/i.test(error));
-  const blocked = busy || !text.trim() || Boolean(p?.missingRu) || (Boolean(refundOffer) && !refundOk);
+  // A reply that names money — any amount — is approved only with the owner's
+  // explicit tick, and the tick belongs to the text as it stands: editing the
+  // reply clears it, and an edited reply is authorized "as written", not by
+  // the amounts of the variant it started from.
+  const refundOffer = edited ? null : chosen?.refund ? chosen : !chosen && p?.mainRefund ? (p.mainOffer ?? { key: "main" }) : null;
+  const refundAsked = Boolean(refundOffer) || MONEY_OFFER_RE.test(text) || Boolean(error && /refund/i.test(error));
+  const blocked = busy || !text.trim() || Boolean(p?.missingRu) || (refundAsked && !refundOk);
+  const editReply = (value: string) => {
+    setText(value);
+    setRefundOk(false);
+  };
 
   const state = answered ? "Answered" : outdated ? "Out of date — the buyer wrote again" : rebuilding ? "Rebuilding the card" : approved ? sending.head : info ? "Information" : card ? "Your decision is needed" : "No card yet";
   const waiting = !answered && !approved && !info && !outdated && !rebuilding && Boolean(card);
@@ -609,7 +632,7 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
             <Panel>
               <BlockLabel>Reply to the buyer</BlockLabel>
               <div className="mt-2">
-                <DecisionCardReply text={text} onChange={setText} draft={draft} translation={translation} readOnly={approved || answered || rebuilding || Boolean(outdated) || !data.canDecide} />
+                <DecisionCardReply text={text} onChange={editReply} draft={draft} translation={translation} readOnly={approved || answered || rebuilding || Boolean(outdated) || !data.canDecide} />
               </div>
             </Panel>
           )}

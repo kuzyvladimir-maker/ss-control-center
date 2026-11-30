@@ -318,7 +318,17 @@ export default function OpenCasesPanel({
       : activeCases.length + (data?.notIngested?.length ?? 0);
 
   const idOf = (item: OpenCaseItem) => item.id || item.messageId || "";
-  const openInList = Boolean(selectedCaseId && renderCase && filteredActiveCases.some((m) => idOf(m) === selectedCaseId));
+  // Where the open case is drawn is decided once, when it is opened, and then
+  // kept: an editor that jumped between the list and the slot above it —
+  // because the queue finished loading, or a filter changed — would lose what
+  // the owner had typed. Opened from a card of the list → in place of that
+  // card. Opened by a link before the queue answered, or not in the list →
+  // above the list, at once.
+  const inVisibleList = Boolean(selectedCaseId && filteredActiveCases.some((m) => idOf(m) === selectedCaseId));
+  const placementRef = useRef<{ id: string; where: "inline" | "top" } | null>(null);
+  if (!selectedCaseId) placementRef.current = null;
+  else if (placementRef.current?.id !== selectedCaseId) placementRef.current = { id: selectedCaseId, where: data && inVisibleList ? "inline" : "top" };
+  const openInList = Boolean(selectedCaseId && renderCase && placementRef.current?.where === "inline" && inVisibleList);
   const openRef = useRef<HTMLLIElement | null>(null);
   const topRef = useRef<HTMLDivElement | null>(null);
   // A case unfolds from its first line: who, the deadline, the facts.
@@ -337,7 +347,8 @@ export default function OpenCasesPanel({
       {rows.map((item) => {
         const id = idOf(item);
         const selected = Boolean(id && selectedCaseId === id);
-        if (selected && unfold && renderCase) {
+        // Drawn here only when it was opened from this list; otherwise it stands above the list.
+        if (selected && unfold && openInList && renderCase) {
           return (
             <li key={`${id}:open`} ref={openRef} className="scroll-mt-4 space-y-2">
               {renderCase(id)}
@@ -604,7 +615,7 @@ export default function OpenCasesPanel({
       )}
 
       {/* A case that is open but not in the list below (answered, filtered out, older than 7 days). */}
-      {selectedCaseId && renderCase && (data || error) && !openInList && (
+      {selectedCaseId && renderCase && !openInList && (
         <div ref={topRef} className="scroll-mt-4 space-y-2 px-3 pt-3 sm:px-4">
           {renderCase(selectedCaseId)}
         </div>

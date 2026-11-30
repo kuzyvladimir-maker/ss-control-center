@@ -20,7 +20,7 @@
  * above was given on a frozen order, so the return option stays as he said —
  * with a warning and a ready variant without the return.
  */
-import { MISSING_ITEM_CLAIM_RE, QUANTITY_CLAIM_RE, WRONG_ITEM_CLAIM_RE, withoutNegatedClaims } from "./refund-rule";
+import { withoutNegatedClaims } from "./refund-rule";
 
 /** The owner said "30 %"; a card may offer less, never more. */
 export const TWO_OPTIONS_MAX_PERCENT = 30;
@@ -58,58 +58,113 @@ export interface Offer {
 }
 
 const money = (n: number) => `$${n.toFixed(2)}`;
-const clampPercent = (p: number | undefined) => Math.min(TWO_OPTIONS_MAX_PERCENT, Math.max(5, Math.round(p ?? TWO_OPTIONS_MAX_PERCENT)));
+/** Never above the owner's ceiling; a smaller figure he named is kept as named. */
+const clampPercent = (p: number | undefined) => Math.min(TWO_OPTIONS_MAX_PERCENT, Math.max(1, Math.round(p ?? TWO_OPTIONS_MAX_PERCENT)));
+
+/** JavaScript's \w knows no Cyrillic: the rest of a Russian word is spelled out. */
+const RU = "[а-яё]*";
+const rx = (source: string) => new RegExp(source, "iu");
+const PARTIAL_RE = rx(
+  `частичн${RU}\\s+(?:возврат|компенсац)|частично\\s+верн|partial\\s+refund|part\\s+of\\s+the\\s+(?:money|amount|total)|\\d{1,3}\\s*%\\s*(?:возврат|refund|back|назад|от\\s+суммы)|(?:возврат${RU}|возвраща${RU}|верн${RU}|refund)\\s+\\d{1,3}\\s*%`
+);
+const KEEP_RE = rx(
+  `оставля${RU}\\s+(?:товар|себе|заказ|все)|остав${RU}\\s+(?:товар|себе|заказ|все)|товар\\s+остается|keeps?\\s+(?:the|it|everything)|let\\s+(?:him|her|them)\\s+keep`
+);
+const RETURN_RE = rx(
+  `возвраща${RU}\\s+(?:нам\\s+)?(?:товар|заказ)|верн${RU}\\s+(?:нам\\s+)?(?:товар|заказ)|возврат${RU}\\s+товар|returns?\\s+(?:the|it|them)|sends?\\s+(?:it|them)\\s+back`
+);
+const FULL_RE = rx(`полн${RU}\\s+возврат|вс[юе]\\s+сумму|full\\s+refund`);
+const TWO_WAYS_RE = rx(`(?:два|2|две)\\s+вариант|two\\s+options|либо[^.]{3,120}либо`);
+/** "Do not offer…", "без возврата", "only photos": the owner is ruling the offer OUT. */
+const NEGATED_RE = rx(
+  `не\\s+(?:предлага|дела|надо|нужно|стоит|будем|возвраща|давай)|без\\s+(?:частичн|возврат|денег)|только\\s+(?:фото|попроси|спроси|уточни)|никак${RU}\\s+(?:возврат|денег)|do\\s+not|don.t|never|not\\s+offer|no\\s+(?:partial|refund|money)|refund\\s+only|only\\s+(?:ask|photos)|instead\\s+of\\s+(?:a\\s+)?refund`
+);
+const NEAR_PERCENT_RE = rx(
+  `(?:частичн${RU}\\s+(?:возврат${RU}|компенсац${RU})|возврат${RU}|возвраща${RU}|верн${RU}|refund|back)\\D{0,25}?(\\d{1,3})\\s*%|(\\d{1,3})\\s*%\\s*(?:возврат|refund|back|назад|от\\s+суммы|of\\s+the)`
+);
+
+/** The percent standing next to the refund words — not any percent in the comment. */
+function namedPercent(t: string): number | undefined {
+  const near = NEAR_PERCENT_RE.exec(t);
+  const n = near ? Number(near[1] ?? near[2]) : NaN;
+  return Number.isFinite(n) && n >= 1 ? n : undefined;
+}
 
 /**
  * Did the owner ask for the two-option offer in his comment on the card?
- * Recognised by its two halves — a partial refund with the goods kept, and a
- * return with a full refund — or by "два варианта" next to refund words.
- * Returns the percent he named (capped), or null.
+ * Only when both alternatives are named — a partial refund, and a full refund
+ * or a return of the goods — and nothing in the comment rules money out.
+ * Anything less certain is left to the normal path: a wrong guess here would
+ * put a money offer on a card he did not ask for.
+ * Returns the percent he named next to the refund (capped at 30), or null.
  */
 export function wantsTwoOptions(instruction: string | null | undefined): { percent: number } | null {
-  const t = (instruction || "").toLowerCase().replace(/ё/g, "е");
-  if (!t.trim()) return null;
-  const partial = /частичн\w*\s+(?:возврат|компенсац)|partial\s+refund|\d{1,2}\s*%\s*(?:возврат|refund)|возврат\w*\s+\d{1,2}\s*%/.test(t);
-  const keep = /оставля\w*\s+(?:товар|себе|заказ)|остав\w+\s+(?:товар|себе|заказ)|keeps?\s+(?:the|it)|keep\s+the/.test(t);
-  const giveBack = /возвраща\w*\s+товар|верн\w+\s+товар|возврат\w*\s+товар|returns?\s+(?:the|it)/.test(t);
-  const fullRefund = /полн\w+\s+возврат|full\s+refund/.test(t);
-  const twoWays = /(?:два|2|две)\s+вариант|two\s+options/.test(t);
-  if (!((partial && (keep || twoWays)) && (giveBack || fullRefund || twoWays))) return null;
-  const named = /(\d{1,2})\s*%/.exec(t);
-  return { percent: clampPercent(named ? Number(named[1]) : undefined) };
+  const t = (instruction || "").toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
+  if (!t.trim() || NEGATED_RE.test(t)) return null;
+  if (!PARTIAL_RE.test(t)) return null;
+  const other = FULL_RE.test(t) || RETURN_RE.test(t);
+  if (!other || !(TWO_WAYS_RE.test(t) || KEEP_RE.test(t))) return null;
+  return { percent: clampPercent(namedPercent(t)) };
 }
 
-/** The buyer says the wrong thing came, or not all of it — the cases the ruling is about. */
+/** What follows "different / wrong" when the buyer is NOT talking about the goods. */
+const NOT_THE_GOODS = "(?:delivery|date|day|time|address|carrier|tracking|price|charge|amount|estimate|window)";
+const OUR_ERROR_RES = [
+  /\b(?:wrong|incorrect) (?:item|items|product|products|order|flavou?r|flavou?rs|size|thing|one|package|food|brand|kind|type)\b/i,
+  new RegExp(`\\b(?:sent|shipped|received|got|gave|given)(?: me| us)? (?:the |a |an )?(?:wrong|incorrect|different) (?!${NOT_THE_GOODS}\\b)`, "i"),
+  /\bnot (?:the |what )(?:item |product )?(?:i|we) ordered\b|\bnot what (?:i|we) (?:ordered|asked for|bought|paid for)\b|\bsomeone else.s order\b/i,
+  /\b(?:did not|didn.t|never) (?:send|ship|get|receive)(?: me| us)? what (?:i|we) (?:bought|ordered|paid for)\b/i,
+  /\b(?:i|we) ordered\b[^.!?\n]{2,60}\b(?:but|and|yet)\b[^.!?\n]{0,30}\b(?:got|received|came|arrived|sent|contain(?:s|ed)?)\b/i,
+  /\bonly (?:got|received) (?:half|part|some|one|two|\d+)\b/i,
+  /\b(?:half|part|some) of (?:the|my) (?:order|items?|package|box)\b(?! (?:was|were|is|are|came|arrived) (?:thawed|melted|warm|damaged|spoiled|broken|crushed|open))/i,
+  /\bmissing (?:an? |one |two |three |some |the |several |\d+ )?(?:items?|pieces?|packs?|bags?|box(?:es)?|bottles?|cans?|parts?|products?|flavou?rs?)\b/i,
+  /\b(?:items?|pieces?|packs?|bags?|box(?:es)?|products?) (?:is|are|was|were) missing\b|\bincomplete order\b|\bthe box was empty\b|\bempty box\b/i,
+];
+/** "the wrong item was not sent", "nothing was missing": the buyer rules it out. */
+const OUR_ERROR_DENIED_RE = /\b(?:wrong|incorrect) (?:item|product|order)s? (?:was|were|is) not\b|\b(?:nothing|none) (?:was|is|were) (?:missing|wrong)\b|\bno (?:missing|wrong) (?:items?|products?)\b/i;
+
+/**
+ * The buyer says the wrong thing came, or not all of it — the cases the
+ * ruling is about. By the buyer's own words about the GOODS (a different
+ * delivery date, a thawed half of the order are other cases), or by the type
+ * the analyzer gave this message.
+ */
 export function ourErrorClaimed(texts: Array<string | null | undefined>, problemType?: string | null): boolean {
   if (problemType === "T6" || problemType === "T7") return true;
   return texts.some((raw) => {
     const t = withoutNegatedClaims(raw || "");
-    return WRONG_ITEM_CLAIM_RE.test(t) || MISSING_ITEM_CLAIM_RE.test(t) || QUANTITY_CLAIM_RE.test(t) || /\b(?:did not|didn.t|never) (?:send|ship|get|receive)(?: me| us)? what (?:i|we) (?:bought|ordered|paid for)\b|\bonly (?:got|received) (?:half|part|some)\b|\bhalf (?:of )?(?:the|my) (?:order|package|box|items?)\b/i.test(t);
+    return !OUR_ERROR_DENIED_RE.test(t) && OUR_ERROR_RES.some((r) => r.test(t));
   });
 }
 
 /**
  * The product as it may stand in a letter to the buyer: the listing title in
- * full, or nothing. The hub's own shorthand ("1× Title cut mid-wor (B0XXXXXXXX)")
- * is a display string — a title cut off mid-word must never reach a buyer.
+ * full and harmless, or nothing. Never the hub's display shorthand
+ * ("1× Title cut mid-wor (B0XXXXXXXX)"), never a title cut to fit, never one
+ * whose own punctuation would read as markup or as a second sentence.
  */
 export function letterTitle(title: string | null | undefined): string {
   const raw = (title || "").trim();
   if (!raw) return "";
-  // The shorthand ends with the ASIN in brackets and is cut to fit a column.
   if (/\(B0[A-Z0-9]{8}\)\s*$/.test(raw) || /…$|\.\.\.$/.test(raw)) return "";
   const t = raw.replace(/^\d+\s*[×x]\s+/i, "").replace(/\s+/g, " ");
-  if (t.length <= 150) return t;
-  // Too long for a sentence: keep whole comma-separated parts only.
-  const cut = t.slice(0, 150);
-  const at = cut.lastIndexOf(",");
-  return at > 40 ? cut.slice(0, at) : "";
+  if (t.length > 150 || /[*_`#<>[\]{}|\\]/.test(t) || /[.!?;]\s+\S/.test(t)) return "";
+  return t;
 }
+
+/** A total the hub can do arithmetic on; anything else is "unknown" and no dollar figure is printed. */
+const usableTotal = (total: number | null) => (typeof total === "number" && Number.isFinite(total) && total >= 1 && total <= 100_000 ? total : null);
+/** In whole cents, rounded DOWN: the amount offered never exceeds the percent named. */
+const share = (total: number, percent: number) => Math.floor((Math.round(total * 100) * percent) / 100) / 100;
+
+/** Money offered to a buyer in any of the shapes this module writes, or the usual refund wording. */
+export const MONEY_OFFER_RE =
+  /\b(?:we|i)\s+(?:can|could|will|would|are able to|are happy to|would be (?:happy|glad) to)\s+(?:also\s+)?(?:refund|credit|reimburse|issue\s+(?:you\s+)?(?:a\s+|an\s+|the\s+)?(?:partial\s+|full\s+)?refund)\b|\brefund\s+\d{1,3}\s?%|\b\d{1,3}\s?%\s+(?:of the order total|of your order|refund|back)\b|\b(?:partial|full)\s+refund\b/i;
 
 export function buildOffer(key: OfferKey, i: OfferInput): Offer {
   const percent = clampPercent(i.percent);
-  const total = typeof i.total === "number" && i.total > 0 ? i.total : null;
-  const partialAmount = total === null ? null : Math.round(total * percent) / 100;
+  const total = usableTotal(i.total);
+  const partialAmount = total === null ? null : share(total, percent);
   const order = i.orderId ? ` ${i.orderId}` : "";
   const item = letterTitle(i.productTitle);
   const partEn = partialAmount === null ? `${percent}% of the order total` : `${percent}% of the order total (${money(partialAmount)})`;
@@ -137,7 +192,7 @@ export function buildOffer(key: OfferKey, i: OfferInput): Offer {
       draftRu: [
         "Здравствуйте,",
         "Спасибо за ваше сообщение. Нам жаль, что заказ оказался не таким, как вы ожидали.",
-        `${reviewedRu} Мы хотим решить этот вопрос. Вы можете оставить себе всё, что получили, а мы вернём ${partRu} на исходный способ оплаты. Возвращать ничего не нужно.`,
+        `${reviewedRu} Мы хотим решить этот вопрос. Вы можете оставить себе всё, что получили, а мы можем вернуть ${partRu} на исходный способ оплаты. Возвращать ничего не нужно.`,
         "Пожалуйста, ответьте на это сообщение, подходит ли вам такой вариант, и мы сразу всё оформим.",
         "С уважением,\nSalutem Solutions",
       ].join("\n\n"),
@@ -182,7 +237,7 @@ export function buildOffer(key: OfferKey, i: OfferInput): Offer {
     notSaidRu: ["признание ошибки и её причины", "замену"],
     warningsRu: frozen
       ? [
-          "Заказ замороженный. Во втором варианте покупателя просят вернуть еду — это расходится с вашим правилом «не просить вернуть замороженное» (безопасность продукта). Текст оставлен, как вы сказали 29.11; рядом есть вариант «30 % без возврата».",
+          `Заказ замороженный. Во втором варианте покупателя просят вернуть еду — это расходится с вашим правилом «не просить вернуть замороженное» (безопасность продукта). Текст оставлен, как вы сказали 29.11; рядом есть вариант «${percent} % без возврата».`,
         ]
       : [],
     refund: true,

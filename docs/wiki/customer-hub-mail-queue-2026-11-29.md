@@ -393,3 +393,27 @@ Owner: «всё опять сплошняком… полутонами подс
 - The queue is a list of **case cards**, each on the tone of whose move it is (amber — your decision, green — queued or sending, red — failed or unknown, neutral — approved, you send). A click unfolds the case **in place of its card**; the others stay around it. A case that is not in the visible list (answered, filtered out, older than seven days) unfolds above the list. The cross-check chips appear only when they say something unusual.
 - Inside a case every part is its own block on a tinted ground: buyer wrote · order and delivery · decision (green, with the switch between ready decisions and the decision's own caveat) · the case's warnings (amber) · why / not in the reply · the reply · the decision bar.
 - A rebuild (rework, wrong decision, facts moved on) is followed by the screen itself: a status strip, the previous version dimmed, the new card swapped in when it is ready — no "refresh in a minute".
+
+## Independent review of the two-option rule (Codex on the second account, 2026-11-29) — fixed the same evening
+
+Run right after the rule went live, before the first card was rebuilt with it.
+
+| Finding | Fix |
+|---|---|
+| A money offer could be approved without the owner's tick: for orders of $50 or less, and for the "keep + 30 %" wording at any amount (`offersRefund` did not know "we can refund 30 %") | Any reply that offers money — a picked variant, the owner-instructed offer, or text matching `MONEY_OFFER_RE` / `offersRefund` — is approved only with `refundAuthorized`, whatever the total (`cardAction`). The screen asks for the tick in the same cases |
+| The tick survived an edit: authorize 30 %, change the text to 100 % | Editing the reply clears the tick; an edited reply is authorized "exactly as it is written above", without the variant's amounts |
+| Two approvals racing through the evidence refresh: the second took an already `APPROVED` card as its starting state | After a refresh the card must still be in a state one can approve from |
+| A variant's text stayed on the case as `editedResponse` when the approval then failed; an audit write failing after the task was created undid the card | A failed approval restores the reply text; the audit note runs after the approval and cannot undo it |
+| `wantsTwoOptions` fired on "Do NOT offer a partial refund…", missed "partial refund up to 20 % or a full refund", read the percent from anywhere in the comment and from the digits of "100 %"; Cyrillic endings were matched with `\w` | Both alternatives must be named and nothing may rule money out; the percent is the one next to the refund words, capped at 30, a smaller one kept; Russian word endings are spelled as `[а-яё]*` |
+| "A different delivery date", "half the order was thawed" got the money variants; "I ordered vanilla, the box contained chocolate" did not | `ourErrorClaimed` has its own patterns about the goods, with the denials |
+| The offer was built for an order not delivered yet, and next to rules that answer the complaint themselves (pack size, cancellation) | `offerFits`: delivered, and not one of those patterns — for the variants and for the owner-instructed path |
+| "Offer two options" followed by "only ask for photos" brought the offer back (comments were concatenated) | Only the latest comment decides |
+| The rebuilt card could carry the previous card's fact lines after a new scan; the model's fact check stayed on the message | Previous lines only while `factsFingerprint` is unchanged, else the rule's own fact lines of the fresh collection; `factCheckJson` cleared |
+| 30 % of $0.05 printed as $0.02 (40 %); zero, negative and huge totals | Whole cents rounded down; totals outside $1–$100 000 are "unknown" and no dollar figure is printed |
+| A title cut at a comma, or one with markup or sentence punctuation, could enter the letter | `letterTitle`: the full order-line title of a one-item order, or none |
+| `factsFingerprint` compared the printed fact lines, which carry "checked at" → every refresh looked changed; `at` (label purchase time) was stripped as if it were a stamp | Structured evidence + the factual part of the decision + cancellation + which facts are present; only `collectedAt`, `checkedAt`, `tried`, `today` are stamps |
+| A lost label record with all items still "present" counted as a change and triggered a rebuild; the refresh wrote by id only | Fewer facts than before = the source did not answer (`factCount`); both rows are written only as they were read |
+| The rebuild poll never ended; a slow earlier answer could bring an old card back | Seven-minute limit with a message; only the newest request writes to the screen |
+| A linked case did not open until the queue answered; it could jump between the list and the top and lose edits | Where the case is drawn is decided once per opening (`placementRef`); a link opens at once above the list |
+
+Not done: variants on a card the model failed to draft (no reply to switch from); a cancellation notice or a refund that appears within the 24 hours a delivered order's facts stand — the approval re-checks buyer messages (hub and mail) but not those two.

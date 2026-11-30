@@ -32,12 +32,30 @@ export function evidenceOnlyStale(json: string | null, now = Date.now()): boolea
   return Number.isFinite(age) && age > evidenceMaxAgeMs(s);
 }
 
-const VOLATILE = new Set(["collectedAt", "checkedAt", "tried", "priority", "at", "today"]);
-/** A snapshot without the stamps of when and how it was collected: equal strings = the same facts. */
+/** Stamps of when a source was asked — not facts. (`label.at`, the time a label was bought, is a fact and stays.) */
+const VOLATILE = new Set(["collectedAt", "checkedAt", "tried", "today"]);
+/** The parts of the decision that are facts or follow from them; its prose (rule, guidance, notes) is not compared. */
+const DECISION_FACTS = ["ready", "pattern", "action", "allowedActions", "threadMode", "delivery", "pickup", "carrierEstimate", "lastMile", "buyerThreat", "deliveryOnTime", "reviewRequestAllowed"] as const;
+
+/**
+ * Two collections hold the same facts when their structured evidence, the
+ * factual part of the decision, the cancellation request and the list of
+ * facts found are equal. The printed fact lines (`items[].value`) are left
+ * out on purpose: they carry "checked at …" inside the text, so they differ
+ * on every collection of the very same scans.
+ */
 export function factsFingerprint(s: CaseDataSnapshot): string {
   const strip = (v: unknown): unknown =>
     Array.isArray(v) ? v.map(strip) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).filter(([k]) => !VOLATILE.has(k)).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, strip(x)])) : v;
-  return createHash("sha256").update(JSON.stringify(strip(s))).digest("hex");
+  const d = (s.decision || {}) as unknown as Record<string, unknown>;
+  const facts = {
+    evidence: s.evidence ?? null,
+    decision: Object.fromEntries(DECISION_FACTS.map((k) => [k, d[k] ?? null])),
+    cancelRequest: s.cancelRequest ?? null,
+    items: (s.items || []).map((i) => ({ key: i.key, present: i.present })),
+    vpsLookup: s.vpsLookup ? { status: s.vpsLookup.status, result: s.vpsLookup.result ?? null } : null,
+  };
+  return createHash("sha256").update(JSON.stringify(strip(facts))).digest("hex");
 }
 
 export function assertCardDecisionEvidence(
