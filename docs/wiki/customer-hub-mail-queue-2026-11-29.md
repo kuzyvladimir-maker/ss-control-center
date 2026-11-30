@@ -450,3 +450,24 @@ Owner: «надо… чтобы одно сообщение было на одн
 - The order block opens with the listing's main photo, title, order total and Frozen/Dry (`productImage` from `AmazonListingHealthItem`, then `AmazonListingSnapshot`; no photo → a neutral tile).
 - Folded by default: carrier scans (open while the parcel is still moving), "Why this decision", details and sources.
 - The list is two groups: cases that wait for his decision, and "Approved, on its way" — those leave the list when Amazon confirms the reply.
+
+## The hub opens on a dashboard: Dashboard · Cases · History (2026-11-29, night)
+
+Owner: the five answered cases «так и остались висеть… должны в архив падать»; pages are «километр вниз» — lists belong in a block with its own scroll; the losses figure at the very bottom is «одна из ценных» and must be on top; the hub should open on a dashboard (totals, complaint types, the products complained about most, money lost and money saved, charts — «работа над ошибками»), then the cases that wait, then the history with a choice of dates.
+
+| Section | What it is |
+|---|---|
+| **Dashboard** (opens first) | Money on top — lost (refunds, partial refunds, replacements) and saved (refund declined, passed to Amazon) for 7 / 30 / 90 days against the period before; messages per day; buyer messages, orders with a complaint, median time to reply, share answered within 24 h, waiting now; complaint types, products with complaints, repeats with one product, Frozen / Dry, delivery complaints by shipping service. Every figure opens the History filtered to what it counts; "Waiting now" opens Cases |
+| **Cases** | The queue and the one-case screen (previous section). Under the list only the one-line Seller Central cross-check |
+| **History** | Every buyer message on record, newest first: dates (7 / 30 / 90 days or a range), search by buyer, order, ASIN or product, complaint type, state. The list lives in a window of fixed height with its own scroll. A closed case arrives here by itself. Below, folded and loaded only when opened: the raw Amazon mail of 30 days and the send journal |
+| A-to-Z claims · Chargebacks · Feedback | The old archives, after a divider, in a quieter voice |
+
+Rules the figures follow (`hub-dashboard.ts`, `complaint-types.ts`, `hub-history.ts`):
+
+- A buyer message is an incoming Amazon row that came by mail; rows typed in from a screenshot and our own replies are not counted. Days are Eastern calendar days.
+- Volume counts messages; everything under "work on mistakes" counts **orders** — three messages about one thawed box are one mistake.
+- Money is an **estimate from the hub's own decisions**, not a payment ledger, and the screen says "estimate": a refund = the order total, a partial refund = 30 % of it, a replacement = cost of goods (Setting `cogs_percent`, 40 % by default) plus a label (`replacement_label_cost`, $12). A-to-z claims and chargebacks are named as missing when there is no record of them.
+- A figure without a source is left out; a zero is only ever a counted zero.
+- Who answered: a reply that Amazon's mail confirms within two minutes before to fifteen minutes after the sender's own Send click is recorded as the agent's (`agentClickedThis`), anything else as sent by hand.
+
+Page mechanics: the section lives in the address (`?tab=cases|history|atoz|chargebacks|feedback`, no tab = dashboard; the old `?tab=messages` and any `?message=<id>` open Cases), so links and Back work (`case-navigation.ts`: `useHubTab`, `openHubTab`). Each section brings only its own header controls: the dashboard its period, the three archives the old period and account pickers.
