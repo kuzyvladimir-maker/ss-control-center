@@ -37,8 +37,14 @@ export const LOOKBACK_DAYS = 30;
 export const ACTIVE_DAYS = 7;
 /** A LOOKUP task nobody picked up within this time no longer blocks the card. */
 export const LOOKUP_STALE_MIN = 30;
-/** Messages synced less than this ago are still being processed by the sync. */
-const FRESH_SYNC_MIN = 10;
+/**
+ * Messages synced less than this ago may still be in the sync's own run. Three
+ * minutes, not ten: with the sync on :00/:10… and this check on :05/:20/:35/:50,
+ * ten minutes made a message synced at :10 miss the :20 check by seconds and wait
+ * for :35 (29.11: a buyer's follow-up got its card 30 minutes after it arrived).
+ * A build that overlaps the sync is harmless — processCase claims the case atomically.
+ */
+const FRESH_SYNC_MIN = 3;
 /** A buyer email mail has seen is given this long to reach the hub before it is reported. */
 const INGEST_GRACE_MIN = 20;
 /** The hub's own Gmail ingest counts as current within this time. */
