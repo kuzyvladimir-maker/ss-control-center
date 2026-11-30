@@ -3958,6 +3958,94 @@ export default function ShippingLabelsPage() {
     }
   }
 
+  const [reconcilingNanIds, setReconcilingNanIds] = useState<
+    Record<string, boolean>
+  >({});
+  const reconcileNanOrder = useCallback(
+    async (o: DashboardOrder) => {
+      setReconcilingNanIds((prev) => ({ ...prev, [o.orderId]: true }));
+      try {
+        const res = await fetch(
+          `/api/shipping/nan-buy?order=${encodeURIComponent(o.orderNumber)}&reconcile=1`,
+        );
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = j?.error || `Shopify check failed (HTTP ${res.status})`;
+          setBuyErrors((prev) => ({ ...prev, [o.orderId]: msg }));
+          toast.error(`${o.orderNumber}: ${msg}`);
+          return;
+        }
+        if (j?.state === "unlocked") {
+          setBuyErrors((prev) => {
+            const next = { ...prev };
+            delete next[o.orderId];
+            return next;
+          });
+          const msg =
+            j?.message ||
+            `Verified in Shopify: no label was bought for ${o.orderNumber} — safe to buy now.`;
+          setBuyMsg(msg);
+          toast.success(msg);
+          return;
+        }
+        if (j?.state === "bought") {
+          const snap = rateSnapshots[normOrderNumber(o.orderNumber)];
+          const rate = nanRateFor(o.orderNumber);
+          const success: BuyReportSuccess = {
+            orderId: o.orderId,
+            orderNumber: o.orderNumber,
+            tracking: j.tracking ?? "",
+            itemId: o.orderId,
+            labelPath: j.labelUrl ?? null,
+            pdfSaved: !!j.driveFileId,
+            pdfSource: j.driveFileId ? "drive" : "none",
+            driveError: j.driveError ?? null,
+            carrier: j.carrier ?? rate?.carrier ?? "Shopify",
+            service: j.service ?? rate?.service ?? "",
+            price: typeof j.price === "number" ? j.price : (rate?.price ?? 0),
+            pdfBase64: j.pdfBase64 ?? null,
+            driveFileId: j.driveFileId ?? null,
+            labelDate: todayNY(),
+            physicalShipDate:
+              j.shipDate ?? shipDateByOrder[o.orderId] ?? shipDateGlobal,
+            pkgLabel: snap?.pkg
+              ? `${snap.pkg.l}×${snap.pkg.w}×${snap.pkg.h} in · ${snap.pkg.weight_lb} lb`
+              : "",
+            etaLabel: j.edd ? fmtDate(j.edd) : rate?.eta || null,
+            sourceChannel: "shopify",
+          };
+          setBuyErrors((prev) => {
+            const next = { ...prev };
+            delete next[o.orderId];
+            return next;
+          });
+          applyBoughtLocally([success]);
+          const msg = `${o.orderNumber}: label already bought in Shopify (tracking ${j.tracking || "?"}).`;
+          setBuyMsg(msg);
+          toast.success(msg);
+          return;
+        }
+        const msg =
+          j?.message ||
+          j?.error ||
+          "Purchase outcome is still unconfirmed — check this order in Shopify.";
+        setBuyErrors((prev) => ({ ...prev, [o.orderId]: msg }));
+        toast.error(`${o.orderNumber}: ${msg}`);
+      } catch (e) {
+        const msg = errMsg(e);
+        setBuyErrors((prev) => ({ ...prev, [o.orderId]: msg }));
+        toast.error(`${o.orderNumber}: ${msg}`);
+      } finally {
+        setReconcilingNanIds((prev) => {
+          const next = { ...prev };
+          delete next[o.orderId];
+          return next;
+        });
+      }
+    },
+    [applyBoughtLocally, nanRateFor, rateSnapshots, shipDateByOrder, shipDateGlobal],
+  );
+
   // One order row, wired to everything on this page. Extracted so a merged
   // group can render its members as the SAME rows the queue shows — the owner
   // wants a merged parcel to read like an ordinary order, not like a summary
@@ -4012,6 +4100,8 @@ export default function ShippingLabelsPage() {
           : undefined
       }
       onPickNanRate={() => setNanPicker(o)}
+      onNanReconcile={() => void reconcileNanOrder(o)}
+      isReconcilingNan={!!reconcilingNanIds[o.orderId]}
       onNanRefresh={() => {
         const snap = rateSnapshots[normOrderNumber(o.orderNumber)];
         const p = snap?.pkg as
@@ -6167,6 +6257,8 @@ function OrderRow({
   nanSnapshot,
   nanShopifyUrl,
   onPickNanRate,
+  onNanReconcile,
+  isReconcilingNan,
   onNanRefresh,
   onPacking,
   onSku,
@@ -6231,6 +6323,8 @@ function OrderRow({
   /** Shopify admin link for this NAN order — escape hatch next to Buy label. */
   nanShopifyUrl?: string;
   onPickNanRate: () => void;
+  onNanReconcile?: () => void;
+  isReconcilingNan?: boolean;
   onNanRefresh: () => void;
   onPacking: () => void;
   onSku: () => void;
@@ -7334,8 +7428,28 @@ function OrderRow({
         <div className="mt-2 ml-6 flex flex-wrap items-center justify-between gap-2">
           {nanMode ? (
             buyError ? (
-              <span className="min-w-0 break-words rounded bg-danger-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-danger [overflow-wrap:anywhere]">
-                Buy failed — {buyError}
+              <span className="inline-flex min-w-0 flex-wrap items-center gap-2 rounded bg-danger-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-danger [overflow-wrap:anywhere]">
+                <span>Buy failed — {buyError}</span>
+                {onNanReconcile &&
+                  /unknown outcome|didn't confirm|didn't answer|in progress|still processing|unconfirmed|wait a moment|check (this |the )?order in shopify|check shopify/i.test(
+                    buyError,
+                  ) && (
+                    <button
+                      type="button"
+                      disabled={isReconcilingNan}
+                      onClick={onNanReconcile}
+                      className="inline-flex items-center gap-1 rounded border border-danger/40 bg-surface px-2 py-0.5 text-[length:var(--ship-badge)] font-medium text-ink hover:bg-bg-elev disabled:opacity-50"
+                    >
+                      {isReconcilingNan ? (
+                        <>
+                          <Loader2 size={11} className="animate-spin" />
+                          Checking Shopify…
+                        </>
+                      ) : (
+                        "Check Shopify status"
+                      )}
+                    </button>
+                  )}
               </span>
             ) : nanBuyBlock ? (
               <span className="inline-flex flex-wrap items-center gap-2 rounded bg-warn-tint px-1.5 py-0.5 text-[length:var(--ship-badge)] font-medium text-warn-strong">

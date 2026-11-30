@@ -31,6 +31,7 @@ import {
 import { rememberNanPackage } from "@/lib/shipping/nan-saved-package";
 import {
   buyNanViaAdmin,
+  fetchNanLabelPdf,
   isNanShipDate,
   nanBridgeConfigured,
   shouldUseAdminBridgeBuy,
@@ -502,9 +503,17 @@ export async function GET(request: NextRequest) {
   }
   const order = normOrderNumber(request.nextUrl.searchParams.get("order"));
   if (!order) return NextResponse.json({ error: "order is required" }, { status: 400 });
+  const reconcileParam = request.nextUrl.searchParams.get("reconcile");
+  const reconcile = reconcileParam === "1" || reconcileParam === "true";
   try {
     const lock = await readLock(order);
-    if (!lock) return NextResponse.json({ state: null });
+    if (!lock) {
+      return NextResponse.json(
+        reconcile
+          ? { ok: true, reconciled: false, state: "unlocked", verifiedUnfulfilled: true, message: "No purchase lock on this order — ready to buy." }
+          : { state: null },
+      );
+    }
     if (lock.state === "pending" && lock.resultId) {
       const result = await readNanPurchase(lock.resultId);
       if (result.status === "PURCHASED") {
@@ -513,6 +522,142 @@ export async function GET(request: NextRequest) {
       if (result.status === "PURCHASE_FAILED") {
         await writeLockQuietly(order, { ...lock, state: "failed", errors: result.errors });
         return NextResponse.json({ state: "failed", errors: result.errors });
+      }
+    }
+    if (reconcile) {
+      if (lock.state === "failed") {
+        return NextResponse.json({
+          ok: true,
+          reconciled: false,
+          state: "unlocked",
+          verifiedUnfulfilled: true,
+          message: "Order is already unlocked — safe to buy.",
+        });
+      }
+      if (lock.state === "bought") {
+        return NextResponse.json({
+          ok: true,
+          reconciled: false,
+          state: "bought",
+          orderNumber: `#${order}`,
+          tracking: lock.tracking ?? null,
+          labelUrl: lock.labelUrl ?? null,
+          carrier: lock.rate.carrier,
+          service: lock.rate.service,
+          price: lock.rate.price,
+          shipDate: lock.shipDate ?? null,
+          edd: lock.edd ?? null,
+        });
+      }
+      if (lock.state === "unknown" || lock.state === "sending") {
+        if (!nanShopifyConfigured()) {
+          return NextResponse.json(
+            { error: "Shopify Admin API is not configured to verify this order.", code: "NOT_CONFIGURED" },
+            { status: 503 },
+          );
+        }
+        const so = await findNanOrder(order);
+        if (!so) {
+          return NextResponse.json({ error: `NAN order #${order} not found in Shopify` }, { status: 404 });
+        }
+        if (so.trackingNumbers.length > 0) {
+          const tracking = so.trackingNumbers[0];
+          const claimed: Lock = {
+            ...lock,
+            state: "bought",
+            tracking,
+          };
+          // Atomically claim the reconciliation transition BEFORE PDF fetch / Drive upload / DB row
+          // so concurrent checks or an in-flight POST can never create duplicate Drive files or plan rows.
+          const won = await writeLockQuietly(order, claimed, [lock]);
+          if (!won) {
+            const fresh = await readLock(order);
+            return NextResponse.json({
+              ok: fresh?.state === "bought",
+              reconciled: false,
+              state: fresh?.state ?? lock.state,
+              orderNumber: `#${order}`,
+              tracking: fresh?.tracking ?? tracking,
+              labelUrl: fresh?.labelUrl ?? null,
+              carrier: fresh?.rate.carrier ?? lock.rate.carrier,
+              service: fresh?.rate.service ?? lock.rate.service,
+              price: fresh?.rate.price ?? lock.rate.price,
+              shipDate: fresh?.shipDate ?? lock.shipDate ?? null,
+              edd: fresh?.edd ?? lock.edd ?? null,
+            });
+          }
+          let pdf: Buffer | null = null;
+          let labelUrl: string | null = null;
+          let pdfError: string | null = null;
+          if (nanBridgeConfigured()) {
+            try {
+              const fetched = await fetchNanLabelPdf(order);
+              pdf = Buffer.from(fetched.pdfBase64, "base64");
+              labelUrl = fetched.labelUrl;
+            } catch (e) {
+              pdfError = e instanceof Error ? e.message : String(e);
+            }
+          }
+          const finalized = await finalizeBought(
+            order,
+            claimed,
+            {
+              ...lock.rate,
+              tracking,
+              trackingUrl: null,
+              labelUrl,
+              pdf,
+              pdfError,
+            },
+            lock.shipDate ?? todayNY(),
+            "Reconciled from Shopify Admin after unknown purchase outcome",
+            claimed,
+          );
+          return NextResponse.json({ ...finalized, reconciled: true });
+        }
+        // Wait well past Vercel maxDuration (240s) for `sending` and well past the 110s bridge worker for `unknown`
+        // so reconciliation can never unlock an in-flight purchase.
+        const minWaitMs = lock.state === "sending" ? 300_000 : 180_000;
+        const ageMs = Date.now() - Date.parse(lock.at);
+        if (!Number.isFinite(ageMs) || ageMs < minWaitMs) {
+          const waitMin = Math.ceil(minWaitMs / 60_000);
+          return NextResponse.json({
+            ok: false,
+            reconciled: false,
+            state: lock.state,
+            message: `Purchase attempt is under ${waitMin} min old — wait a moment before checking Shopify again.`,
+          });
+        }
+        if (so.displayFulfillmentStatus.toUpperCase() === "UNFULFILLED" && so.openFulfillmentOrderId) {
+          const updated = await writeLockQuietly(
+            order,
+            {
+              ...lock,
+              state: "failed",
+              errors: ["Verified in Shopify: no label was bought — safe to retry."],
+            },
+            [lock],
+          );
+          if (!updated) {
+            return NextResponse.json(
+              { error: "Order state changed while checking Shopify — refresh and try again." },
+              { status: 409 },
+            );
+          }
+          return NextResponse.json({
+            ok: true,
+            reconciled: true,
+            state: "unlocked",
+            verifiedUnfulfilled: true,
+            message: "Verified in Shopify: no label was bought — safe to buy now.",
+          });
+        }
+        return NextResponse.json({
+          ok: false,
+          reconciled: false,
+          state: lock.state,
+          message: `Shopify shows status ${so.displayFulfillmentStatus} with no tracking — inspect the order in Shopify before retrying.`,
+        });
       }
     }
     return NextResponse.json({

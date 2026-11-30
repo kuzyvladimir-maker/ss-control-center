@@ -287,13 +287,13 @@ def refresh_session() -> bool:
                 btn.click(timeout=15000)
                 deadline = time.time() + 20.0
                 while time.time() < deadline and not captured:
-                    time.sleep(0.2)
+                    pg.wait_for_timeout(200)
             except Exception as e:
                 print(f"[refresh] label page open warn: {e}", file=sys.stderr)
         else:
             deadline = time.time() + 15.0
             while time.time() < deadline and not csrf_seen:
-                time.sleep(0.3)
+                pg.wait_for_timeout(300)
         cookies = ctx.cookies()
         in_admin = "admin.shopify.com/store" in pg.url
         ctx.close()
@@ -378,14 +378,18 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
             info["pkgMethod"] = "already_selected"
         else:
             pkg_btn.click(timeout=10000)
-            time.sleep(0.4)
+            pg.wait_for_timeout(450)
+            # NOTE: Polaris ActionList popovers use fixed positioning / shadow DOM where
+            # el.offsetParent can be null even when visible on screen — check bounding rect!
             matched_saved = pg.evaluate(
                 """([l, w, h]) => {
                     const pat = new RegExp(`\\\\b${l}\\\\s*[x×]\\\\s*${w}\\\\s*[x×]\\\\s*${h}\\\\b`, 'i');
                     function findAndClick(root) {
-                        for (const el of root.querySelectorAll('button, [role=option], [role=menuitem], li')) {
+                        for (const el of root.querySelectorAll('button[role="menuitem"], [role="option"], [role="menuitem"], .Polaris-ActionList__Item')) {
+                            if (el.getAttribute('aria-label') === 'Select a package') continue;
                             const t = (el.innerText || '').trim();
-                            if (pat.test(t) && el.offsetParent !== null) {
+                            const r = el.getBoundingClientRect();
+                            if (pat.test(t) && r.width > 0 && r.height > 0) {
                                 el.click();
                                 return t.slice(0, 60);
                             }
@@ -405,6 +409,7 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
             if matched_saved:
                 info["pkgMethod"] = f"saved:{matched_saved}"
                 info["changed"] = True
+                pg.wait_for_timeout(350)
             else:
                 clicked_add = pg.evaluate(
                     """() => {
@@ -425,8 +430,10 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                     }"""
                 )
                 if clicked_add:
-                    time.sleep(0.5)
+                    pg.wait_for_timeout(600)
                     pkg_name = f"CC-{int(round(l_in))}x{int(round(w_in))}x{int(round(h_in))}"
+                    # Fill Add Package fields via React-compatible native setter (proven to create
+                    # exact custom LxWxH boxes cleanly inside Shopify's Polaris modal).
                     filled = pg.evaluate(
                         """([l, w, h, name]) => {
                             const setVal = (el, val) => {
@@ -434,12 +441,15 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                                 setter.call(el, String(val));
                                 el.dispatchEvent(new Event('input', { bubbles: true }));
                                 el.dispatchEvent(new Event('change', { bubbles: true }));
+                                el.dispatchEvent(new Event('blur', { bubbles: true }));
                             };
                             const hits = {};
                             function walk(root) {
                                 for (const el of root.querySelectorAll('input')) {
+                                    const r = el.getBoundingClientRect();
+                                    if (r.width === 0 || r.height === 0) continue;
                                     const label = (
-                                        (el.id && root.querySelector(`label[for="${el.id}"]`)?.textContent) ||
+                                        (el.id && root.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent) ||
                                         el.getAttribute('aria-label') ||
                                         el.getAttribute('name') ||
                                         ''
@@ -458,10 +468,11 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                             walk(dialog);
                             return hits;
                         }""",
-                        [l_in, w_in, h_in, pkg_name],
+                        [round(l_in, 2), round(w_in, 2), round(h_in, 2), pkg_name],
                     )
-                    if filled.get("l") and filled.get("w") and filled.get("h"):
-                        time.sleep(0.25)
+                    filled_ok = bool(filled.get("l") and filled.get("w") and filled.get("h"))
+                    if filled_ok:
+                        pg.wait_for_timeout(300)
                         pg.evaluate(
                             """() => {
                                 const dialog = document.querySelector('[role=dialog]') || document.body;
@@ -481,46 +492,80 @@ def set_custom_package_and_weight(pg, pkg: dict) -> dict:
                                 return walk(dialog);
                             }"""
                         )
-                        time.sleep(0.5)
-                        info["pkgMethod"] = f"created:{pkg_name}"
-                        info["changed"] = True
+                        # Wait up to 3.0s for dialog to close cleanly
+                        dlg_end = time.time() + 3.0
+                        while time.time() < dlg_end:
+                            if pg.locator('[role=dialog]').count() == 0:
+                                break
+                            pg.wait_for_timeout(150)
+                        if pg.locator('[role=dialog]').count() > 0:
+                            pg.keyboard.press("Escape")
+                            pg.wait_for_timeout(300)
+                        else:
+                            info["pkgMethod"] = f"created:{pkg_name}"
+                            info["changed"] = True
+                            # Ensure the package dropdown popover is completely closed before clicking Total Weight
+                            # (otherwise clicking Total Weight can click an item inside the open popover!).
+                            pg.wait_for_timeout(400)
+                            has_open_menu = pg.evaluate(
+                                """() => {
+                                    for (const el of document.querySelectorAll('button[role="menuitem"], .Polaris-ActionList__Item')) {
+                                        const r = el.getBoundingClientRect();
+                                        if (r.width > 50 && r.height > 20) return true;
+                                    }
+                                    return false;
+                                }"""
+                            )
+                            if has_open_menu:
+                                pg.keyboard.press("Escape")
+                                pg.wait_for_timeout(350)
+                            # Let Shopify settle the newly selected package's default weight before editing Total Weight.
+                            pg.wait_for_timeout(500)
 
-    # 2. Set Total weight (with package) in pounds — only mutate if it actually differs.
-    wt_res = pg.evaluate(
-        """(wt) => {
-            const setVal = (el, val) => {
-                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                setter.call(el, String(val));
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-                el.dispatchEvent(new Event('blur', { bubbles: true }));
-            };
+    # 2. Set Total weight (with package) in pounds using REAL Playwright keyboard events
+    #    (raw HTMLInputElement.prototype.value setter does NOT trigger React/Polaris requote!).
+    wt_target = pg.evaluate(
+        """() => {
             let target = null;
+            const rootEl = document.querySelector('main') || document.body;
             function walk(root) {
                 for (const el of root.querySelectorAll('input[type="number"]')) {
+                    if (el.closest('[role=dialog]')) continue;
                     const id = el.id || '';
                     if (id.includes('LineItem') || id.startsWith('P0-')) continue;
-                    if (el.offsetParent === null) continue;
-                    target = el;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) continue;
+                    target = { id, value: el.value };
                 }
                 for (const el of root.querySelectorAll('*')) {
                     if (el.shadowRoot) walk(el.shadowRoot);
                 }
             }
-            walk(document.body);
-            if (!target) return { applied: false, changed: false };
-            const cur = parseFloat(target.value);
-            if (Number.isFinite(cur) && Math.abs(cur - wt) < 0.005) {
-                return { applied: true, changed: false, cur };
-            }
-            setVal(target, wt);
-            return { applied: true, changed: true, cur };
-        }""",
-        round(wt_lb, 3),
+            walk(rootEl);
+            return target;
+        }"""
     )
-    info["weightApplied"] = bool(wt_res and wt_res.get("applied"))
-    if wt_res and wt_res.get("changed"):
-        info["changed"] = True
+    target_wt = round(wt_lb, 3)
+    if wt_target and wt_target.get("id"):
+        try:
+            cur_val = float(wt_target.get("value"))
+        except (TypeError, ValueError):
+            cur_val = None
+        if cur_val is not None and abs(cur_val - target_wt) < 0.005:
+            info["weightApplied"] = True
+        else:
+            wt_str = f"{target_wt:g}"
+            loc = pg.locator(f'input[id="{wt_target["id"]}"]').first
+            loc.scroll_into_view_if_needed(timeout=5000)
+            loc.click(force=True, timeout=5000)
+            pg.keyboard.press("Control+A")
+            pg.keyboard.press("Backspace")
+            pg.keyboard.type(wt_str, delay=20)
+            pg.keyboard.press("Enter")
+            pg.keyboard.press("Tab")
+            pg.wait_for_timeout(200)
+            info["weightApplied"] = True
+            info["changed"] = True
     return info
 
 
@@ -666,7 +711,7 @@ def retrieve_pdf_after_purchase(
                 handles = find_order_page_label_handles(pg)
                 if handles.get("labelGids") or handles.get("printBtnId"):
                     break
-                time.sleep(0.2)
+                pg.wait_for_timeout(200)
 
         if not handles.get("labelGids") and not handles.get("printBtnId"):
             try:
@@ -686,7 +731,7 @@ def retrieve_pdf_after_purchase(
                 handles = find_order_page_label_handles(pg)
                 if handles.get("labelGids") or handles.get("printBtnId"):
                     break
-                time.sleep(0.25)
+                pg.wait_for_timeout(250)
 
         if handles.get("labelGids") or handles.get("printBtnId"):
             break
@@ -703,7 +748,7 @@ def retrieve_pdf_after_purchase(
             if raw:
                 return base64.b64encode(raw).decode("ascii"), pdf_url
             if http_try == 0:
-                time.sleep(1.0)
+                pg.wait_for_timeout(1000)
 
     # Finally, JS-click the Reprint button inside the authenticated Shopify page
     btn_id = handles.get("printBtnId")
@@ -712,13 +757,62 @@ def retrieve_pdf_after_purchase(
         if click_print_button_by_id(pg, btn_id):
             wait_end = time.time() + 8.0
             while time.time() < wait_end and len(doc_urls) == before_cnt:
-                time.sleep(0.2)
+                pg.wait_for_timeout(200)
             if len(doc_urls) > before_cnt:
                 raw = fetch_pdf_bytes_from_url(doc_urls[-1], timeout=20)
                 if raw:
                     return base64.b64encode(raw).decode("ascii"), doc_urls[-1]
 
     return None, (doc_urls[-1] if doc_urls else None)
+
+
+def _parse_fetch_rates_vars(req) -> dict | None:
+    try:
+        parsed = urllib.parse.urlparse(req.url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "variables" in qs:
+            return json.loads(qs["variables"][0])
+        if req.post_data:
+            pd = json.loads(req.post_data)
+            if isinstance(pd, dict) and isinstance(pd.get("variables"), dict):
+                return pd["variables"]
+    except Exception:
+        pass
+    return None
+
+
+def _pkg_matches_target(req_pkg: dict | None, target_pkg: dict) -> bool:
+    if not isinstance(req_pkg, dict):
+        return False
+    try:
+        rw = float(req_pkg.get("weight"))
+        rl = float(req_pkg.get("length"))
+        rwi = float(req_pkg.get("width"))
+        rh = float(req_pkg.get("height"))
+    except (TypeError, ValueError):
+        return False
+    wt_unit = str(req_pkg.get("weightUnit") or "POUNDS").upper()
+    if wt_unit == "OUNCES":
+        rw /= 16.0
+    elif wt_unit == "GRAMS":
+        rw /= 453.592
+    elif wt_unit == "KILOGRAMS":
+        rw *= 2.20462
+    dim_unit = str(req_pkg.get("dimensionUnit") or "INCHES").upper()
+    if dim_unit in ("CENTIMETERS", "CM"):
+        rl /= 2.54
+        rwi /= 2.54
+        rh /= 2.54
+    elif dim_unit in ("MILLIMETERS", "MM"):
+        rl /= 25.4
+        rwi /= 25.4
+        rh /= 25.4
+    return (
+        abs(rw - float(target_pkg["weight_lb"])) <= 0.01
+        and abs(rl - float(target_pkg["l"])) <= 0.5
+        and abs(rwi - float(target_pkg["w"])) <= 0.5
+        and abs(rh - float(target_pkg["h"])) <= 0.5
+    )
 
 
 def buy_via_admin(job: dict) -> dict:
@@ -737,11 +831,13 @@ def buy_via_admin(job: dict) -> dict:
     dry_run = bool(job.get("dryRun"))
 
     latest_rates: list[dict] = []
+    latest_rates_pkg: list[dict | None] = [None]
     rate_seq = [0]
     doc_urls: list[str] = []
     post_buy_label_gids: list[str] = []
     csrf_seen: list[str] = []
     buy_clicked = [False]
+    purchase_refusal_errors: list[str] = []
 
     with sync_playwright() as p:
         ctx = launch_ctx(p)
@@ -763,8 +859,15 @@ def buy_via_admin(job: dict) -> dict:
                     j = res.json()
                     groups = (j.get("data") or {}).get("shippingRates") or []
                     if groups:
+                        req_vars = _parse_fetch_rates_vars(res.request)
+                        req_pkg = (
+                            (((req_vars or {}).get("shippingLabels") or [{}])[0].get("shipment") or {}).get("package")
+                            if isinstance(req_vars, dict)
+                            else None
+                        )
                         latest_rates.clear()
                         latest_rates.extend(groups[0].get("shippingRates") or [])
+                        latest_rates_pkg[0] = req_pkg
                         rate_seq[0] += 1
                 except Exception:
                     pass
@@ -787,6 +890,20 @@ def buy_via_admin(job: dict) -> dict:
                         for gid in re.findall(r"gid://shopify/ShippingLabel/\d+", txt):
                             if gid not in post_buy_label_gids:
                                 post_buy_label_gids.append(gid)
+                        # Detect synchronous refusal from Shopify's label purchase mutation so we
+                        # return 422 PURCHASE_REFUSED instead of locking the order in OUTCOME_UNKNOWN.
+                        if any(k in u for k in ("PurchaseShippingLabel", "BuyShippingLabel", "ShippingLabelPurchase")):
+                            j = json.loads(txt)
+                            data_obj = j.get("data") or {}
+                            for val in data_obj.values():
+                                if isinstance(val, dict):
+                                    uerrs = val.get("userErrors") or []
+                                    labels_out = val.get("shippingLabels") or val.get("purchasedShippingLabels") or []
+                                    if uerrs and not labels_out:
+                                        for ue in uerrs:
+                                            msg = str(ue.get("message") or ue).strip()
+                                            if msg and msg not in purchase_refusal_errors:
+                                                purchase_refusal_errors.append(msg)
                     except Exception:
                         pass
             elif ".pdf" in u.lower() and "storage.googleapis.com" in u.lower():
@@ -848,27 +965,53 @@ def buy_via_admin(job: dict) -> dict:
             )
         except Exception:
             pass
-        # Allow any in-flight initial FetchShippingRates up to 1.5s to land before editing.
-        init_deadline = time.time() + 1.5
+        # Allow any in-flight initial FetchShippingRates up to 2.0s to land before editing.
+        # IMPORTANT: use pg.wait_for_timeout() (NOT time.sleep) so sync_playwright pumps on_res!
+        init_deadline = time.time() + 2.0
         while time.time() < init_deadline and rate_seq[0] == 0:
-            time.sleep(0.15)
+            pg.wait_for_timeout(150)
         t_rates = time.time()
         timing_ms["labelForm"] = int((t_rates - t_order) * 1000)
 
         seq_before = rate_seq[0]
         pkg_info = set_custom_package_and_weight(pg, pkg)
         date_applied, date_changed = set_shipping_date(pg, ship_date)
-        needs_requote = bool(pkg_info.get("changed")) or date_changed or rate_seq[0] == 0
+        needs_requote = (
+            bool(pkg_info.get("changed"))
+            or date_changed
+            or rate_seq[0] == 0
+            or not _pkg_matches_target(latest_rates_pkg[0], pkg)
+        )
 
-        # Only wait for Shopify to fetch rates when box/weight/date changed or no rates arrived yet.
+        # Wait for Shopify to return rates for the EXACT target box + weight (pumping Playwright events).
         if needs_requote:
-            rq_deadline = time.time() + 12.0
-            while time.time() < rq_deadline and rate_seq[0] == seq_before:
-                time.sleep(0.15)
+            rq_deadline = time.time() + 14.0
+            while time.time() < rq_deadline:
+                if rate_seq[0] > seq_before and _pkg_matches_target(latest_rates_pkg[0], pkg):
+                    break
+                pg.wait_for_timeout(150)
             if rate_seq[0] > seq_before:
-                time.sleep(0.35)
+                pg.wait_for_timeout(350)
         t_requote = time.time()
         timing_ms["requote"] = int((t_requote - t_rates) * 1000)
+
+        # Revalidate that the final live rates actually correspond to our target box & weight
+        # (prevents buying a rate quoted for a stale/wrong package after timeout or late overwrite).
+        if not _pkg_matches_target(latest_rates_pkg[0], pkg):
+            ctx.close()
+            got = latest_rates_pkg[0] or {}
+            return {
+                "_httpStatus": 422,
+                "ok": False,
+                "bought": False,
+                "code": "PACKAGE_MISMATCH",
+                "timingMs": timing_ms,
+                "error": (
+                    f"Shopify live rates were quoted for {got.get('length')}×{got.get('width')}×{got.get('height')} "
+                    f"/ {got.get('weight')} {got.get('weightUnit') or 'lb'} instead of "
+                    f"{pkg['l']}×{pkg['w']}×{pkg['h']} / {pkg['weight_lb']} lb — label NOT bought."
+                ),
+            }
 
         matched = match_rate_in_list(latest_rates, carrier_code, service_code, carrier, service)
         if not matched:
@@ -928,7 +1071,7 @@ def buy_via_admin(job: dict) -> dict:
                     break
             except Exception:
                 pass
-            time.sleep(0.15)
+            pg.wait_for_timeout(150)
 
         t_select = time.time()
         timing_ms["select"] = int((t_select - t_requote) * 1000)
@@ -946,6 +1089,7 @@ def buy_via_admin(job: dict) -> dict:
                 "matchedPrice": live_price,
                 "priceConfirmedInSummary": price_confirmed_in_summary,
                 "pkgInfo": pkg_info,
+                "ratesPkg": latest_rates_pkg[0],
                 "dateApplied": date_applied,
                 "needsRequote": needs_requote,
                 "liveRatesCount": len(latest_rates),
@@ -954,7 +1098,28 @@ def buy_via_admin(job: dict) -> dict:
             }
 
         if not price_confirmed_in_summary:
+            # Check if Shopify refused to price an international label because Total weight < customs items weight.
+            customs_warn = ""
+            try:
+                full_txt = pg.locator("main").inner_text(timeout=2000)
+                if "update item weight on the customs declaration" in full_txt.lower():
+                    m_reset = re.search(r"Reset to\s+([0-9.]+\s*(?:lb|oz|kg|g))", full_txt, re.I)
+                    min_hint = f" (Shopify default: {m_reset.group(1)})" if m_reset else ""
+                    customs_warn = (
+                        f"Total weight ({pkg['weight_lb']} lb) is below Shopify's customs items weight{min_hint} — "
+                        "increase package weight to at least the customs total or update item weights in Shopify."
+                    )
+            except Exception:
+                pass
             ctx.close()
+            if customs_warn:
+                return {
+                    "_httpStatus": 422,
+                    "ok": False,
+                    "bought": False,
+                    "code": "CUSTOMS_WEIGHT_MISMATCH",
+                    "error": customs_warn,
+                }
             return {
                 "_httpStatus": 422,
                 "ok": False,
@@ -974,23 +1139,38 @@ def buy_via_admin(job: dict) -> dict:
                 "code": "BUY_BUTTON_MISSING",
                 "error": "Buy shipping label button not found — label NOT bought.",
             }
+        try:
+            is_btn_disabled = buy_btn.is_disabled() or (buy_btn.get_attribute("aria-disabled") == "true")
+        except Exception:
+            is_btn_disabled = False
+        if is_btn_disabled:
+            ctx.close()
+            return {
+                "_httpStatus": 422,
+                "ok": False,
+                "bought": False,
+                "code": "BUY_BUTTON_DISABLED",
+                "error": "Buy shipping label button is disabled in Shopify (check customs/address) — label NOT bought.",
+            }
         buy_clicked[0] = True
         buy_btn.click(timeout=15000)
 
         # Wait up to 45s for fulfillment tracking to appear via official Shopify Admin API
-        # (fast 0.7s polling with cached OAuth token).
+        # (pumping Playwright events with wait_for_timeout so purchase errors/label GIDs arrive live).
         tracking = None
         tracking_url = None
         poll_deadline = time.time() + 45.0
-        time.sleep(0.8)
+        pg.wait_for_timeout(800)
         while time.time() < poll_deadline:
             try:
                 d = shopify_gql(
-                    'query($q: String!) { orders(first: 1, query: $q) { nodes { fulfillments(first: 10) { trackingInfo { number url company } } } } }',
+                    'query($q: String!) { orders(first: 1, query: $q) { nodes { displayFulfillmentStatus fulfillments(first: 10) { trackingInfo { number url company } } } } }',
                     {"q": f"name:#{order_number}"},
                 )
                 nodes = (d.get("orders") or {}).get("nodes") or []
+                fulfillment_status = ""
                 if nodes:
+                    fulfillment_status = str(nodes[0].get("displayFulfillmentStatus") or "").upper()
                     for f in nodes[0].get("fulfillments") or []:
                         for ti in f.get("trackingInfo") or []:
                             if ti.get("number"):
@@ -999,9 +1179,25 @@ def buy_via_admin(job: dict) -> dict:
                                 break
                 if tracking:
                     break
+                # Only treat a purchase mutation userErrors response as a clean refusal when
+                # NO ShippingLabel GID was seen anywhere AND Shopify confirms UNFULFILLED with 0 tracking.
+                if (
+                    purchase_refusal_errors
+                    and not post_buy_label_gids
+                    and fulfillment_status == "UNFULFILLED"
+                ):
+                    ctx.close()
+                    return {
+                        "_httpStatus": 422,
+                        "ok": False,
+                        "bought": False,
+                        "code": "PURCHASE_REFUSED",
+                        "timingMs": timing_ms,
+                        "error": f"Shopify refused label purchase: {'; '.join(purchase_refusal_errors)}",
+                    }
             except Exception:
                 pass
-            time.sleep(0.7)
+            pg.wait_for_timeout(700)
 
         t_track = time.time()
         timing_ms["buyAndTrack"] = int((t_track - t_select) * 1000)
@@ -1109,6 +1305,51 @@ def fetch_existing_pdf(order_number: str, include_b64: bool = False) -> dict:
     return out
 
 
+def resolve_draft_label_id(shopify_order_id: str) -> dict:
+    """Read-only helper: open an order's Create shipping label page and capture
+    its real draft ShippingLabel GID from the initial FetchShippingRates request.
+    Required for DDP international orders so pure-HTTP /quote returns the exact
+    DDP-only rates Shopify permits on that order."""
+    oid = re.sub(r"[^0-9]", "", str(shopify_order_id or ""))
+    if not oid:
+        return {"ok": False, "error": "shopifyOrderId is required"}
+    t0 = time.time()
+    seen_id: list[str] = []
+    with sync_playwright() as p:
+        ctx = launch_ctx(p)
+        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
+
+        def on_req(req):
+            if "FetchShippingRates" in req.url and "/api/operations/" in req.url and not seen_id:
+                v = _parse_fetch_rates_vars(req)
+                if isinstance(v, dict):
+                    lbls = v.get("shippingLabels") or []
+                    if lbls and isinstance(lbls[0], dict) and lbls[0].get("id"):
+                        seen_id.append(str(lbls[0]["id"]))
+
+        pg.on("request", on_req)
+        pg.goto(f"https://admin.shopify.com/store/{STORE}/orders/{oid}", wait_until="domcontentloaded", timeout=45000)
+        try:
+            btn = pg.locator("main").get_by_text("Create shipping label", exact=False).first
+            btn.wait_for(state="visible", timeout=20000)
+            btn.click(timeout=15000)
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not seen_id:
+                pg.wait_for_timeout(150)
+        except Exception as e:
+            ctx.close()
+            return {"ok": False, "shopifyOrderId": oid, "error": str(e)}
+        ctx.close()
+    if not seen_id:
+        return {"ok": False, "shopifyOrderId": oid, "error": "No draft ShippingLabel GID captured"}
+    return {
+        "ok": True,
+        "shopifyOrderId": oid,
+        "shippingLabelId": seen_id[0],
+        "elapsedMs": int((time.time() - t0) * 1000),
+    }
+
+
 def main() -> None:
     if "--refresh-session" in sys.argv:
         ok = refresh_session()
@@ -1128,7 +1369,18 @@ def main() -> None:
         res = fetch_existing_pdf(sys.argv[idx + 1], include_b64=include_b64)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0 if res.get("ok") else 1)
-    print("Usage: nan_admin_buy.py --refresh-session | --buy-json | --fetch-pdf <orderNumber> [--include-b64]", file=sys.stderr)
+    if "--resolve-label-id" in sys.argv:
+        idx = sys.argv.index("--resolve-label-id")
+        if idx + 1 >= len(sys.argv):
+            print("Missing shopifyOrderId for --resolve-label-id", file=sys.stderr)
+            sys.exit(2)
+        res = resolve_draft_label_id(sys.argv[idx + 1])
+        print(json.dumps(res, ensure_ascii=False), flush=True)
+        sys.exit(0 if res.get("ok") else 1)
+    print(
+        "Usage: nan_admin_buy.py --refresh-session | --buy-json | --fetch-pdf <orderNumber> [--include-b64] | --resolve-label-id <shopifyOrderId>",
+        file=sys.stderr,
+    )
     sys.exit(2)
 
 

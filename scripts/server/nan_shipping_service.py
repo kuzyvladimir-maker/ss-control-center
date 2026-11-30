@@ -42,6 +42,7 @@ APP_ENV_PATH = f"{WS}/.secrets/shopify_nanhealth_app.env"
 INGEST_ENV_PATH = f"{WS}/.secrets/nan_rates_ingest.env"
 API_KEYS_ENV_PATH = f"{WS}/.secrets/api_keys_migrated.env"
 ALERT_FLAG = f"{WS}/data/nan_rates_session_expired.flag"
+DDP_LABEL_CACHE_PATH = "/tmp/nan_ddp_label_ids.json"
 LOCK_FILE = "/tmp/nan_rates.lock"
 ADMIN_BUY_SCRIPT = f"{WS}/scripts/nan_admin_buy.py"
 
@@ -191,6 +192,8 @@ ORDER_FIELDS = """
   legacyResourceId
   displayFulfillmentStatus
   totalWeight
+  shippingLine { title }
+  currentTotalDutiesSet { shopMoney { amount } }
   shippingAddress {
     address1 address2 company city zip provinceCode countryCodeV2 latitude longitude
   }
@@ -327,16 +330,102 @@ def ship_date_iso(ship_date: str | None) -> str:
     return now.isoformat().replace("+00:00", "Z")
 
 
+_ddp_cache_lock = threading.Lock()
+
+
+def is_ddp_order(order: dict) -> bool:
+    """True when an international order collected prepaid duties/taxes (DDP).
+    Shopify Admin restricts DDP orders to DDP-capable services only, keyed off
+    the order's own draft ShippingLabel GID."""
+    country = ((order.get("shippingAddress") or {}).get("countryCodeV2") or "US").upper()
+    if country == "US":
+        return False
+    try:
+        duties = float(((order.get("currentTotalDutiesSet") or {}).get("shopMoney") or {}).get("amount") or 0)
+    except (TypeError, ValueError):
+        duties = 0.0
+    if duties > 0:
+        return True
+    ship_title = str((order.get("shippingLine") or {}).get("title") or "").lower()
+    return "duties" in ship_title or "ddp" in ship_title
+
+
+def _load_ddp_label_cache() -> dict[str, str]:
+    try:
+        if os.path.exists(DDP_LABEL_CACHE_PATH):
+            with open(DDP_LABEL_CACHE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if v}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_ddp_label_cache(cache: dict[str, str]) -> None:
+    try:
+        tmp = f"{DDP_LABEL_CACHE_PATH}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        os.replace(tmp, DDP_LABEL_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def resolve_ddp_label_id(shopify_order_id: str, force_refresh: bool = False) -> str | None:
+    oid = str(shopify_order_id or "").strip()
+    if not oid:
+        return None
+    with _ddp_cache_lock:
+        cache = _load_ddp_label_cache()
+        if not force_refresh and cache.get(oid):
+            return cache[oid]
+    with open(LOCK_FILE, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            proc = subprocess.run(
+                ["xvfb-run", "-a", "python3", ADMIN_BUY_SCRIPT, "--resolve-label-id", oid],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                res = json.loads(line)
+                gid = res.get("shippingLabelId")
+                if res.get("ok") and gid:
+                    with _ddp_cache_lock:
+                        cache = _load_ddp_label_cache()
+                        cache[oid] = str(gid)
+                        _save_ddp_label_cache(cache)
+                    print(
+                        f"[nan-bridge] resolved DDP labelId for oid={oid}: {gid} ({res.get('elapsedMs')}ms)",
+                        flush=True,
+                    )
+                    return str(gid)
+            except Exception:
+                pass
+    return None
+
+
 def build_fetch_variables(
     tmpl: dict,
     order: dict,
     pkg_override: dict | None = None,
     ship_date: str | None = None,
+    label_id_override: str | None = None,
 ) -> tuple[dict, dict]:
     location_id = str(tmpl.get("locationId") or DEFAULT_LOCATION_ID)
     tmpl_labels = tmpl.get("shippingLabels") or []
     label_id = str(
-        (tmpl_labels[0].get("id") if tmpl_labels and isinstance(tmpl_labels[0], dict) else None)
+        label_id_override
+        or (tmpl_labels[0].get("id") if tmpl_labels and isinstance(tmpl_labels[0], dict) else None)
         or DEFAULT_LABEL_ID
     )
     a = order.get("shippingAddress") or {}
@@ -482,15 +571,33 @@ def quote_order(
     if not order:
         raise LookupError(f"NAN order #{str(order_number).lstrip('#')} not found in Shopify")
 
+    ddp = is_ddp_order(order)
+    ddp_label_id: str | None = None
+    if ddp:
+        ddp_label_id = resolve_ddp_label_id(str(order.get("legacyResourceId") or ""))
+        if not ddp_label_id:
+            raise RuntimeError(
+                f"Could not resolve Shopify draft ShippingLabel ID for DDP international order {order.get('name')}"
+            )
+
     last_err: Exception | None = None
     rates: list[dict] = []
     pkg_out: dict = {}
     for attempt in range(2):
         sess = load_session()
         method, base_url, headers, tmpl = session_fetch_config(sess)
-        vars_obj, pkg_out = build_fetch_variables(tmpl, order, pkg_override, ship_date)
+        vars_obj, pkg_out = build_fetch_variables(
+            tmpl, order, pkg_override, ship_date, label_id_override=ddp_label_id
+        )
         try:
             rates = fetch_rates_once(method, base_url, headers, vars_obj)
+            if ddp and not rates and attempt == 0:
+                fresh_gid = resolve_ddp_label_id(
+                    str(order.get("legacyResourceId") or ""), force_refresh=True
+                )
+                if fresh_gid and fresh_gid != ddp_label_id:
+                    ddp_label_id = fresh_gid
+                    continue
             clear_alert()
             last_err = None
             break
@@ -498,6 +605,17 @@ def quote_order(
             last_err = e
             if e.code in (401, 403, 404) and attempt == 0:
                 if refresh_session_and_hash(force=True):
+                    continue
+            raise
+        except RuntimeError as e:
+            last_err = e
+            # If a cached DDP draft ShippingLabel GID expired, resolve a fresh one once.
+            if ddp and attempt == 0:
+                fresh_gid = resolve_ddp_label_id(
+                    str(order.get("legacyResourceId") or ""), force_refresh=True
+                )
+                if fresh_gid and fresh_gid != ddp_label_id:
+                    ddp_label_id = fresh_gid
                     continue
             raise
     if last_err:
