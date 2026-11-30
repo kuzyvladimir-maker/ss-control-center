@@ -2,7 +2,11 @@
  * POST /api/customer-hub/cards/[id]/action — the owner's decision on a card,
  * made in the command center (owner, 2026-11-29: no agent in between).
  *
- * Body: { action: "approve" | "wrong" | "rework" | "send_mode", comment?, overrideText?, refundAuthorized?, sendMode? }
+ * Body: { action: "approve" | "wrong" | "rework" | "send_mode", text?, comment?, refundAuthorized?, sendMode? }
+ *
+ * `text` is required with "approve": the reply exactly as it stood on the
+ * owner's screen. That text is what gets approved — never a text the server
+ * happens to hold at that moment.
  *
  * `sendMode` ("auto" | "manual") says who sends the approved reply: the sender
  * on the VPS, or the owner himself. With "approve" it is his choice for this
@@ -25,7 +29,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!owner.ok) return NextResponse.json({ error: owner.error }, { status: owner.status });
   const actor = `hub:${owner.user.username}`;
 
-  const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string };
+  const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; text?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string };
   if (!["approve", "wrong", "rework", "send_mode"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework | send_mode" }, { status: 400 });
   const sendMode = body.sendMode === "auto" || body.sendMode === "manual" ? body.sendMode : undefined;
   if (body.sendMode !== undefined && !sendMode) return NextResponse.json({ error: "sendMode must be auto | manual" }, { status: 400 });
@@ -34,14 +38,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (!sendMode) return NextResponse.json({ error: "sendMode is required" }, { status: 400 });
       return NextResponse.json(await cardSendMode(id, sendMode, actor));
     }
+    const shownText = typeof body.text === "string" && body.text.trim() ? body.text : typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null;
+    if (body.action === "approve" && !shownText) return NextResponse.json({ error: "text is required: the reply exactly as shown on the screen" }, { status: 400 });
+    if (body.action === "approve" && !sendMode) return NextResponse.json({ error: "sendMode is required: auto | manual" }, { status: 400 });
     const result = await cardAction(
       id,
       body.action as "approve" | "wrong" | "rework",
       typeof body.comment === "string" && body.comment.trim() ? body.comment.trim() : null,
       actor,
-      typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null,
+      body.action === "approve" ? null : typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null,
       body.refundAuthorized === true,
-      sendMode
+      sendMode,
+      body.action === "approve" ? shownText : null
     );
     if (result.reprocessMessageId) {
       const messageId = result.reprocessMessageId;

@@ -116,13 +116,15 @@ export async function cardSendMode(cardId: string, mode: SendMode, actor: string
   const card = await prisma.csCard.findUnique({ where: { id: cardId } });
   if (!card) throw new Error(`Card ${cardId} not found`);
   if (card.status !== "APPROVED") throw new Error(`Card ${cardId} is ${card.status} — only an approved reply has a send mode`);
-  const task = await prisma.csTask.findFirst({ where: { cardId, kind: "SEND" }, orderBy: { createdAt: "desc" } });
+  const latest = await prisma.csCard.findFirst({ where: { buyerMessageId: card.buyerMessageId }, orderBy: { version: "desc" }, select: { id: true } });
+  if (latest?.id !== cardId) throw new Error("A newer card replaced this one — decide on the latest card");
+  const task = await prisma.csTask.findFirst({ where: { cardId, kind: "SEND" }, orderBy: { updatedAt: "desc" } });
   if (!task) throw new Error("This card has no send task — approve the reply again");
   const m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
   if (!m) throw new Error("Buyer message not found");
   assertActiveCsStore(m.storeIndex);
   // The task must still carry the text the card shows as approved.
-  if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== String(JSON.parse(task.payloadJson).body)) throw new Error("The reply text changed after the approval — approve it again");
+  if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== normalizeBody(String(JSON.parse(task.payloadJson).body))) throw new Error("The reply text changed after the approval — approve it again");
   const changed = await setSendMode(task.id, mode, actor);
   return { ok: true, taskId: changed.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
 }
@@ -141,10 +143,16 @@ export async function cardAction(
   ownerRefundAuthorized = false,
   /**
    * Owner, 2026-11-29: who sends the approved reply — "auto" = the VPS sender,
-   * "manual" = he pastes it into Seller Central himself. Not given: automatic
-   * when his switch is on, by hand when it is off.
+   * "manual" = he pastes it into Seller Central himself. Not given = manual:
+   * nothing is sent automatically unless he chose it for this very reply.
    */
-  sendMode?: SendMode
+  sendMode?: SendMode,
+  /**
+   * The reply text as it stood on the owner's screen when he pressed Approve.
+   * Exactly this text is approved: if it differs from the stored reply it
+   * becomes his edit; the queued task must carry it or the approval fails.
+   */
+  shownText?: string | null
 ): Promise<CardActionResult> {
   const card = await prisma.csCard.findUnique({ where: { id: cardId } });
   if (!card) throw new Error(`Card ${cardId} not found`);
@@ -159,32 +167,38 @@ export async function cardAction(
   assertActiveCsStore(m.storeIndex);
 
   if (action === "approve") {
-    const switchOn = await sendTransportEnabled(prisma);
-    const mode: SendMode = sendMode ?? (switchOn ? "auto" : "manual");
-    if (mode === "auto" && !switchOn) throw new Error("Auto-send is switched off — turn it on, or approve and send the reply yourself");
-    if (overrideText && overrideText.trim()) {
-      await prisma.buyerMessage.update({
-        where: { id: m.id },
-        data: { editedResponse: normalizeBody(overrideText) },
-      });
+    const mode: SendMode = sendMode ?? "manual";
+    if (mode === "auto" && !(await sendTransportEnabled(prisma))) throw new Error("Auto-send is switched off — turn it on, or approve and send the reply yourself");
+    const stored = normalizeBody(m.editedResponse || m.suggestedResponse || "");
+    const shown = normalizeBody(shownText ?? overrideText ?? stored);
+    if (!shown) throw new Error("No reply text to approve");
+    const ownerEdited = shown !== normalizeBody(m.suggestedResponse || "");
+    assertSendPolicy(shown, m.orderTotal, ownerRefundAuthorized);
+    // The card is taken first, and only from the state it was read in: a
+    // rework or another approval that got there earlier makes this one fail.
+    const taken = await prisma.csCard.updateMany({
+      where: { id: cardId, status: card.status, updatedAt: card.updatedAt },
+      data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
+    });
+    if (taken.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
+    try {
+      if (shown !== stored) await prisma.buyerMessage.update({ where: { id: m.id }, data: { editedResponse: shown } });
       m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
       if (!m) throw new Error("Buyer message not found");
       assertActiveCsStore(m.storeIndex);
+      const task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized, sendMode: mode, expectedBody: shown });
+      await learnOwnerReply(m, shown, cardId, comment, ownerEdited);
+      return { ok: true, taskId: task.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
+    } catch (e) {
+      // Nothing was queued: the card goes back to where the owner found it.
+      await prisma.csCard.updateMany({ where: { id: cardId, status: "APPROVED" }, data: { status: card.status, decision: card.decision, decidedAt: card.decidedAt, ownerComment: card.ownerComment } });
+      throw e;
     }
-    const finalReply = m.editedResponse || m.suggestedResponse || "";
-    assertSendPolicy(finalReply, m.orderTotal, ownerRefundAuthorized);
-    const task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized, sendMode: mode });
-    await learnOwnerReply(m, finalReply, cardId, comment, Boolean(overrideText));
-    await prisma.csCard.update({
-      where: { id: cardId },
-      data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
-    });
-    return { ok: true, taskId: task.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
   }
 
   const text = (comment || "").trim();
-  await prisma.csCard.update({
-    where: { id: cardId },
+  const marked = await prisma.csCard.updateMany({
+    where: { id: cardId, status: card.status, updatedAt: card.updatedAt },
     data: {
       status: action === "wrong" ? "WRONG" : "REWORK",
       decision: action,
@@ -192,6 +206,7 @@ export async function cardAction(
       ownerComment: text || null,
     },
   });
+  if (marked.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
   if (!text) return { ok: true, askOwnerRu: ASK_COMMENT_RU };
 
   const kind = action === "wrong" ? "correction" : "rework";

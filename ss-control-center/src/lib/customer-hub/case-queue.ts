@@ -181,12 +181,14 @@ export async function openSiblings(m: Pick<CaseMessage, "id" | "storeIndex" | "a
   const self = { id: m.id, at: m.receivedAt || m.createdAt };
   if (!m.amazonOrderId) return [self];
   const rows = await prisma.buyerMessage.findMany({
-    where: { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId, direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null },
+    // A row read off the Seller Central screen is a cross-check of a message,
+    // not a message: it neither starts Amazon's clock nor retires a card.
+    where: { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId, direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null, NOT: { source: "screenshot" } },
     select: { id: true, receivedAt: true, createdAt: true },
   });
-  const all = rows.map((r) => ({ id: r.id, at: r.receivedAt || r.createdAt }));
-  if (!all.some((r) => r.id === m.id)) all.push(self);
-  return all.sort((a, b) => a.at.getTime() - b.at.getTime());
+  const all = rows.map((r) => ({ id: r.id, at: r.receivedAt || r.createdAt, key: arrivalKey(r) }));
+  if (!all.some((r) => r.id === m.id)) all.push({ ...self, key: arrivalKey({ id: m.id, receivedAt: m.receivedAt, createdAt: m.createdAt }) });
+  return all.sort((a, b) => compareArrival(a.key, b.key)).map(({ id, at }) => ({ id, at }));
 }
 
 /**
@@ -198,29 +200,73 @@ export async function openSiblings(m: Pick<CaseMessage, "id" | "storeIndex" | "a
  * Rows read off the Seller Central screen are a cross-check, never a message.
  */
 export async function newerBuyerMessages(
-  m: Pick<CaseMessage, "id" | "storeIndex" | "amazonOrderId" | "receivedAt" | "createdAt">,
+  m: Pick<CaseMessage, "id" | "storeIndex" | "amazonOrderId" | "receivedAt" | "createdAt"> & { gmailThreadId?: string | null },
   db: Pick<typeof prisma, "buyerMessage"> = prisma,
 ) {
-  if (!m.amazonOrderId) return [];
-  const mine = (m.receivedAt || m.createdAt).getTime();
+  // The same order — or, for a follow-up Amazon relayed without an order
+  // number, the same Gmail thread.
+  const same = [
+    ...(m.amazonOrderId ? [{ amazonOrderId: m.amazonOrderId }] : []),
+    ...(m.gmailThreadId ? [{ gmailThreadId: m.gmailThreadId, amazonOrderId: null }] : []),
+  ];
+  if (!same.length) return [];
   const rows = await db.buyerMessage.findMany({
-    where: { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId, direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null, id: { not: m.id }, NOT: { source: "screenshot" } },
+    where: { storeIndex: m.storeIndex, OR: same, direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null, id: { not: m.id }, NOT: { source: "screenshot" } },
     select: { id: true, receivedAt: true, createdAt: true },
   });
+  const mine = arrivalKey({ id: m.id, receivedAt: m.receivedAt, createdAt: m.createdAt });
   return rows
-    .map((r) => ({ id: r.id, at: r.receivedAt || r.createdAt }))
-    .filter((r) => r.at.getTime() > mine)
-    .sort((a, b) => a.at.getTime() - b.at.getTime());
+    .filter((r) => compareArrival(arrivalKey(r), mine) > 0)
+    .sort((a, b) => compareArrival(arrivalKey(a), arrivalKey(b)))
+    .map((r) => ({ id: r.id, at: r.receivedAt || r.createdAt }));
+}
+
+/**
+ * One order of arrival for the messages of a case, used wherever "the newest"
+ * is decided: Amazon's time, then the hub's own, then the id — so two messages
+ * with the same minute never both count as the latest, and never neither.
+ */
+type ArrivalKey = [number, number, string];
+export const arrivalKey = (r: { id: string; receivedAt: Date | null; createdAt: Date }): ArrivalKey => [(r.receivedAt || r.createdAt).getTime(), r.createdAt.getTime(), r.id];
+export const compareArrival = (a: ArrivalKey, b: ArrivalKey) => a[0] - b[0] || a[1] - b[1] || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0);
+
+/**
+ * What mail knows that the hub may not have ingested yet: a buyer message in
+ * the same conversation that arrived after `m` (Gmail's own clock and message
+ * ids). Null when mail is stale or has not seen `m` — that proves nothing.
+ */
+export function newerBuyerMessageInMail(m: CaseMessage, src: QueueSources): { at: string } | null {
+  if (!m.gmailMessageId) return null;
+  const mailbox = m.storeEmail || STORE_MAILBOX[m.storeIndex] || null;
+  const account = src.mail.accounts.find((a) => a.account === mailbox);
+  if (!account || account.stale) return null;
+  const messages = findMailItem(src.mail.historyItems, { ...m, storeEmail: mailbox })?.messages ?? [];
+  const mine = messages.find((x) => x.id === m.gmailMessageId);
+  if (!mine) return null;
+  const at = Date.parse(mine.date);
+  const index = messages.indexOf(mine);
+  // Later by Gmail's clock; within the same second, later in the conversation.
+  const later = messages
+    .filter((x, i) => x.sender === "buyer" && x.id !== mine.id && (Date.parse(x.date) > at || (Date.parse(x.date) === at && i > index)))
+    .sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+  return later.length ? { at: later[later.length - 1].date } : null;
 }
 
 /**
  * A reply may be approved or sent for `m` only while the case is open AND `m`
- * is the buyer's latest word on the order.
+ * is the buyer's latest word — by the hub's own rows and by the mail history,
+ * which can know of a follow-up minutes before the hub ingests it. (A
+ * follow-up that lands after this check is caught at the screen: the sender
+ * compares the last buyer message of the live thread with the one the reply
+ * answers, and asks for the permit only after that.)
  */
 export async function assertReplyCurrent(m: CaseMessage, src?: QueueSources): Promise<CaseEvidence> {
-  const ev = await assertCaseOpen(m, src);
+  const sources = src ?? (await loadQueueSources());
+  const ev = await assertCaseOpen(m, sources);
   const newer = await newerBuyerMessages(m);
   if (newer.length) throw new Error(`Blocked: the buyer wrote again at ${newer[newer.length - 1].at.toISOString()}, after the message this reply answers — the card is rebuilt on the new message`);
+  const inMail = newerBuyerMessageInMail(m, sources);
+  if (inMail) throw new Error(`Blocked: Amazon mail shows a newer buyer message (${inMail.at}) that the hub has not taken in yet — wait for its card`);
   return ev;
 }
 

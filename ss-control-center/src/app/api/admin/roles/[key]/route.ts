@@ -12,7 +12,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireAdmin } from "@/lib/auth-server";
+import { requireHumanAdmin } from "@/lib/auth-server";
 import { ADMIN_ROLE, parseModules } from "@/lib/rbac/access";
 import { sanitizeModules } from "../route";
 
@@ -20,7 +20,7 @@ export async function PATCH(
   request: NextRequest,
   ctx: { params: Promise<{ key: string }> }
 ) {
-  const auth = await requireAdmin(request);
+  const auth = await requireHumanAdmin(request);
   if (auth instanceof NextResponse) return auth;
   const { key } = await ctx.params;
 
@@ -82,7 +82,7 @@ export async function DELETE(
   request: NextRequest,
   ctx: { params: Promise<{ key: string }> }
 ) {
-  const auth = await requireAdmin(request);
+  const auth = await requireHumanAdmin(request);
   if (auth instanceof NextResponse) return auth;
   const { key } = await ctx.params;
 

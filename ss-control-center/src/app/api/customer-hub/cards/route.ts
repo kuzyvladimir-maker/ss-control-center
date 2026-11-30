@@ -10,7 +10,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth-server";
 import { SEND_APPROVAL_TTL_H, autoSendState } from "@/lib/customer-hub/send-verification";
-import { nothingSent, sendModeOf } from "@/lib/customer-hub/cs-tasks";
+import { approvalExpired, nothingSent, sendModeOf } from "@/lib/customer-hub/cs-tasks";
 import { caseEvidence, loadQueueSources, newerBuyerMessages, openSiblings } from "@/lib/customer-hub/case-queue";
 import { buildCardSummary } from "@/lib/customer-hub/card-summary";
 
@@ -71,6 +71,8 @@ export async function GET(request: NextRequest) {
             approvedAt: task.approvedAt,
             approvedBy: task.approvedBy,
             approvalExpiresAt: task.approvedAt ? new Date(task.approvedAt.getTime() + SEND_APPROVAL_TTL_H * 3600_000).toISOString() : null,
+            // Older than 24 h: nothing takes it until the owner approves again.
+            approvalExpired: approvalExpired(task),
             claimedAt: task.claimedAt,
             completedAt: task.completedAt,
             nothingSent: nothingSent(task),

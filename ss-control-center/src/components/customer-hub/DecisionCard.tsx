@@ -46,6 +46,8 @@ interface SendState {
   /** Who sends: the VPS sender or the owner. Absent on an older server. */
   mode?: "auto" | "manual";
   approvedAt: string | null;
+  /** Older than 24 h: nothing takes it until the owner approves again. */
+  approvalExpired?: boolean;
   /** The last automatic attempt provably typed or sent nothing. */
   nothingSent?: boolean;
   error: string | null;
@@ -94,8 +96,9 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
     return { tone: "ok", head: "Approved — sending now", title: "The VPS agent is sending it now", detail: "It types the reply in Seller Central, presses Send once and checks that the reply stands in the thread. Do not paste it yourself meanwhile." };
   if (send.status === "QUEUED") {
     const head = "Approved — queued for auto-send";
-    if (!auto?.enabled) return { tone: "wait", head: "Approved — waiting, auto-send is off", title: "Approved — waiting: auto-send is off", detail: "Turn auto-send on and the VPS agent sends it, or send it yourself." };
-    if (!auto.executorLive) return { tone: "wait", head, title: head, detail: "The sender on the VPS is not on duty yet; the reply goes out as soon as it is. You can still send it yourself." };
+    if (send.approvalExpired) return { tone: "wait", head: "Approval expired — approve again", title: "This approval is older than 24 hours", detail: "Nothing is sent on an approval that old. Read the reply once more and approve it again, or send it yourself." };
+    if (!auto?.enabled) return { tone: "wait", head: "Approved — waiting, auto-send is off", title: "Approved — waiting: auto-send is off", detail: "Turn auto-send on and the VPS agent sends it, or take it back and send it yourself." };
+    if (!auto.executorLive) return { tone: "wait", head, title: head, detail: "The sender on the VPS is not on duty yet; the reply goes out as soon as it is. To send it yourself, take it back first." };
     return { tone: "ok", head, title: head, detail: "The VPS agent picks it up on its next round, sends it and confirms it in the thread." };
   }
   if (send.status === "UNKNOWN" || (send.status === "FAILED" && !send.nothingSent))
@@ -144,13 +147,20 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
     void load();
   }, [load]);
 
-  // While a reply waits for the sender or is being sent, follow it without a manual refresh.
-  const sendLive = data?.send?.status === "QUEUED" || data?.send?.status === "CLAIMED";
+  // An approved reply can change state elsewhere (the sender, another tab,
+  // Amazon's confirmation): follow it, and look again whenever the owner
+  // comes back to this window — he must never act on a stale "paste it".
+  const follow = data?.card?.status === "APPROVED" && !data.message.responseSentAt;
   useEffect(() => {
-    if (!sendLive) return;
-    const timer = setInterval(() => void load(true), 30_000);
-    return () => clearInterval(timer);
-  }, [sendLive, load]);
+    if (!follow) return;
+    const refresh = () => void load(true);
+    const timer = setInterval(refresh, 30_000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [follow, load]);
 
   const post = async (body: Record<string, unknown>) => {
     if (!data?.card) throw new Error("No card");
@@ -166,12 +176,12 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
     setError(null);
     setNotice(null);
     try {
-      const draft = data.card.payload?.draftEn || "";
       const body: Record<string, unknown> = { action };
       if (action === "approve") {
-        if (text.trim() && text.trim() !== draft.trim()) body.overrideText = text;
+        // Exactly what is on the screen is what gets approved, and who sends it.
+        body.text = text;
+        body.sendMode = sendMode ?? "manual";
         if (refundOk) body.refundAuthorized = true;
-        if (sendMode) body.sendMode = sendMode;
       } else {
         body.comment = comment;
       }
@@ -482,6 +492,11 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     {data.canDecide && data.send && data.send.status !== "CLAIMED" && (
                       <>
+                        {sendMode === "auto" && data.send.status === "QUEUED" && data.send.approvalExpired && autoOn && (
+                          <button type="button" disabled={busy} onClick={() => void switchSend("auto")} className={BTN_PRIMARY}>
+                            <Send size={15} /> Approve again and send
+                          </button>
+                        )}
                         {sendMode === "auto" && data.send.status === "QUEUED" && (
                           <button type="button" disabled={busy} onClick={() => void switchSend("manual")} className={BTN_SECOND}>
                             I&apos;ll send it myself
@@ -499,7 +514,8 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
                         )}
                       </>
                     )}
-                    {data.send?.status !== "CLAIMED" && (
+                    {/* No "Copy" while the sender may still take the reply: pasting it by hand then would send it twice. */}
+                    {(sendMode === "manual" || sending.tone === "bad") && data.send?.status !== "CLAIMED" && (
                       <button type="button" onClick={() => void copy()} className={sendMode === "manual" && sending.tone !== "bad" ? BTN_PRIMARY : BTN_SECOND}>
                         {copied ? <Check size={15} /> : <Copy size={15} />} {copied ? "Copied" : "Copy reply"}
                       </button>

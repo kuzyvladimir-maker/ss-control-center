@@ -205,6 +205,14 @@ export async function createCard(
     where: { buyerMessageId: m.id, status: { in: ["PENDING", "PUBLISHED", "WRONG", "REWORK"] } },
     data: { status: "SUPERSEDED" },
   });
+  // A new card for the same message replaces whatever was approved on the
+  // previous one: its reply must not go out, by the sender or by the owner
+  // reading an old screen. (A reply an executor holds right now reports first;
+  // the claim and the permit both refuse once this card exists.)
+  if (!opts.infoOnly) {
+    await prisma.csCard.updateMany({ where: { buyerMessageId: m.id, status: "APPROVED" }, data: { status: "SUPERSEDED", ownerComment: "Карточка пересобрана: утверждение прежней версии снято" } });
+    await prisma.csTask.updateMany({ where: { buyerMessageId: m.id, kind: "SEND", status: { in: ["QUEUED", "MANUAL"] } }, data: { status: "CANCELLED", error: "Карточка пересобрана: утверждение прежней версии снято" } });
+  }
   const original = (m.customerMessage || "").replace(/\s*View Message\s*$/i, "").trim();
   const clientRu = (
     a?.clientGistRu ||

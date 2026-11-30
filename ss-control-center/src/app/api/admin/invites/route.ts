@@ -15,7 +15,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { generateInviteToken } from "@/lib/auth";
-import { requireAdmin } from "@/lib/auth-server";
+import { requireHumanAdmin } from "@/lib/auth-server";
 import {
   getConnectedGmailAccounts,
   getGmailAccountByEmail,
@@ -99,7 +99,7 @@ function inviteUrl(request: NextRequest, token: string): string {
 }
 
 export async function GET(request: NextRequest) {
-  const auth = await requireAdmin(request);
+  const auth = await requireHumanAdmin(request);
   if (auth instanceof NextResponse) return auth;
 
   const invites = await prisma.invite.findMany({
@@ -129,7 +129,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await requireAdmin(request);
+  const auth = await requireHumanAdmin(request);
   if (auth instanceof NextResponse) return auth;
   const adminUser = auth;
 

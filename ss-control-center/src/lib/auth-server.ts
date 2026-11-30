@@ -116,6 +116,25 @@ export async function requireAdmin(
   return user;
 }
 
+/**
+ * requireAdmin for anything that creates or changes people's access (invites,
+ * users, roles): a signed-in human admin only. An API token carries a
+ * synthetic admin identity for data calls; if it could also mint an invite it
+ * could turn itself into a browser session and act as the owner (review,
+ * 2026-11-29).
+ */
+export async function requireHumanAdmin(
+  request: NextRequest
+): Promise<AuthedUser | NextResponse> {
+  if (request.headers.get("authorization") || apiTokenUser(request)) {
+    return NextResponse.json(
+      { error: "This is done by a signed-in admin in the browser; API tokens cannot manage access" },
+      { status: 403 }
+    );
+  }
+  return requireAdmin(request);
+}
+
 export async function requireAuth(
   request: NextRequest
 ): Promise<AuthedUser | NextResponse> {

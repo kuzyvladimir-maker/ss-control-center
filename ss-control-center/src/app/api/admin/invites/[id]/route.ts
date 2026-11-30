@@ -7,13 +7,13 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireAdmin } from "@/lib/auth-server";
+import { requireHumanAdmin } from "@/lib/auth-server";
 
 export async function DELETE(
   request: NextRequest,
   ctx: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAdmin(request);
+  const auth = await requireHumanAdmin(request);
   if (auth instanceof NextResponse) return auth;
   const { id } = await ctx.params;
 

@@ -279,6 +279,10 @@ const cardSetReply: JackieTool = {
     additionalProperties: false,
   },
   handler: async (args) => {
+    // An exact reply text is the owner's own edit, made on the case screen in
+    // his session (review, 2026-11-29): a token must not be able to change
+    // what an approval sends.
+    if (OUT_OF_CHAIN) throw new Error(OUT_OF_CHAIN);
     let id = optionalString(args, "message_id");
     const orderId = optionalString(args, "amazon_order_id");
     if (!id && orderId) {

@@ -18,7 +18,8 @@ import { prisma } from "@/lib/prisma";
 import { ACTIVE_CS_STORES } from "./config";
 import { closeMessageAnswered } from "./answered";
 import { screenInbox } from "./screen-inbox";
-import { caseEvidence, loadQueueSources, type CaseEvidence, type QueueSources } from "./case-queue";
+import { CASE_SOURCE_MAIL, arrivalKey, caseEvidence, compareArrival, loadQueueSources, type CaseEvidence, type QueueSources } from "./case-queue";
+import { approvalExpired, releaseAbandonedClaims, sendModeOf } from "./cs-tasks";
 import { urgencyOf, type Urgency, type UrgencyLevel } from "./inbox-rules";
 import { sendTransportEnabled } from "./send-verification";
 
@@ -77,7 +78,7 @@ export interface OpenCase {
   /** When the buyer's latest message arrived (Amazon's time, else the hub's). */
   newestReceivedAt: Date;
   card: { id: string; status: string; version: number; createdAt: Date; publishedAt: Date | null; telegramMessageId: string | null } | null;
-  sendTask: { id: string; status: string; createdAt: Date } | null;
+  sendTask: { id: string; status: string; createdAt: Date; mode: "auto" | "manual"; expired: boolean } | null;
   lookupTask: { id: string; status: string; createdAt: Date } | null;
   covered: boolean;
   urgency: Urgency;
@@ -138,7 +139,8 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
   const out: OpenCase[] = [];
   for (const [key, list] of groups) {
     const at = (m: (typeof msgs)[number]) => (m.receivedAt || m.createdAt).getTime();
-    list.sort((a, b) => at(a) - at(b));
+    // The same order of arrival everywhere "the newest message" is decided (case-queue.ts).
+    list.sort((a, b) => compareArrival(arrivalKey(a), arrivalKey(b)));
     const oldest = list[0];
     // A row created from the Seller Central screen is only a cross-check: it
     // never outranks the buyer's own email as the message the card is for.
@@ -168,12 +170,13 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
       card: card
         ? { id: card.id, status: card.status, version: card.version, createdAt: card.createdAt, publishedAt: card.publishedAt, telegramMessageId: card.telegramMessageId }
         : null,
-      sendTask: sendTask ? { id: sendTask.id, status: sendTask.status, createdAt: sendTask.createdAt } : null,
+      sendTask: sendTask ? { id: sendTask.id, status: sendTask.status, createdAt: sendTask.createdAt, mode: sendModeOf(sendTask), expired: approvalExpired(sendTask) } : null,
       lookupTask: lookupTask ? { id: lookupTask.id, status: lookupTask.status, createdAt: lookupTask.createdAt } : null,
       covered,
       // A queued reply is "stuck" only while something is meant to take it:
-      // with the owner's auto-send switch off it simply waits for him.
-      urgency: urgencyOf({ receivedAt, now, card, sendTask: autoSendOn ? sendTask : null, covered }),
+      // with the owner's auto-send switch off it simply waits for him. A reply
+      // an executor already holds is stuck whatever the switch says.
+      urgency: urgencyOf({ receivedAt, now, card, sendTask: autoSendOn || sendTask?.status === "CLAIMED" ? sendTask : null, covered }),
       evidence,
       // "Old" means the buyer has been silent that long, not that the case began then.
       aged: now.getTime() - at(newest) > ACTIVE_DAYS * 86_400_000,
@@ -262,7 +265,11 @@ const SEND_STATE_RU: Record<string, string> = {
 };
 
 function cardStateRu(c: OpenCase): string {
-  if (c.sendTask) return `ответ утверждён, ${SEND_STATE_RU[c.sendTask.status] || `отправка ${c.sendTask.status}`} (с ${etTime(c.sendTask.createdAt)} ET)`;
+  if (c.sendTask) {
+    const state = c.sendTask.status === "QUEUED" && c.sendTask.mode === "manual" ? "MANUAL" : c.sendTask.status;
+    const expired = c.sendTask.status === "QUEUED" && c.sendTask.expired ? " — утверждение старше 24 ч, нужно утвердить заново" : "";
+    return `ответ утверждён, ${SEND_STATE_RU[state] || `отправка ${state}`}${expired} (с ${etTime(c.sendTask.createdAt)} ET)`;
+  }
   if (!c.card) return c.lookupTask ? "собираю данные" : "карточки нет";
   const link = telegramLink(c.card.telegramMessageId);
   if (c.card.status === "PUBLISHED") return `карточка ждёт решения${link ? `: ${link}` : ""}`;
@@ -280,6 +287,41 @@ function digestLine(c: OpenCase): string {
   return `${LEVEL_RU[level]} · ${c.buyer || "покупатель"} · ${c.orderId || "без номера заказа"} · ${when} · ${cardStateRu(c)}${screen}`;
 }
 
+/** A send the VPS agent reported is expected in Amazon's mail within this time. */
+const UNCONFIRMED_AFTER_MIN = 45;
+
+export interface UnconfirmedSend {
+  messageId: string;
+  order: string | null;
+  buyer: string | null;
+  sentAt: string;
+}
+
+/**
+ * The independent check of the sender's word. Amazon confirms every reply
+ * typed in Seller Central with a "Your e-mail to …" message. A reply the VPS
+ * agent reported as sent, which a fresh mail history still shows unanswered
+ * 45 minutes later, is listed for the owner to look at the thread.
+ */
+export async function unconfirmedSends(now: Date, src: QueueSources): Promise<UnconfirmedSend[]> {
+  const rows = await prisma.buyerMessage.findMany({
+    where: {
+      direction: "incoming",
+      storeIndex: { in: ACTIVE_CS_STORES },
+      responseSentVia: "VPS_SCREEN_VERIFIED",
+      responseSentAt: { gte: new Date(now.getTime() - 72 * 3600_000), lte: new Date(now.getTime() - UNCONFIRMED_AFTER_MIN * 60_000) },
+    },
+    select: MESSAGE_SELECT,
+  });
+  return rows
+    .filter((m) => {
+      const ev = caseEvidence(m, src);
+      // Mail has this buyer message, was read well after the send, and shows no reply of ours after it.
+      return ev.source === CASE_SOURCE_MAIL && ev.mail === "awaiting" && Date.parse(ev.lastScanAt || "") - m.responseSentAt!.getTime() >= UNCONFIRMED_AFTER_MIN * 60_000;
+    })
+    .map((m) => ({ messageId: m.id, order: m.amazonOrderId, buyer: m.customerName || caseEvidence(m, src).buyer, sentAt: m.responseSentAt!.toISOString() }));
+}
+
 async function ingestFresh(now: Date): Promise<boolean> {
   const last = await prisma.syncLog.findFirst({ where: { jobName: "customer-hub-sync", status: "done" }, orderBy: { startedAt: "desc" }, select: { startedAt: true } });
   return Boolean(last && now.getTime() - last.startedAt.getTime() < INGEST_FRESH_MIN * 60_000);
@@ -287,7 +329,7 @@ async function ingestFresh(now: Date): Promise<boolean> {
 
 async function buildView(now: Date) {
   const src = await loadQueueSources(now);
-  const [cases, missing, ingest] = await Promise.all([loadOpenCases(now, src), notIngested(now, src), ingestFresh(now)]);
+  const [cases, missing, ingest, unconfirmed] = await Promise.all([loadOpenCases(now, src), notIngested(now, src), ingestFresh(now), unconfirmedSends(now, src)]);
   const active = cases.filter((c) => !c.aged);
   const aged = cases.filter((c) => c.aged);
   const account = src.mail.accounts.find((a) => a.account === ACTIVE_MAIL_ACCOUNT);
@@ -311,7 +353,7 @@ async function buildView(now: Date) {
       ? "приём писем хабом (сводка почты устарела)"
       : "НЕ ПРОВЕРЕНО: почта не читалась больше 45 минут";
   const lines: string[] = [];
-  if (active.length || aged.length || missing.length || stale) {
+  if (active.length || aged.length || missing.length || stale || unconfirmed.length) {
     lines.push(`Customer Service — ждут ответа: ${waitingCount}${overdue ? `, просрочено: ${overdue}` : ""}${dueSoon ? `, меньше 6 ч: ${dueSoon}` : ""}`);
     lines.push(`Источник: ${sourceRu}; ${screenRu}.`);
     if (active.length) lines.push("", ...active.map(digestLine));
@@ -323,6 +365,11 @@ async function buildView(now: Date) {
           const when = x.urgency.hoursLeft <= 0 ? `срок был ${etTime(due)} ET` : `до ${etTime(due)} ET (осталось ${Math.max(1, Math.round(x.urgency.hoursLeft))} ч)`;
           return `ПИСЬМО НЕ ПРИНЯТО ХАБОМ · ${x.buyer} · ${x.order || "без номера заказа"} · ${when} · карточки не будет, ответить вручную`;
         })
+      );
+    if (unconfirmed.length)
+      lines.push(
+        "",
+        ...unconfirmed.map((u) => `ОТПРАВКА НЕ ПОДТВЕРЖДЕНА ПОЧТОЙ · ${u.buyer || "покупатель"} · ${u.order || "без номера заказа"} · агент сообщил об отправке ${etTime(new Date(u.sentAt))} ET, письма-подтверждения Amazon нет — проверьте переписку в Seller Central`)
       );
     if (aged.length) lines.push("", `Старше ${ACTIVE_DAYS} дней без ответа в почте: ${aged.length} (${aged.map((c) => c.orderId || c.buyer || "?").join(", ")}) — проверить в Seller Central.`);
     if (active.some((c) => c.card?.status === "PUBLISHED")) lines.push("", "Ответь под карточкой: «отправляй» / «не так» / «доработать + комментарий».");
@@ -351,6 +398,7 @@ async function buildView(now: Date) {
       },
       screen: { state: src.screen.state, lastScanAt: src.screen.lastScanAt, responseNeeded: src.screen.metrics.responseNeeded, reason: src.screen.reason },
       notIngested: mailOnly.map((x) => ({ order: x.order, buyer: x.buyer, lastMessageAt: x.receivedAt, deadline: x.urgency.deadline, hoursLeft: x.urgency.hoursLeft, overSla: x.urgency.flags.includes("overdue") })),
+      unconfirmedSends: unconfirmed,
       errors: src.mail.errors,
       threads: cases.map((c) => ({
         order: c.orderId,
@@ -370,6 +418,9 @@ async function buildView(now: Date) {
         cardStatus: c.card?.status ?? null,
         cardId: c.card?.id ?? null,
         sendTaskStatus: c.sendTask?.status ?? null,
+        // Who sends the approved reply; a queued one whose approval ran out waits for the owner again.
+        sendMode: c.sendTask?.mode ?? null,
+        sendApprovalExpired: c.sendTask?.expired ?? false,
         telegramLink: telegramLink(c.card?.telegramMessageId),
         stale: false,
         lastScanAt,
@@ -414,6 +465,8 @@ export interface ReconcileResult {
   mismatches: string[];
   scansQueued: number;
   blockedTasksSkipped: number;
+  /** Sends an executor claimed and never reported on: `released` sent nothing, `unknown` had a permit out. */
+  abandonedSends: { released: string[]; unknown: string[] };
   alertCardId: null;
   errors: string[];
 }
@@ -446,6 +499,16 @@ export async function reconcileInbox(opts: { now?: Date; budgetMs?: number; dryR
       closedByMail = await syncMailClosures(now, src);
     } catch (e) {
       errors.push(`mail closures: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+    }
+  }
+
+  // Claims the sender never reported on: back to the owner, never retried blindly.
+  let abandoned = { released: [] as string[], unknown: [] as string[] };
+  if (!opts.dryRun) {
+    try {
+      abandoned = await releaseAbandonedClaims(now);
+    } catch (e) {
+      errors.push(`abandoned claims: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
     }
   }
 
@@ -495,6 +558,7 @@ export async function reconcileInbox(opts: { now?: Date; budgetMs?: number; dryR
     mismatches: [],
     scansQueued: 0,
     blockedTasksSkipped: retired.count,
+    abandonedSends: abandoned,
     alertCardId: null,
     errors: [...errors, ...src.mail.errors.filter((e) => e.account === ACTIVE_MAIL_ACCOUNT).map((e) => `${e.account}: ${e.error}`)],
   };

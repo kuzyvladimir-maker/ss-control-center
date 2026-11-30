@@ -24,12 +24,20 @@ export const SEND_EXECUTOR_SEEN_KEY = "cs_send_executor_seen_v1";
 export const SEND_EXECUTOR_LIVE_MIN = 20;
 /** An approval older than this must be given again before anything is sent. */
 export const SEND_APPROVAL_TTL_H = 24;
-/** A permit to press Send lives this long; the click must fall inside it. */
-export const SEND_PERMIT_TTL_S = 120;
+/**
+ * A permit to press Send lives this long; the click must fall inside it. Short
+ * on purpose: it is also how long a Send already permitted can outlive the
+ * owner switching auto-send off.
+ */
+export const SEND_PERMIT_TTL_S = 30;
 /** A claim older than this can no longer get a permit. */
 export const SEND_CLAIM_MAX_MIN = 30;
-/** Clock difference tolerated between the hub and the VPS-side executor. */
-const CLOCK_SKEW_MS = 60_000;
+/**
+ * Times in a send report are on the HUB's clock: the executor takes the
+ * permit's `issuedAt` and adds the time it measured itself since the permit
+ * arrived. So no clock difference has to be forgiven — only rounding.
+ */
+const CLOCK_TOLERANCE_MS = 2_000;
 
 type SettingReader = { setting: { findUnique(args: { where: { key: string } }): Promise<{ value: string } | null> } };
 type SettingWriter = SettingReader & {
@@ -106,6 +114,12 @@ export async function autoSendState(db: SettingReader, now = new Date()): Promis
 export const bodyHash = (body: string) => createHash("sha256").update(body).digest("hex");
 /** A claim is named by the hash of its token, so the token itself is never stored twice. */
 export const claimMark = (claimToken: string) => createHash("sha256").update(claimToken).digest("hex").slice(0, 24);
+/** `claimedBy` is "<vps label>#<token>"; the token is whatever follows the LAST "#". */
+export const claimTokenOf = (claimedBy: string | null | undefined): string => {
+  const s = claimedBy || "";
+  const i = s.lastIndexOf("#");
+  return i >= 0 ? s.slice(i + 1) : "";
+};
 
 /** The hub's record of the one permit issued for a claim (kept in the task's resultJson). */
 export interface IssuedPermit {
@@ -146,10 +160,15 @@ const FAIL = "Sent requires fresh in-thread confirmation bound to account, order
  *
  * Only the UI Automation sender can report a send ("uia_read"): it must name
  * the permit the hub issued for this very claim, the Send click must fall
- * inside the permit's life, and the thread must have been read again after a
- * reload with the seller's message standing after the buyer's and no
- * "Processing Response" left. The observation time is later than the click,
- * and using it as "sent at" could swallow a follow-up that arrived in between.
+ * inside the permit's life (hub clock, see CLOCK_TOLERANCE_MS), and the thread
+ * must have been read again after a reload with the seller's message standing
+ * after the buyer's and no "Processing Response" left. The observation time
+ * is later than the click, and using it as "sent at" could swallow a
+ * follow-up that arrived in between.
+ *
+ * The report is the sender's own word. What makes it independent is Amazon's
+ * confirmation email: a send the mail history does not confirm is listed as
+ * unconfirmed (inbox-watch.ts, `unconfirmedSends`).
  */
 export function verifySentEvidence(
   task: { storeIndex: number; amazonOrderId: string | null; payloadJson: string; claimedAt: Date | null; claimedBy?: string | null; resultJson?: string | null },
@@ -161,7 +180,7 @@ export function verifySentEvidence(
   const observedAt = Date.parse(p?.observedAt || "");
   const sentAt = Date.parse(p?.sentAt || "");
   const permit = readPermit(task.resultJson);
-  const token = (task.claimedBy || "").split("#")[1] || "";
+  const token = claimTokenOf(task.claimedBy);
   const claimedAt = task.claimedAt?.getTime() ?? NaN;
   const ok =
     Boolean(p) &&
@@ -185,13 +204,13 @@ export function verifySentEvidence(
     // The Send click: after the claim, inside the permit's life, before the observation.
     Number.isFinite(sentAt) &&
     Number.isFinite(claimedAt) &&
-    sentAt >= claimedAt - CLOCK_SKEW_MS &&
-    sentAt >= Date.parse(permit!.issuedAt) - CLOCK_SKEW_MS &&
-    sentAt <= Date.parse(permit!.expiresAt) + CLOCK_SKEW_MS &&
+    sentAt >= claimedAt &&
+    sentAt >= Date.parse(permit!.issuedAt) &&
+    sentAt <= Date.parse(permit!.expiresAt) + CLOCK_TOLERANCE_MS &&
     // The observation: after the click, not in the future, not older than an hour.
     Number.isFinite(observedAt) &&
     observedAt >= sentAt &&
-    observedAt <= now.getTime() + CLOCK_SKEW_MS &&
+    observedAt <= now.getTime() + CLOCK_TOLERANCE_MS &&
     now.getTime() - observedAt <= 3_600_000;
   if (!ok) throw Error(FAIL);
   return p!;

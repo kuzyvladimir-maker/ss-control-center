@@ -1,4 +1,15 @@
-import { SEND_APPROVAL_TTL_H, SEND_CLAIM_MAX_MIN, SEND_PERMIT_TTL_S, bodyHash, claimMark, readPermit, sendTransportEnabled, verifySentEvidence, type IssuedPermit } from "./send-verification";
+import {
+  SEND_APPROVAL_TTL_H,
+  SEND_CLAIM_MAX_MIN,
+  SEND_PERMIT_TTL_S,
+  bodyHash,
+  claimMark,
+  claimTokenOf,
+  readPermit,
+  sendTransportEnabled,
+  verifySentEvidence,
+  type IssuedPermit,
+} from "./send-verification";
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
@@ -11,33 +22,100 @@ import { assertReplyCurrent, newerBuyerMessages } from "./case-queue";
  * account never sees another account's work.
  *
  * A SEND task carries the owner's choice of who sends (2026-11-29):
- * QUEUED = the VPS sender takes it, MANUAL = the owner pastes it himself.
- * A MANUAL task is never listed to, or claimable by, an executor.
+ * QUEUED with `payload.sendMode = "auto"`, approved in his browser session =
+ * the VPS sender takes it; MANUAL = he pastes it himself. Anything else —
+ * a MANUAL task, a QUEUED task approved before auto-send existed, or one
+ * approved by an agent — is never listed to, claimable by, or permitted to an
+ * executor.
+ *
+ * Every conditional write names the row's `updatedAt` as read: any change in
+ * between (a claim, a permit, a renewal, a cancellation) makes it fail rather
+ * than overwrite.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 
 type Msg = NonNullable<Awaited<ReturnType<typeof prisma.buyerMessage.findUnique>>>;
+type Task = NonNullable<Awaited<ReturnType<typeof prisma.csTask.findUnique>>>;
 
 const sha = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 16);
 
 export type SendMode = "auto" | "manual";
 const STATUS_OF: Record<SendMode, "QUEUED" | "MANUAL"> = { auto: "QUEUED", manual: "MANUAL" };
-export const sendModeOf = (t: { status: string }): SendMode => (t.status === "MANUAL" ? "manual" : "auto");
+/** The owner's approval made in the command center, as `approvedBy` records it. */
+const HUB_APPROVAL = "owner via hub:";
 /** One newline style, so the hash of the approved text equals the hash of what the reply field reads back. */
 export const normalizeBody = (s: string) => s.replace(/\r\n?/g, "\n").trim();
 
+const parseResult = (raw: string | null): Record<string, unknown> => {
+  try {
+    const v = raw ? JSON.parse(raw) : {};
+    return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
+const payloadOf = (t: { payloadJson: string }) => parseResult(t.payloadJson);
+
+/**
+ * The owner explicitly chose "send automatically" for this text, in his own
+ * browser session. A task without that mark is his to send, whatever its status.
+ */
+export function isAutoSend(t: { kind: string; status: string; payloadJson: string; approvedBy: string | null }): boolean {
+  return t.kind === "SEND" && t.status !== "MANUAL" && payloadOf(t).sendMode === "auto" && Boolean(t.approvedBy?.startsWith(HUB_APPROVAL));
+}
+export const sendModeOf = (t: { kind: string; status: string; payloadJson: string; approvedBy: string | null }): SendMode => (isAutoSend(t) ? "auto" : "manual");
+
+const approvalFresh = (t: { kind: string; approvedAt: Date | null }, now = Date.now()) =>
+  t.kind !== "SEND" || Boolean(t.approvedAt && now - t.approvedAt.getTime() < SEND_APPROVAL_TTL_H * 3600_000);
+export const approvalExpired = (t: { kind: string; approvedAt: Date | null }) => !approvalFresh(t);
+
+function sendPayload(m: Msg, body: string, mode: SendMode, attachments: string[] = []) {
+  return JSON.stringify({
+    body,
+    attachments,
+    buyerName: m.customerName,
+    sendMode: mode,
+    // What this reply answers. The sender compares it with the LAST buyer
+    // message it reads in the live thread: a follow-up the hub has not seen
+    // yet stops the send at the screen.
+    answers: { messageId: m.id, receivedAt: (m.receivedAt || m.createdAt).toISOString(), text: buyerWords(m.customerMessage) },
+    instructionsRu:
+      "Открыть Seller Central ТОЛЬКО на VPS этого аккаунта → Buyer-Seller Messaging → найти заказ по номеру. Сверить номер заказа и имя покупателя; убедиться, что после последнего сообщения покупателя нашего ответа ещё нет. Вставить текст как есть, приложить файлы, Send, скриншот отправленного сообщения. Если результат неясен — НЕ отправлять повторно, только проверить переписку.",
+  });
+}
+
+/** The buyer's own words from the relay email: no "View Message" tail, one space between words. */
+export function buyerWords(text: string | null | undefined): string {
+  return (text || "")
+    .replace(/\s*View Message\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export async function enqueueSendTask(
   m: Msg,
-  opts: { approvedBy: string; cardId?: string | null; attachments?: string[]; ownerRefundAuthorized?: boolean; sendMode?: SendMode }
+  opts: {
+    approvedBy: string;
+    cardId?: string | null;
+    attachments?: string[];
+    ownerRefundAuthorized?: boolean;
+    /** Not given = the owner sends it himself: nothing becomes automatic by default. */
+    sendMode?: SendMode;
+    /** The text the owner had on his screen when he approved. The task carries exactly this, or the approval fails. */
+    expectedBody?: string;
+  }
 ) {
-  const status = STATUS_OF[opts.sendMode ?? "auto"];
+  const mode: SendMode = opts.sendMode ?? "manual";
+  const status = STATUS_OF[mode];
   assertActiveCsStore(m.storeIndex);
   if (opts.cardId) assertCardDecisionEvidence(m, await prisma.csCard.findUnique({ where: { id: opts.cardId } }));
   if (!m.editedResponse) assertGeneratedDecisionEvidence(m.caseDataJson);
   const body = normalizeBody(m.editedResponse || m.suggestedResponse || "");
   if (!body) throw new Error("No reply text to send");
+  if (opts.expectedBody !== undefined && normalizeBody(opts.expectedBody) !== body) throw new Error("The reply text changed while it was being approved — refresh the case and approve again");
   if (!opts.approvedBy.startsWith("owner")) throw new Error("Explicit owner send instruction required");
+  if (mode === "auto" && !opts.approvedBy.startsWith(HUB_APPROVAL)) throw new Error("Automatic sending is approved only in the command center, in the owner's own session");
   assertSendPolicy(body, m.orderTotal, opts.ownerRefundAuthorized);
   if (m.status === "RESOLVED") throw new Error("Case already closed in Amazon");
   // Never approve a reply written before the buyer's latest message.
@@ -45,29 +123,37 @@ export async function enqueueSendTask(
   if (newer.length) throw new Error("The buyer wrote again after this card was written — the hub is preparing a new card for the new message; decide on that one");
   if (m.responseSentAt) throw new Error(`Already sent ${m.responseSentAt.toISOString()}`);
   const idempotencyKey = `send:${m.id}:${sha(body)}`;
+  const payloadJson = sendPayload(m, body, mode, opts.attachments);
   const existing = await prisma.csTask.findUnique({ where: { idempotencyKey } });
-  // Approving the same text again renews the approval (it expires after
-  // SEND_APPROVAL_TTL_H) and puts back in the queue an attempt that ended
-  // before anything was sent. Any other state of that task is returned as is.
-  if (existing && (existing.status === "QUEUED" || existing.status === "MANUAL" || nothingSent(existing))) {
-    // Conditional on the row being exactly as read: if an executor claimed or
-    // completed it in between (possibly as UNKNOWN), the renewal must not
-    // put it back in the queue.
+  if (existing) {
+    // Approving the same text again renews the approval (it expires after
+    // SEND_APPROVAL_TTL_H), binds it to the card just approved and sets who
+    // sends. Not when an executor holds it, already sent it, or left an
+    // unknown result: saying "approved" there would promise a send that
+    // cannot happen.
+    if (existing.status === "SENT_VERIFIED") throw new Error("This exact reply was already sent");
+    if (existing.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
+    const renewable = ["QUEUED", "MANUAL", "CANCELLED"].includes(existing.status) || nothingSent(existing);
+    if (!renewable) throw new Error("The result of an earlier send of this text is unknown — check the thread in Seller Central first");
     const renewed = await prisma.csTask.updateMany({
-      where: { id: existing.id, status: existing.status, claimedAt: existing.claimedAt, resultJson: existing.resultJson },
-      data: { status, approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, error: null },
+      where: { id: existing.id, status: existing.status, updatedAt: existing.updatedAt },
+      data: { status, payloadJson, cardId: opts.cardId ?? existing.cardId, approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, completedAt: null, resultJson: null, error: null },
     });
     if (renewed.count !== 1) throw new Error(`Send task ${existing.id} changed while it was being approved; check its state and approve again`);
+    await prisma.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
     return prisma.csTask.findUniqueOrThrow({ where: { id: existing.id } });
   }
-  if (existing) return existing;
   // A new reply for the order waits while an earlier send is live or its
   // result is unknown. An attempt that provably sent nothing does not block.
   const prior=await prisma.csTask.findMany({where:{kind:"SEND",storeIndex:m.storeIndex,amazonOrderId:m.amazonOrderId,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
-  const unresolved=prior.find((t)=>!nothingSent(t));
-  if(unresolved)throw Error(`Prior send ${unresolved.id} is unresolved; verify the thread before any new attempt`);
-  // An earlier text the owner meant to paste himself is replaced by this one.
-  await prisma.csTask.updateMany({ where: { kind: "SEND", buyerMessageId: m.id, status: "MANUAL" }, data: { status: "CANCELLED", error: "Replaced by a newer approved reply" } });
+  const unresolved=prior.find((t)=>t.status==="CLAIMED"||t.status==="UNKNOWN"||(t.status!=="QUEUED"&&!nothingSent(t)));
+  if(unresolved)throw Error(`Prior send ${unresolved.id} is ${unresolved.status==="CLAIMED"?"being sent right now":"unresolved"}; verify the thread before any new attempt`);
+  // Earlier texts approved for this case (this message, or an earlier one of
+  // the same order) are replaced by this one.
+  await prisma.csTask.updateMany({
+    where: { kind: "SEND", status: { in: ["QUEUED", "MANUAL"] }, ...(m.amazonOrderId ? { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId } : { buyerMessageId: m.id }) },
+    data: { status: "CANCELLED", error: "Replaced by a newer approved reply" },
+  });
   const task = await prisma.csTask.create({
     data: {
       kind: "SEND",
@@ -76,13 +162,7 @@ export async function enqueueSendTask(
       amazonOrderId: m.amazonOrderId,
       buyerMessageId: m.id,
       cardId: opts.cardId ?? null,
-      payloadJson: JSON.stringify({
-        body,
-        attachments: opts.attachments || [],
-        buyerName: m.customerName,
-        instructionsRu:
-          "Открыть Seller Central ТОЛЬКО на VPS этого аккаунта → Buyer-Seller Messaging → найти заказ по номеру. Сверить номер заказа и имя покупателя; убедиться, что после последнего сообщения покупателя нашего ответа ещё нет. Вставить текст как есть, приложить файлы, Send, скриншот отправленного сообщения. Если результат неясен — НЕ отправлять повторно, только проверить переписку.",
-      }),
+      payloadJson,
       idempotencyKey,
       approvedBy: opts.approvedBy,
       approvedAt: new Date(),
@@ -92,38 +172,26 @@ export async function enqueueSendTask(
   return task;
 }
 
-/**
- * The executor's own record says no Send click happened: it gave up before
- * typing too often (BLOCKED), or stopped at or before the reply field
- * (FAILED with a phase up to "fill" — dry run, stop-before-send, text already
- * in the thread). Legacy FAILED rows carry no phase and stay "unresolved".
- */
-export function nothingSent(t: { status: string; resultJson: string | null }): boolean {
-  if (t.status === "BLOCKED") return true;
-  if (t.status !== "FAILED") return false;
-  try {
-    const r = JSON.parse(t.resultJson || "{}") as { phase?: string; sendClickedAt?: string | null };
-    return NOTHING_SENT_PHASES.includes(r.phase || "") && !r.sendClickedAt;
-  } catch {
-    return false;
-  }
-}
-
 /** Tried and refused before anything was typed: allowed this many times, then BLOCKED. */
 const MAX_NOT_ATTEMPTED = 6;
 const SAFE_PHASES = ["preflight", "focus", "locate", "precheck"];
 /** Phases up to the moment before the Send click: the text may have been typed, then cleared. */
 const NOTHING_SENT_PHASES = [...SAFE_PHASES, "compose", "fill", "presend", "permit"];
-const parseResult = (raw: string | null): Record<string, unknown> => {
-  try {
-    const v = raw ? JSON.parse(raw) : {};
-    return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-};
-const approvalFresh = (t: { kind: string; approvedAt: Date | null }, now = Date.now()) =>
-  t.kind !== "SEND" || Boolean(t.approvedAt && now - t.approvedAt.getTime() < SEND_APPROVAL_TTL_H * 3600_000);
+
+/**
+ * No Send click happened, on the record: the sender gave up before typing too
+ * often (BLOCKED), or stopped at or before the reply field (FAILED with a
+ * phase up to "presend") — and the hub had issued NO permit for that claim.
+ * Once a permit was out, only the sender's word says the click did not
+ * happen, so the attempt counts as unresolved until the thread or Amazon's
+ * mail settles it. Legacy FAILED rows carry no phase and stay unresolved too.
+ */
+export function nothingSent(t: { status: string; resultJson: string | null }): boolean {
+  if (t.status === "BLOCKED") return true;
+  if (t.status !== "FAILED") return false;
+  const r = parseResult(t.resultJson) as { phase?: string; sendClickedAt?: string | null; permitIssued?: unknown; permit?: unknown };
+  return NOTHING_SENT_PHASES.includes(r.phase || "") && !r.sendClickedAt && !r.permitIssued && !r.permit;
+}
 
 export async function listTasks(storeIndex: number, kind?: string, db = prisma) {
   if (kind === "INBOX_SCAN" || !(await sendTransportEnabled(db))) return [];
@@ -132,29 +200,50 @@ export async function listTasks(storeIndex: number, kind?: string, db = prisma) 
   // in the query, so expired tasks cannot crowd fresh ones out of the page.
   const cutoff = new Date(Date.now() - SEND_APPROVAL_TTL_H * 3600_000);
   const send = { kind: "SEND", approvedAt: { gte: cutoff } };
-  return db.csTask.findMany({
+  const rows = await db.csTask.findMany({
     where: { storeIndex, status: "QUEUED", ...(kind === "SEND" ? send : kind ? { kind } : { OR: [send, { kind: "LOOKUP" }] }) },
     orderBy: { createdAt: "asc" },
     take: 20,
   });
+  // Only replies the owner himself marked "send automatically".
+  return rows.filter((t) => t.kind !== "SEND" || isAutoSend(t));
 }
 
+/**
+ * The task still stands for what the owner approved: the case's reply text is
+ * the task's text, and the card it was approved on is still the latest card
+ * of the message and still APPROVED. A rebuilt card, a rework or an edit of
+ * the reply after the approval makes the task stale.
+ */
+async function assertTaskCurrent(t: Task, m: Msg, db: typeof prisma) {
+  if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== String(payloadOf(t).body)) throw new Error("the reply text of the case changed after the approval");
+  if (!t.cardId) throw new Error("the send task is not bound to an approved card");
+  const latest = await db.csCard.findFirst({ where: { buyerMessageId: t.buyerMessageId }, orderBy: { version: "desc" }, select: { id: true, status: true } });
+  if (!latest || latest.id !== t.cardId || latest.status !== "APPROVED") throw new Error("a newer card replaced the approved one");
+}
+
+const VPS_LABEL = /^[A-Za-z0-9._-]{1,40}$/;
+
 export async function claimTask(taskId: string, vps: string, db=prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
+  // The label is part of "<label>#<token>": it must not be able to carry a "#".
+  if (!VPS_LABEL.test(vps)) throw Error("vps must be a plain label (letters, digits, dot, dash, underscore)");
   const target=await db.csTask.findUniqueOrThrow({where:{id:taskId}});
   if(!(await sendTransportEnabled(db)))throw Error("Execution blocked: send transport is switched off; work retained, no automatic retry");
   if(!approvalFresh(target))throw Error(`Execution blocked: approval is older than ${SEND_APPROVAL_TTL_H} h; the owner must approve again`);
   if(target.kind==="INBOX_SCAN")throw Error("Legacy inbox scanning is permanently disabled");
   if (target.kind === "SEND") {
-    // The case may have been answered by hand since the approval: check the
-    // hub record and the mail history again before anyone touches the VPS.
+    if (!isAutoSend(target)) throw Error("Execution blocked: the owner did not approve this reply for automatic sending");
+    // The case may have been answered by hand since the approval, the buyer
+    // may have written again, the card may have been rebuilt: check before
+    // anyone touches the VPS.
     const m = await db.buyerMessage.findUnique({ where: { id: target.buyerMessageId } });
     try {
       if (!m) throw new Error("buyer message not found");
-      // Open, and still the buyer's latest word: a follow-up makes the approved text stale.
       await assertOpen(m);
+      await assertTaskCurrent(target, m, db);
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
-      await db.csTask.updateMany({ where: { id: taskId, status: "QUEUED" }, data: { status: "CANCELLED", error: `Not claimed: ${why}` } });
+      await db.csTask.updateMany({ where: { id: taskId, status: "QUEUED", updatedAt: target.updatedAt }, data: { status: "CANCELLED", error: `Not claimed: ${why}` } });
       throw new Error(`Execution blocked: case is no longer open (${why})`);
     }
   }
@@ -162,16 +251,16 @@ export async function claimTask(taskId: string, vps: string, db=prisma, assertOp
   // cannot complete or requeue this one.
   const claimToken = randomUUID();
   const res = await db.csTask.updateMany({
-    where: { id: taskId, kind: { not: "INBOX_SCAN" }, status: "QUEUED", storeIndex: { in: ACTIVE_CS_STORES } },
-    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date() },
+    where: { id: taskId, kind: { not: "INBOX_SCAN" }, status: "QUEUED", storeIndex: { in: ACTIVE_CS_STORES }, updatedAt: target.updatedAt },
+    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date(), resultJson: JSON.stringify({ notAttempted: (parseResult(target.resultJson).notAttempted as number | undefined) ?? 0 }) },
   });
-  if (res.count !== 1) throw new Error(`Task ${taskId} is not QUEUED (already claimed or finished)`);
+  if (res.count !== 1) throw new Error(`Task ${taskId} is not QUEUED (already claimed, changed or finished)`);
   return { ...(await db.csTask.findUnique({ where: { id: taskId } })), claimToken };
 }
 
 /** The permit issued for the CURRENT claim of the task, if any. */
 function permitOfClaim(task: { claimedBy: string | null; resultJson: string | null }): IssuedPermit | null {
-  const token = (task.claimedBy || "").split("#")[1];
+  const token = claimTokenOf(task.claimedBy);
   const permit = readPermit(task.resultJson);
   return permit && token && permit.claim === claimMark(token) ? permit : null;
 }
@@ -179,25 +268,34 @@ function permitOfClaim(task: { claimedBy: string | null; resultJson: string | nu
 /**
  * The last gate before the Send click. The executor calls it with the reply
  * already in the field and read back; the hub answers once per claim, and only
- * while the owner's switch is on, the approval is fresh, the order and the
- * text are the approved ones and the case is still open by mail. A refusal
- * means: clear the field, report FAILED.
+ * while the owner's switch is on, the reply is his explicit "send
+ * automatically", the approval is fresh, the order and the text are the
+ * approved ones, the approved card is still the latest and the case is still
+ * open with no newer buyer message. A refusal means: clear the field, report
+ * FAILED.
+ *
+ * The switch is read again after the permit is written: if the owner turned
+ * auto-send off in between, the permit is withdrawn and refused. A permit
+ * already handed out lives SEND_PERMIT_TTL_S — that is how long a Send can
+ * outlive the switch.
  */
 export async function issueSendPermit(taskId: string, claimToken: string, orderId: string, bodySha256: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
   const refuse = (why: string) => new Error(`Permit refused: ${why}`);
   const t = await db.csTask.findUnique({ where: { id: taskId } });
   if (!t || t.kind !== "SEND") throw refuse("no such send task");
   if (!(await sendTransportEnabled(db))) throw refuse("auto-send is switched off");
-  if (t.status !== "CLAIMED" || !claimToken || !(t.claimedBy || "").endsWith(`#${claimToken}`)) throw refuse("this is not the current claim of the task");
+  if (t.status !== "CLAIMED" || !claimToken || claimTokenOf(t.claimedBy) !== claimToken) throw refuse("this is not the current claim of the task");
+  if (!isAutoSend(t)) throw refuse("the owner did not approve this reply for automatic sending");
   if (!approvalFresh(t)) throw refuse(`the approval is older than ${SEND_APPROVAL_TTL_H} h`);
   if (!t.claimedAt || Date.now() - t.claimedAt.getTime() > SEND_CLAIM_MAX_MIN * 60_000) throw refuse(`the claim is older than ${SEND_CLAIM_MAX_MIN} min`);
   if (!t.amazonOrderId || t.amazonOrderId !== orderId) throw refuse("the order is not the approved one");
-  if (bodyHash(String(JSON.parse(t.payloadJson).body)) !== bodySha256) throw refuse("the text is not the approved one");
+  if (bodyHash(String(payloadOf(t).body)) !== bodySha256) throw refuse("the text is not the approved one");
   if (permitOfClaim(t)) throw refuse("a permit was already issued for this claim");
   const m = await db.buyerMessage.findUnique({ where: { id: t.buyerMessageId } });
   try {
     if (!m) throw new Error("buyer message not found");
     await assertOpen(m);
+    await assertTaskCurrent(t, m, db);
   } catch (e) {
     throw refuse(`the case is no longer open (${e instanceof Error ? e.message : String(e)})`);
   }
@@ -212,40 +310,54 @@ export async function issueSendPermit(taskId: string, claimToken: string, orderI
   };
   // Conditional on the row being exactly as read: one permit per claim even
   // when two requests race, and none after the claim was completed.
+  const prior = parseResult(t.resultJson);
   const saved = await db.csTask.updateMany({
-    where: { id: taskId, status: "CLAIMED", claimedBy: t.claimedBy, resultJson: t.resultJson },
-    data: { resultJson: JSON.stringify({ ...parseResult(t.resultJson), permit }) },
+    where: { id: taskId, status: "CLAIMED", claimedBy: t.claimedBy, updatedAt: t.updatedAt },
+    data: { resultJson: JSON.stringify({ ...prior, permit }) },
   });
   if (saved.count !== 1) throw refuse("the task changed while the permit was being issued");
+  if (!(await sendTransportEnabled(db))) {
+    // Switched off between the first check and the write: take the permit back.
+    await db.csTask.updateMany({ where: { id: taskId, status: "CLAIMED", claimedBy: t.claimedBy }, data: { resultJson: JSON.stringify({ ...prior, permitWithdrawn: permit }) } });
+    throw refuse("auto-send was switched off");
+  }
   return { permit: permit.id, issuedAt: permit.issuedAt, expiresAt: permit.expiresAt, ttlSeconds: SEND_PERMIT_TTL_S };
 }
 
 /**
  * The owner changes who sends an already approved reply. To "auto": from
- * MANUAL, or from an attempt that provably sent nothing — a fresh approval of
- * the same text. To "manual": from the queue, or from such an attempt. A task
- * an executor holds right now, or one whose result is unknown, is not touched.
+ * MANUAL, from a queued reply whose approval ran out, or from an attempt that
+ * provably sent nothing — each time a fresh approval of the same text, made
+ * in his session. To "manual": from the queue, or from such an attempt. A
+ * task an executor holds right now, or one whose result is unknown, is not
+ * touched.
  */
 export async function setSendMode(taskId: string, mode: SendMode, actor: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
   const t = await db.csTask.findUnique({ where: { id: taskId } });
   if (!t || t.kind !== "SEND") throw new Error("Send task not found");
-  if (t.status === STATUS_OF[mode]) return t;
   if (t.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
   if (t.status === "UNKNOWN") throw new Error("The result of the last send attempt is unknown — check the thread in Seller Central first");
-  const from = mode === "auto" ? "MANUAL" : "QUEUED";
-  if (t.status !== from && !nothingSent(t)) throw new Error(`This reply is ${t.status.toLowerCase()} — nothing to change`);
+  const current = sendModeOf(t);
+  const waiting = t.status === "QUEUED" || t.status === "MANUAL";
+  if (waiting && current === mode && !(mode === "auto" && approvalExpired(t))) return t;
+  if (!waiting && !nothingSent(t)) throw new Error(`This reply is ${t.status.toLowerCase()} — nothing to change`);
+  const m = await db.buyerMessage.findUnique({ where: { id: t.buyerMessageId } });
+  if (!m) throw new Error("Buyer message not found");
   if (mode === "auto") {
     if (!(await sendTransportEnabled(db))) throw new Error("Auto-send is switched off — turn it on first");
-    const m = await db.buyerMessage.findUnique({ where: { id: t.buyerMessageId } });
-    if (!m) throw new Error("Buyer message not found");
+    if (!actor.startsWith("hub:")) throw new Error("Automatic sending is approved only in the command center, in the owner's own session");
     await assertOpen(m);
   }
   const changed = await db.csTask.updateMany({
-    where: { id: taskId, status: t.status, claimedAt: t.claimedAt, resultJson: t.resultJson },
+    where: { id: taskId, status: t.status, updatedAt: t.updatedAt },
     data: {
       status: STATUS_OF[mode],
+      // Same text, one newline style, and the owner's choice written into the task.
+      payloadJson: sendPayload(m, normalizeBody(String(payloadOf(t).body)), mode, (payloadOf(t).attachments as string[] | undefined) ?? []),
       claimedBy: null,
       claimedAt: null,
+      completedAt: null,
+      resultJson: null,
       error: null,
       // Sending automatically is a fresh instruction of the owner for the same text.
       ...(mode === "auto" ? { approvedBy: `owner via ${actor}`, approvedAt: new Date() } : {}),
@@ -254,6 +366,31 @@ export async function setSendMode(taskId: string, mode: SendMode, actor: string,
   if (changed.count !== 1) throw new Error("The send task changed meanwhile — refresh and try again");
   await db.buyerMessage.updateMany({ where: { id: t.buyerMessageId, caseStage: { in: ["QUEUED_SEND", "SEND_BLOCKED"] } }, data: { caseStage: "QUEUED_SEND" } });
   return db.csTask.findUniqueOrThrow({ where: { id: taskId } });
+}
+
+/**
+ * A claim nobody reported on. Without a permit the hub knows no Send was
+ * authorised: the attempt ends as "nothing sent" and the owner may hand the
+ * reply over again. With a permit out, the click may have happened: the
+ * result is UNKNOWN and never retried. Run by the reconcile cron.
+ */
+export async function releaseAbandonedClaims(now = new Date(), db = prisma): Promise<{ released: string[]; unknown: string[] }> {
+  const cutoff = new Date(now.getTime() - (SEND_CLAIM_MAX_MIN + 15) * 60_000);
+  const rows = await db.csTask.findMany({ where: { kind: "SEND", status: "CLAIMED", claimedAt: { lt: cutoff } }, take: 20 });
+  const out = { released: [] as string[], unknown: [] as string[] };
+  for (const t of rows) {
+    const permit = permitOfClaim(t);
+    const res = await db.csTask.updateMany({
+      where: { id: t.id, status: "CLAIMED", updatedAt: t.updatedAt },
+      data: permit
+        ? { status: "UNKNOWN", resultJson: JSON.stringify({ phase: "send", abandoned: true, permitIssued: permit }), error: "The sender got a permit to press Send and never reported back — check the thread in Seller Central" }
+        : { status: "FAILED", resultJson: JSON.stringify({ phase: "preflight", abandoned: true }), error: "The sender took this reply and never reported back; no permit to press Send was issued, so nothing was sent" },
+    });
+    if (res.count !== 1) continue;
+    await db.buyerMessage.updateMany({ where: { id: t.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
+    (permit ? out.unknown : out.released).push(t.id);
+  }
+  return out;
 }
 
 export async function completeTask(
@@ -267,9 +404,12 @@ export async function completeTask(
   if(task.kind==="SEND"&&task.status==="SENT_VERIFIED")return {ok:true,stage:"sent_verified",alreadyRecorded:true};
   if (task.status !== "CLAIMED") throw new Error(`Task ${taskId} is ${task.status}, expected CLAIMED`);
   // Claims carry a token (claimTask). A report must name the claim it belongs to.
-  if ((task.claimedBy || "").includes("#") && !(opts.claimToken && task.claimedBy!.endsWith(`#${opts.claimToken}`)))
+  if ((task.claimedBy || "").includes("#") && !(opts.claimToken && claimTokenOf(task.claimedBy) === opts.claimToken))
     throw new Error("Completion refused: claim token does not match the current claim of this task");
-  const mine = { id: taskId, status: "CLAIMED", claimedBy: task.claimedBy };
+  // The row exactly as read: a permit issued or anything else written in
+  // between makes the report fail, so it is read again and judged again.
+  const mine = { id: taskId, status: "CLAIMED", claimedBy: task.claimedBy, updatedAt: task.updatedAt };
+  const RACED = "The task changed while the report was being recorded; nothing was written — read it and report again";
   assertActiveCsStore(task.storeIndex);
   const now = new Date();
   if (task.kind === "INBOX_SCAN") throw new Error("Chrome inbox scanning permanently disabled; await verified screen evidence");
@@ -296,7 +436,7 @@ export async function completeTask(
         error: opts.error ?? null,
       },
     });
-    if (changed.count !== 1) throw new Error("Completion already recorded; no duplicate action");
+    if (changed.count !== 1) throw new Error(RACED);
     if (blocked) await db.buyerMessage.updateMany({ where: { id: task.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
     return { ok: true, stage: blocked ? "blocked" : "requeued", notAttempted: count };
   }
@@ -306,7 +446,7 @@ export async function completeTask(
       // The hub's own record of the permit stays with the executor's report.
       const permitIssued=permitOfClaim(task);
       const changed=await tx.csTask.updateMany({where:mine,data:{status:outcome==="DONE"?"SENT_VERIFIED":outcome,completedAt:outcome==="DONE"?now:null,resultJson:JSON.stringify({...(opts.result||{}),...(permitIssued?{permitIssued}:{})}),error:opts.error??null}});
-      if(changed.count!==1)throw Error("Completion already recorded; no duplicate action");
+      if(changed.count!==1)throw Error(RACED);
       const m=await tx.buyerMessage.findUnique({where:{id:task.buyerMessageId}});
       if(m){
         if(outcome==="DONE"){
@@ -322,7 +462,7 @@ export async function completeTask(
     });
   }
   const lookupDone=await db.csTask.updateMany({where:mine,data:{status:outcome,completedAt:now,resultJson:JSON.stringify(opts.result||{}),error:opts.error??null}});
-  if(lookupDone.count!==1)throw new Error("Completion already recorded; no duplicate action");
+  if(lookupDone.count!==1)throw new Error(RACED);
   const m=await db.buyerMessage.findUnique({where:{id:task.buyerMessageId}});
   if(!m)return {ok:true};
 

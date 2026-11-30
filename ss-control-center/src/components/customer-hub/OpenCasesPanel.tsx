@@ -26,6 +26,9 @@ export interface OpenCaseItem {
   cardStatus: null | "PENDING" | "PUBLISHED" | "APPROVED" | "WRONG" | "REWORK" | string;
   cardId: string | null;
   sendTaskStatus: null | "QUEUED" | "CLAIMED" | string;
+  /** Who sends the approved reply. Absent on an older server. */
+  sendMode?: "auto" | "manual" | null;
+  sendApprovalExpired?: boolean;
   telegramLink: string | null;
 }
 
@@ -58,6 +61,8 @@ interface OpenCasesResponse {
     reason: string | null;
   };
   notIngested: NotIngestedItem[];
+  /** Replies the VPS agent reported as sent that Amazon's mail has not confirmed. */
+  unconfirmedSends?: Array<{ messageId: string; order: string | null; buyer: string | null; sentAt: string }>;
   errors: Array<{ account: string; error: string }>;
   messages: OpenCaseItem[];
   total: number | null;
@@ -148,6 +153,8 @@ function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; 
     case "CLAIMED":
       return stuck ? { label: "Auto-send stuck on the VPS", className: TONE.bad } : { label: "Sending now", className: TONE.ok };
     case "QUEUED":
+      if (item.sendMode === "manual") return { label: "Approved · you send it", className: TONE.plain };
+      if (item.sendApprovalExpired) return { label: "Approval expired · approve again", className: TONE.act };
       if (!autoSendOn) return { label: "Approved · auto-send is off", className: TONE.act };
       return stuck ? { label: "Auto-send waiting too long", className: TONE.bad } : { label: "Queued for auto-send", className: TONE.ok };
     case "MANUAL":
@@ -612,6 +619,24 @@ export default function OpenCasesPanel({
               <strong>{err.account}:</strong> {err.error}
             </p>
           ))}
+        </div>
+      )}
+
+      {data?.unconfirmedSends && data.unconfirmedSends.length > 0 && (
+        <div role="alert" className="mx-4 mt-3 rounded-md border border-danger/30 bg-danger-tint px-4 py-3 text-destructive">
+          <div className="text-xs font-semibold">
+            Not confirmed by Amazon — {data.unconfirmedSends.length} {data.unconfirmedSends.length === 1 ? "reply" : "replies"} the VPS agent reported as sent
+          </div>
+          <ul className="mt-1.5 space-y-1 text-xs">
+            {data.unconfirmedSends.map((u) => (
+              <li key={u.messageId}>
+                <button type="button" onClick={() => (onOpenCase ? onOpenCase(u.messageId) : openCaseInUrl(u.messageId))} className="text-left underline decoration-destructive/40 underline-offset-2 hover:decoration-destructive">
+                  {u.buyer || "Buyer"} · {u.order || "no order ID"} · reported sent {formatEt(u.sentAt)}
+                </button>{" "}
+                — no confirmation email yet; check the thread in Seller Central.
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 

@@ -1,40 +1,56 @@
 /**
  * Auto-send (owner, 2026-11-29): his switch, his choice per reply of who
- * sends it, and the one-time permit the VPS sender needs before the Send click.
+ * sends it, and the one-time permit the VPS sender needs before the Send
+ * click. The second half pins the findings of the independent review of the
+ * same day: nothing becomes automatic by default, a permit is one per claim
+ * and short, a report is judged against the row as it is NOW, and a reply
+ * written before the buyer's latest message never goes out.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 import { prisma } from "@/lib/prisma";
 import {
   SEND_EXECUTOR_SEEN_KEY,
+  SEND_PERMIT_TTL_S,
   SEND_TRANSPORT_KEY,
   SEND_TRANSPORT_LOG_KEY,
   SEND_TRANSPORT_MODE,
   autoSendState,
   bodyHash,
   claimMark,
+  claimTokenOf,
   noteExecutorSeen,
   readPermit,
   setSendTransport,
   verifySentEvidence,
 } from "../send-verification";
-import { claimTask, completeTask, issueSendPermit, listTasks, nothingSent, normalizeBody, sendModeOf, setSendMode } from "../cs-tasks";
-import { newerBuyerMessages } from "../case-queue";
+import { buyerWords, claimTask, completeTask, isAutoSend, issueSendPermit, listTasks, nothingSent, normalizeBody, releaseAbandonedClaims, sendModeOf, setSendMode } from "../cs-tasks";
+import { arrivalKey, compareArrival, newerBuyerMessageInMail, newerBuyerMessages, type CaseMessage, type QueueSources } from "../case-queue";
 
 const ORDER = "114-9973587-4401856";
 const BODY = "Hello,\n\nThank you for your message.\n\nBest regards,\nSalutem Solutions";
+const HUB = "owner via hub:owner";
 
-/** An in-memory stand-in for the two tables these rules touch. */
-function fakeDb(task: Record<string, unknown> | null, settings: Record<string, string> = {}) {
+type Row = Record<string, unknown>;
+
+/** An in-memory stand-in for the tables these rules touch. Every write moves `updatedAt`, as Prisma does. */
+function fakeDb(task: Row | null, settings: Record<string, string> = {}, opts: { message?: Row; card?: Row | null; beforeTaskWrite?: () => void } = {}) {
   const row = task;
-  const matches = (where: Record<string, unknown>) =>
+  const message: Row = { id: "m1", storeIndex: 1, customerName: "Jason", customerMessage: "Where is my order? View Message", receivedAt: new Date("2026-11-25T17:21:49Z"), createdAt: new Date("2026-11-25T17:30:53Z"), editedResponse: null, suggestedResponse: BODY, ...opts.message };
+  const card = opts.card === undefined ? { id: "c1", status: "APPROVED" } : opts.card;
+  const same = (have: unknown, want: unknown) => (have instanceof Date || want instanceof Date ? (have as Date | null)?.getTime?.() === (want as Date | null)?.getTime?.() : have === want);
+  const matches = (where: Row) =>
     Boolean(row) &&
     Object.entries(where).every(([k, v]) => {
       const have = row![k];
-      if (v && typeof v === "object" && !(v instanceof Date) && "in" in (v as object)) return ((v as { in: unknown[] }).in || []).includes(have);
-      if (v && typeof v === "object" && !(v instanceof Date) && "not" in (v as object)) return have !== (v as { not: unknown }).not;
-      if (v instanceof Date || have instanceof Date) return (have as Date | null)?.getTime?.() === (v as Date | null)?.getTime?.();
-      return have === v;
+      if (v && typeof v === "object" && !(v instanceof Date)) {
+        const c = v as { in?: unknown[]; not?: unknown; lt?: Date; gte?: Date };
+        if (c.in) return c.in.includes(have);
+        if ("not" in c) return have !== c.not;
+        if (c.lt) return (have as Date) < c.lt;
+        if (c.gte) return (have as Date) >= c.gte;
+      }
+      return same(have, v);
     });
   const db = {
     setting: {
@@ -45,44 +61,53 @@ function fakeDb(task: Record<string, unknown> | null, settings: Record<string, s
       },
     },
     csTask: {
-      findUnique: async () => row,
+      // A snapshot, like a real read: later writes do not change what was read.
+      findUnique: async () => (row ? { ...row } : null),
       findUniqueOrThrow: async () => {
         if (!row) throw new Error("not found");
-        return row;
+        return { ...row };
       },
-      findMany: async ({ where }: { where: Record<string, unknown> }) => (row && row.status === where.status ? [row] : []),
-      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+      findMany: async ({ where }: { where: Row }) => (matches(Object.fromEntries(Object.entries(where).filter(([k]) => ["status", "kind", "claimedAt", "approvedAt"].includes(k)))) ? [{ ...row! }] : []),
+      updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+        opts.beforeTaskWrite?.();
         if (!matches(where)) return { count: 0 };
-        Object.assign(row!, data);
+        Object.assign(row!, data, { updatedAt: new Date((row!.updatedAt as Date).getTime() + 1) });
         return { count: 1 };
       },
     },
-    buyerMessage: { findUnique: async () => ({ id: "m1", storeIndex: 1 }), updateMany: async () => ({ count: 1 }), update: async () => ({}), upsert: async () => ({}) },
+    csCard: { findFirst: async () => card, update: async () => ({}) },
+    buyerMessage: { findUnique: async () => message, updateMany: async () => ({ count: 1 }), update: async () => ({}), upsert: async () => ({}) },
     $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
   };
   return { db: db as unknown as typeof prisma, settings };
 }
 
-const claimed = (over: Record<string, unknown> = {}) => ({
+const payload = (over: Row = {}) => JSON.stringify({ body: BODY, attachments: [], sendMode: "auto", ...over });
+const claimed = (over: Row = {}): Row => ({
   id: "t1",
   kind: "SEND",
   status: "CLAIMED",
   storeIndex: 1,
   amazonOrderId: ORDER,
   buyerMessageId: "m1",
-  cardId: null,
-  payloadJson: JSON.stringify({ body: BODY }),
+  cardId: "c1",
+  payloadJson: payload(),
   approvedAt: new Date(Date.now() - 60_000),
-  approvedBy: "owner via hub:test",
+  approvedBy: HUB,
   claimedAt: new Date(Date.now() - 30_000),
   claimedBy: "salutem-vps#tok-1",
   completedAt: null,
   resultJson: null as string | null,
   error: null,
+  updatedAt: new Date(Date.now() - 30_000),
   ...over,
 });
+const queued = (over: Row = {}) => claimed({ status: "QUEUED", claimedBy: null, claimedAt: null, ...over });
 const ON = { [SEND_TRANSPORT_KEY]: SEND_TRANSPORT_MODE };
 const open = async () => undefined;
+const HASH = bodyHash(BODY);
+
+// ── The switch and the sender's check-in ─────────────────────────────
 
 test("the switch: on only with the sender's exact name; every change is logged with who made it", async () => {
   const { db, settings } = fakeDb(null);
@@ -112,55 +137,131 @@ test("the sender is shown on duty only when it checked in recently and is set to
   assert.equal(settings[SEND_EXECUTOR_SEEN_KEY], before);
 });
 
-test("a reply the owner sends himself is never offered to the sender", async () => {
-  const manual = claimed({ status: "MANUAL", claimedBy: null, claimedAt: null });
-  assert.equal(sendModeOf(manual), "manual");
-  assert.deepEqual(await listTasks(1, "SEND", fakeDb(manual, { ...ON }).db), []);
-  const queued = claimed({ status: "QUEUED", claimedBy: null, claimedAt: null });
-  assert.equal(sendModeOf(queued), "auto");
-  assert.equal((await listTasks(1, "SEND", fakeDb(queued, { ...ON }).db)).length, 1);
-  assert.deepEqual(await listTasks(1, "SEND", fakeDb(queued).db), [], "switch off: nothing is listed");
+// ── Who sends ────────────────────────────────────────────────────────
+
+test("only a reply the owner marked 'send automatically' in his own session is ever offered to the sender", async () => {
+  const offered = async (t: Row, s: Record<string, string> = { ...ON }) => (await listTasks(1, "SEND", fakeDb(t, s).db)).length;
+  assert.equal(await offered(queued()), 1);
+  assert.equal(await offered(queued(), {}), 0, "switch off: nothing is listed");
+  assert.equal(await offered(queued({ status: "MANUAL" })), 0, "he sends it himself");
+  // Approved before auto-send existed: QUEUED, but no choice was ever made.
+  const legacy = queued({ payloadJson: JSON.stringify({ body: BODY }) });
+  assert.equal(await offered(legacy), 0);
+  assert.equal(sendModeOf(legacy as never), "manual");
+  assert.equal(isAutoSend(legacy as never), false);
+  // Marked automatic, but approved through an agent, not in the command center.
+  assert.equal(await offered(queued({ approvedBy: "owner via jackie; tg:1625" })), 0);
+  // An approval older than 24 hours.
+  assert.equal(await offered(queued({ approvedAt: new Date(Date.now() - 25 * 3600_000) })), 0);
 });
+
+test("a reply that is not an explicit automatic send cannot be claimed or permitted either", async () => {
+  const legacy = queued({ payloadJson: JSON.stringify({ body: BODY }) });
+  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(legacy, { ...ON }).db, open), /did not approve this reply for automatic sending/);
+  assert.equal(legacy.status, "QUEUED", "refused, not cancelled: it is still his to send");
+  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(queued({ status: "MANUAL" }), { ...ON }).db, open), /automatic sending|not QUEUED/);
+  const held = claimed({ payloadJson: JSON.stringify({ body: BODY }) });
+  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, HASH, fakeDb(held, { ...ON }).db, open), /did not approve this reply for automatic sending/);
+});
+
+// ── The claim ────────────────────────────────────────────────────────
+
+test("a claim carries one token; the label cannot smuggle a second one", async () => {
+  const row = queued();
+  const got = await claimTask("t1", "salutem-vps", fakeDb(row, { ...ON }).db, open);
+  assert.equal(row.status, "CLAIMED");
+  assert.equal(claimTokenOf(row.claimedBy as string), got.claimToken);
+  await assert.rejects(() => claimTask("t1", "vps#forged", fakeDb(queued(), { ...ON }).db, open), /plain label/);
+  assert.equal(claimTokenOf("a#b#real"), "real", "the token is what follows the LAST #");
+  assert.equal(claimTokenOf("legacy-no-token"), "");
+});
+
+test("the sender cannot take a reply once the buyer wrote again, the card was rebuilt or the text changed: the task is cancelled", async () => {
+  const again = async () => { throw new Error("Blocked: the buyer wrote again"); };
+  const a = queued();
+  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(a, { ...ON }).db, again), /no longer open \(Blocked: the buyer wrote again\)/);
+  assert.equal(a.status, "CANCELLED");
+  const b = queued();
+  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(b, { ...ON }, { card: { id: "c2", status: "PENDING" } }).db, open), /newer card replaced/);
+  assert.equal(b.status, "CANCELLED");
+  const c = queued();
+  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(c, { ...ON }, { message: { editedResponse: "Another text" } }).db, open), /text of the case changed/);
+  assert.equal(c.status, "CANCELLED");
+  const d = queued();
+  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(d, { ...ON }, { card: { id: "c1", status: "SUPERSEDED" } }).db, open), /newer card replaced/);
+});
+
+test("a claim made on a stale read does not go through", async () => {
+  const row = queued();
+  // Between the sender's read and its write the owner took the reply back and handed it over again.
+  const { db } = fakeDb(row, { ...ON }, { beforeTaskWrite: () => { row.updatedAt = new Date((row.updatedAt as Date).getTime() + 5); } });
+  await assert.rejects(() => claimTask("t1", "salutem-vps", db, open), /not QUEUED \(already claimed, changed or finished\)/);
+  assert.equal(row.status, "QUEUED");
+});
+
+// ── The permit ───────────────────────────────────────────────────────
 
 test("permit: once per claim, only for the approved order and text, only while the switch is on", async () => {
-  const hash = bodyHash(BODY);
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, hash, fakeDb(claimed()).db, open), /switched off/);
-  await assert.rejects(() => issueSendPermit("t1", "other", ORDER, hash, fakeDb(claimed(), { ...ON }).db, open), /not the current claim/);
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", "111-1111111-1111111", hash, fakeDb(claimed(), { ...ON }).db, open), /order/);
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, bodyHash(BODY + " "), fakeDb(claimed(), { ...ON }).db, open), /text/);
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, hash, fakeDb(claimed({ approvedAt: new Date(Date.now() - 25 * 3600_000) }), { ...ON }).db, open), /approval/);
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, hash, fakeDb(claimed({ claimedAt: new Date(Date.now() - 31 * 60_000) }), { ...ON }).db, open), /claim is older/);
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, hash, fakeDb(claimed({ status: "QUEUED" }), { ...ON }).db, open), /not the current claim/);
-  await assert.rejects(
-    () => issueSendPermit("t1", "tok-1", ORDER, hash, fakeDb(claimed(), { ...ON }).db, async () => { throw new Error("answered by mail"); }),
-    /no longer open \(answered by mail\)/,
-  );
+  const refused = (t: Row, re: RegExp, s: Record<string, string> = { ...ON }, args: [string, string, string] = ["tok-1", ORDER, HASH], o: Parameters<typeof fakeDb>[2] = {}, gate = open) =>
+    assert.rejects(() => issueSendPermit("t1", ...args, fakeDb(t, s, o).db, gate), re);
+  await refused(claimed(), /switched off/, {});
+  await refused(claimed(), /not the current claim/, { ...ON }, ["other", ORDER, HASH]);
+  await refused(claimed(), /order/, { ...ON }, ["tok-1", "111-1111111-1111111", HASH]);
+  await refused(claimed(), /text/, { ...ON }, ["tok-1", ORDER, bodyHash(BODY + " ")]);
+  await refused(claimed({ approvedAt: new Date(Date.now() - 25 * 3600_000) }), /approval/);
+  await refused(claimed({ claimedAt: new Date(Date.now() - 31 * 60_000) }), /claim is older/);
+  await refused(queued(), /not the current claim/);
+  await refused(claimed(), /no longer open \(answered by mail\)/, { ...ON }, ["tok-1", ORDER, HASH], {}, async () => { throw new Error("answered by mail"); });
+  await refused(claimed(), /newer card replaced/, { ...ON }, ["tok-1", ORDER, HASH], { card: { id: "c9", status: "PUBLISHED" } });
+  await refused(claimed(), /text of the case changed/, { ...ON }, ["tok-1", ORDER, HASH], { message: { suggestedResponse: "Rewritten" } });
 
   const row = claimed();
   const { db } = fakeDb(row, { ...ON });
-  const granted = await issueSendPermit("t1", "tok-1", ORDER, hash, db, open);
-  assert.ok(granted.permit && Date.parse(granted.expiresAt) > Date.now());
-  assert.equal(readPermit(row.resultJson)?.claim, claimMark("tok-1"));
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, hash, db, open), /already issued/);
+  const granted = await issueSendPermit("t1", "tok-1", ORDER, HASH, db, open);
+  assert.equal(Date.parse(granted.expiresAt) - Date.parse(granted.issuedAt), SEND_PERMIT_TTL_S * 1000);
+  assert.ok(SEND_PERMIT_TTL_S <= 30, "short: this is how long a Send can outlive the switch");
+  assert.equal(readPermit(row.resultJson as string)?.claim, claimMark("tok-1"));
+  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, HASH, db, open), /already issued/);
 });
 
-test("turning the switch off after the claim refuses the permit — the emergency stop", async () => {
-  const { db, settings } = fakeDb(claimed(), { ...ON });
-  settings[SEND_TRANSPORT_KEY] = "off";
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, bodyHash(BODY), db, open), /switched off/);
+test("the switch is the stop: off before the permit refuses it, off while it is being written withdraws it", async () => {
+  const a = fakeDb(claimed(), { ...ON });
+  a.settings[SEND_TRANSPORT_KEY] = "off";
+  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, HASH, a.db, open), /switched off/);
+
+  const row = claimed();
+  const b = fakeDb(row, { ...ON }, { beforeTaskWrite: () => { b.settings[SEND_TRANSPORT_KEY] = "off"; } });
+  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, HASH, b.db, open), /was switched off/);
+  assert.equal(readPermit(row.resultJson as string), null, "no usable permit is left on the task");
 });
 
-test("a send is recorded only with the permit of this claim and a click inside the permit's life", async () => {
+test("two permit requests of one claim: the second finds the row changed", async () => {
+  const row = claimed();
+  let raced = false;
+  const { db } = fakeDb(row, { ...ON }, { beforeTaskWrite: () => { if (!raced) { raced = true; row.updatedAt = new Date((row.updatedAt as Date).getTime() + 9); } } });
+  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, HASH, db, open), /changed while the permit was being issued/);
+  assert.equal(readPermit(row.resultJson as string), null);
+});
+
+// ── The report ───────────────────────────────────────────────────────
+
+async function permitted() {
   const row = claimed();
   const { db } = fakeDb(row, { ...ON });
-  const granted = await issueSendPermit("t1", "tok-1", ORDER, bodyHash(BODY), db, open);
-  const now = new Date();
+  const granted = await issueSendPermit("t1", "tok-1", ORDER, HASH, db, open);
+  const issued = Date.parse(granted.issuedAt);
   const proof = {
-    source: "seller_central_screen", method: "uia_read", storeIndex: 1, orderId: ORDER, bodySha256: bodyHash(BODY),
-    sentAt: new Date(now.getTime() - 2000).toISOString(), observedAt: new Date(now.getTime() - 500).toISOString(),
+    source: "seller_central_screen", method: "uia_read", storeIndex: 1, orderId: ORDER, bodySha256: HASH,
+    // Hub-clock times: the permit's issuedAt plus what the sender measured since.
+    sentAt: new Date(issued + 1500).toISOString(), observedAt: new Date(issued + 9000).toISOString(),
     sellerMessageVisible: true, followsBuyerMessage: true, afterReload: true, processingResponse: false, evidenceRef: "uia-thread.json", permit: granted.permit,
   };
-  const check = (over: Record<string, unknown>, t: Record<string, unknown> = row) => () => verifySentEvidence(t as never, { sentVerification: { ...proof, ...over } }, now);
+  return { row, db, granted, issued, proof, now: new Date(issued + 10_000) };
+}
+
+test("a send is recorded only with the permit of this claim and a click inside the permit's life", async () => {
+  const { row, granted, issued, proof, now } = await permitted();
+  const check = (over: Row, t: Row = row, at = now) => () => verifySentEvidence(t as never, { sentVerification: { ...proof, ...over } }, at);
   assert.doesNotThrow(check({}));
   assert.throws(check({ permit: "forged" }));
   assert.throws(check({ permit: undefined }));
@@ -168,49 +269,83 @@ test("a send is recorded only with the permit of this claim and a click inside t
   assert.throws(check({ afterReload: false }));
   assert.throws(check({ processingResponse: true }));
   assert.throws(check({ method: "clipboard_read" }));
+  assert.throws(check({ method: "screen_read" }));
   assert.throws(check({ bodySha256: bodyHash("other text") }));
-  assert.throws(check({ sentAt: new Date(Date.parse(granted.expiresAt) + 5 * 60_000).toISOString(), observedAt: new Date(Date.parse(granted.expiresAt) + 6 * 60_000).toISOString() }), "a click after the permit expired");
-  assert.throws(check({ sentAt: new Date(Date.parse(granted.issuedAt) - 5 * 60_000).toISOString() }), "a click before the permit was issued");
-  assert.throws(check({ observedAt: new Date(now.getTime() - 10_000).toISOString() }), "observed before the click");
+  assert.throws(check({ evidenceRef: " " }));
+  // The window is the permit's own, with no minute of grace on either side.
+  assert.throws(check({ sentAt: new Date(issued - 1000).toISOString() }), "a click one second before the permit existed");
+  assert.throws(check({ sentAt: new Date(Date.parse(granted.expiresAt) + 5000).toISOString(), observedAt: new Date(Date.parse(granted.expiresAt) + 9000).toISOString() }, row, new Date(Date.parse(granted.expiresAt) + 20_000)), "a click after the permit expired");
+  assert.throws(check({ observedAt: new Date(issued + 1000).toISOString() }), "observed before the click");
+  assert.throws(check({ observedAt: new Date(now.getTime() + 30_000).toISOString() }), "an observation from the future");
   // The same permit under another claim of the task proves nothing.
   assert.throws(check({}, { ...row, claimedBy: "salutem-vps#tok-2" }));
   assert.throws(check({}, { ...row, resultJson: null }));
 });
 
-test("after a permit the sender cannot say 'nothing was attempted'; a failure keeps the hub's permit record", async () => {
-  const row = claimed();
-  const { db } = fakeDb(row, { ...ON });
-  await issueSendPermit("t1", "tok-1", ORDER, bodyHash(BODY), db, open);
+test("after a permit the sender cannot say 'nothing was attempted', and its 'failed, not clicked' stays unresolved", async () => {
+  const { row, db } = await permitted();
   await assert.rejects(() => completeTask("t1", "NOT_ATTEMPTED", { result: { phase: "precheck" }, claimToken: "tok-1" }, db), /permit was issued/);
   await completeTask("t1", "FAILED", { result: { phase: "presend", sendClickedAt: null }, error: "Send control lost its place", claimToken: "tok-1" }, db);
   assert.equal(row.status, "FAILED");
-  const saved = JSON.parse(row.resultJson!);
-  assert.equal(saved.permitIssued.claim, claimMark("tok-1"));
-  assert.equal(nothingSent(row), true, "typed and cleared, never clicked");
+  assert.equal(JSON.parse(row.resultJson as string).permitIssued.claim, claimMark("tok-1"));
+  assert.equal(nothingSent(row as never), false, "a permit was out: only the sender's word says the click did not happen");
 });
 
-test("nothing-sent is decided by the executor's own record of the click", () => {
-  const failed = (result: Record<string, unknown>) => ({ status: "FAILED", resultJson: JSON.stringify(result) });
+test("a report is judged against the task as it is now: a permit issued meanwhile makes 'nothing attempted' fail", async () => {
+  const row = claimed();
+  // The report was prepared on a read without a permit; the permit lands before the write.
+  const { db } = fakeDb(row, { ...ON }, { beforeTaskWrite: () => { row.resultJson = JSON.stringify({ permit: { id: "p", claim: claimMark("tok-1") } }); row.updatedAt = new Date((row.updatedAt as Date).getTime() + 3); } });
+  await assert.rejects(() => completeTask("t1", "NOT_ATTEMPTED", { result: { phase: "locate" }, claimToken: "tok-1" }, db), /changed while the report was being recorded/);
+  assert.equal(row.status, "CLAIMED", "not back in the queue while a permit is out");
+});
+
+test("nothing-sent is decided by the phase, the click record and whether a permit was out", () => {
+  const failed = (result: Row) => ({ status: "FAILED", resultJson: JSON.stringify(result) });
   for (const phase of ["preflight", "locate", "precheck", "compose", "fill", "presend", "permit"]) assert.equal(nothingSent(failed({ phase })), true, phase);
   assert.equal(nothingSent(failed({ phase: "presend", sendClickedAt: "2026-11-29T20:00:00Z" })), false);
+  assert.equal(nothingSent(failed({ phase: "presend", permitIssued: { id: "p" } })), false);
   assert.equal(nothingSent(failed({ phase: "send" })), false);
   assert.equal(nothingSent(failed({ phase: "verify" })), false);
   assert.equal(nothingSent(failed({})), false, "no phase: unresolved");
   assert.equal(nothingSent({ status: "UNKNOWN", resultJson: JSON.stringify({ phase: "fill" }) }), false);
+  assert.equal(nothingSent({ status: "BLOCKED", resultJson: null }), true);
 });
 
-test("the owner changes who sends: to the sender is a fresh approval; a running or unknown attempt is not touched", async () => {
+test("a claim nobody reported on: without a permit nothing was sent; with a permit the result is unknown, never retried", async () => {
+  const old = new Date(Date.now() - 50 * 60_000);
+  const silent = claimed({ claimedAt: old });
+  const a = await releaseAbandonedClaims(new Date(), fakeDb(silent, { ...ON }).db);
+  assert.deepEqual(a, { released: ["t1"], unknown: [] });
+  assert.equal(silent.status, "FAILED");
+  assert.equal(nothingSent(silent as never), true, "the owner may hand it over again");
+
+  const armed = claimed({ claimedAt: old, resultJson: JSON.stringify({ permit: { id: "p", claim: claimMark("tok-1") } }) });
+  const b = await releaseAbandonedClaims(new Date(), fakeDb(armed, { ...ON }).db);
+  assert.deepEqual(b, { released: [], unknown: ["t1"] });
+  assert.equal(armed.status, "UNKNOWN");
+
+  const fresh = claimed();
+  assert.deepEqual(await releaseAbandonedClaims(new Date(), fakeDb(fresh, { ...ON }).db), { released: [], unknown: [] });
+  assert.equal(fresh.status, "CLAIMED");
+});
+
+// ── The owner changes who sends ──────────────────────────────────────
+
+test("handing a reply to the sender is a fresh approval in the owner's session; a running or unknown attempt is not touched", async () => {
   const stale = new Date(Date.now() - 20 * 3600_000);
-  const manual = claimed({ status: "MANUAL", claimedBy: null, claimedAt: null, approvedAt: stale });
+  const manual = queued({ status: "MANUAL", approvedAt: stale, payloadJson: payload({ sendMode: "manual" }) });
   await assert.rejects(() => setSendMode("t1", "auto", "hub:owner", fakeDb(manual).db, open), /switched off/);
   const on = fakeDb(manual, { ...ON }).db;
+  await assert.rejects(() => setSendMode("t1", "auto", "jackie", on, open), /owner's own session/);
   await assert.rejects(() => setSendMode("t1", "auto", "hub:owner", on, async () => { throw new Error("answered"); }), /answered/);
   assert.equal(manual.status, "MANUAL");
   await setSendMode("t1", "auto", "hub:owner", on, open);
   assert.equal(manual.status, "QUEUED");
+  assert.equal(isAutoSend(manual as never), true);
   assert.ok((manual.approvedAt as Date).getTime() > stale.getTime(), "approval renewed by the owner's click");
   await setSendMode("t1", "manual", "hub:owner", on, open);
   assert.equal(manual.status, "MANUAL");
+  assert.equal(isAutoSend(manual as never), false);
 
   await assert.rejects(() => setSendMode("t1", "manual", "hub:owner", fakeDb(claimed(), { ...ON }).db, open), /right now/);
   await assert.rejects(() => setSendMode("t1", "auto", "hub:owner", fakeDb(claimed({ status: "UNKNOWN" }), { ...ON }).db, open), /unknown/);
@@ -220,46 +355,87 @@ test("the owner changes who sends: to the sender is a fresh approval; a running 
   await setSendMode("t1", "auto", "hub:owner", fakeDb(failed, { ...ON }).db, open);
   assert.equal(failed.status, "QUEUED");
   assert.equal(failed.claimedBy, null);
+  assert.equal(failed.resultJson, null);
   // One that clicked Send and failed is not.
   const clicked = claimed({ status: "FAILED", resultJson: JSON.stringify({ phase: "verify", sendClickedAt: "2026-11-29T20:00:00Z" }) });
   await assert.rejects(() => setSendMode("t1", "auto", "hub:owner", fakeDb(clicked, { ...ON }).db, open), /nothing to change/);
 });
+
+test("a reply approved before auto-send existed becomes automatic only by the owner's click, with one newline style", async () => {
+  const legacy = queued({ payloadJson: JSON.stringify({ body: "Hello,\r\n\r\nThanks" }) });
+  const { db } = fakeDb(legacy, { ...ON });
+  await setSendMode("t1", "auto", "hub:owner", db, open);
+  assert.equal(isAutoSend(legacy as never), true);
+  assert.equal(JSON.parse(legacy.payloadJson as string).body, "Hello,\n\nThanks");
+  assert.equal(legacy.approvedBy, "owner via hub:owner");
+});
+
+test("an expired approval of a queued reply is renewed only by the owner; the sender is refused until then", async () => {
+  const expired = queued({ approvedAt: new Date(Date.now() - 30 * 3600_000) });
+  const { db } = fakeDb(expired, { ...ON });
+  await assert.rejects(() => claimTask("t1", "salutem-vps", db, open), /approval is older than 24 h/);
+  await setSendMode("t1", "auto", "hub:owner", db, open);
+  assert.ok(Date.now() - (expired.approvedAt as Date).getTime() < 5000);
+});
+
+// ── The buyer wrote again ────────────────────────────────────────────
+
+const msg = (over: Partial<CaseMessage> & { id: string }): CaseMessage => ({ storeIndex: 1, storeEmail: "amazon@salutem.solutions", amazonOrderId: ORDER, gmailThreadId: "th1", gmailMessageId: null, receivedAt: null, createdAt: new Date("2026-11-25T17:30:00Z"), status: "ANALYZED", responseSentAt: null, ...over });
+
+// Owner case, 2026-11-29: a reply was approved 17 minutes after the buyer's second message.
+test("a buyer message that arrived later makes the earlier card's reply stale", async () => {
+  const first = msg({ id: "m1", receivedAt: new Date("2026-11-25T17:21:49Z"), createdAt: new Date("2026-11-25T17:30:53Z") });
+  let where: Row = {};
+  const rows = [
+    { id: "m0", receivedAt: new Date("2026-11-24T10:00:00Z"), createdAt: new Date("2026-11-24T10:05:00Z") },
+    { id: "m2", receivedAt: new Date("2026-11-29T23:10:57Z"), createdAt: new Date("2026-11-29T23:20:50Z") },
+    { id: "m3", receivedAt: null, createdAt: new Date("2026-11-29T23:40:00Z") },
+  ];
+  const db = { buyerMessage: { findMany: async (args: { where: Row }) => { where = args.where; return rows; } } } as unknown as Pick<typeof prisma, "buyerMessage">;
+  assert.deepEqual((await newerBuyerMessages(first, db)).map((r) => r.id), ["m2", "m3"], "only messages after this one, oldest first");
+  assert.deepEqual(where.NOT, { source: "screenshot" }, "a row read off the Seller Central screen is not a buyer message");
+  assert.deepEqual(where.status, { in: ["NEW", "ANALYZED"] }, "only unanswered ones");
+  assert.equal(where.direction, "incoming");
+  assert.deepEqual(where.id, { not: "m1" });
+  // The same order — or an orderless follow-up in the same Gmail thread; never another order's message of that thread.
+  assert.deepEqual(where.OR, [{ amazonOrderId: ORDER }, { gmailThreadId: "th1", amazonOrderId: null }]);
+  assert.deepEqual(await newerBuyerMessages({ ...first, amazonOrderId: null, gmailThreadId: null }, db), [], "no order and no thread: nothing to compare");
+});
+
+test("two messages of the same minute: exactly one of them is the latest", async () => {
+  const at = new Date("2026-11-29T23:10:00Z");
+  const a = msg({ id: "a", receivedAt: at, createdAt: new Date("2026-11-29T23:20:00Z") });
+  const b = msg({ id: "b", receivedAt: at, createdAt: new Date("2026-11-29T23:20:00Z") });
+  const dbFor = (other: CaseMessage) => ({ buyerMessage: { findMany: async () => [{ id: other.id, receivedAt: other.receivedAt, createdAt: other.createdAt }] } }) as unknown as Pick<typeof prisma, "buyerMessage">;
+  const aSeesNewer = (await newerBuyerMessages(a, dbFor(b))).length;
+  const bSeesNewer = (await newerBuyerMessages(b, dbFor(a))).length;
+  assert.equal(aSeesNewer + bSeesNewer, 1, "never both stale, never both the latest");
+  assert.ok(compareArrival(arrivalKey(a), arrivalKey(b)) < 0);
+});
+
+test("mail can know of a follow-up before the hub has taken it in", () => {
+  const first = msg({ id: "m1", gmailMessageId: "g1" });
+  const sources = (messages: { id: string; sender: string; date: string; text: string }[], stale = false) =>
+    ({ mail: { accounts: [{ account: "amazon@salutem.solutions", stale, lastSuccessfulCheckAt: "2026-11-29T23:44:00Z" }], historyItems: [{ account: "amazon@salutem.solutions", order: ORDER, thread: "th1", threadIds: ["th1"], buyer: "Jason", messages }] } }) as unknown as QueueSources;
+  const g1 = { id: "g1", sender: "buyer", date: "2026-11-25T17:21:49Z", text: "half of my order" };
+  const g2 = { id: "g2", sender: "buyer", date: "2026-11-29T23:10:57Z", text: "I am requesting a refund" };
+  assert.equal(newerBuyerMessageInMail(first, sources([g1])), null);
+  assert.deepEqual(newerBuyerMessageInMail(first, sources([g1, g2])), { at: g2.date });
+  assert.deepEqual(newerBuyerMessageInMail(first, sources([g1, { ...g2, date: g1.date }])), { at: g1.date }, "same second, later in the conversation");
+  assert.equal(newerBuyerMessageInMail(first, sources([g1, { ...g2, sender: "seller" }])), null, "our own reply is not a follow-up");
+  assert.equal(newerBuyerMessageInMail(first, sources([g1, g2], true)), null, "a stale mail history proves nothing");
+  assert.equal(newerBuyerMessageInMail(first, sources([g2])), null, "mail has not seen this message: proves nothing");
+  assert.equal(newerBuyerMessageInMail(msg({ id: "m1" }), sources([g1, g2])), null, "a row without a Gmail id cannot be placed in the conversation");
+});
+
+// ── Text ─────────────────────────────────────────────────────────────
 
 test("the approved text has one newline style and no outer blank space", () => {
   assert.equal(normalizeBody("  Hello,\r\n\r\nThanks\rBye \n"), "Hello,\n\nThanks\nBye");
   assert.equal(bodyHash(normalizeBody("A\r\nB")), bodyHash("A\nB"));
 });
 
-// Owner case, 2026-11-29: a reply was approved 17 minutes after the buyer's second message.
-test("a buyer message that arrived later makes the earlier card's reply stale", async () => {
-  const first = { id: "m1", storeIndex: 1, amazonOrderId: ORDER, receivedAt: new Date("2026-11-25T17:21:49Z"), createdAt: new Date("2026-11-25T17:30:53Z") };
-  let where: Record<string, unknown> = {};
-  const rows = [
-    { id: "m0", receivedAt: new Date("2026-11-24T10:00:00Z"), createdAt: new Date("2026-11-24T10:05:00Z") },
-    { id: "m2", receivedAt: new Date("2026-11-29T23:10:57Z"), createdAt: new Date("2026-11-29T23:20:50Z") },
-    { id: "m3", receivedAt: null, createdAt: new Date("2026-11-29T23:40:00Z") },
-  ];
-  const db = { buyerMessage: { findMany: async (args: { where: Record<string, unknown> }) => { where = args.where; return rows; } } } as unknown as Pick<typeof prisma, "buyerMessage">;
-  assert.deepEqual((await newerBuyerMessages(first, db)).map((r) => r.id), ["m2", "m3"], "only messages after this one, oldest first");
-  assert.deepEqual(where.NOT, { source: "screenshot" }, "a row read off the Seller Central screen is not a buyer message");
-  assert.deepEqual(where.status, { in: ["NEW", "ANALYZED"] }, "only unanswered ones");
-  assert.equal(where.direction, "incoming");
-  assert.deepEqual(where.id, { not: "m1" });
-  assert.deepEqual(await newerBuyerMessages({ ...first, amazonOrderId: null }, db), [], "no order: nothing to compare");
-});
-
-test("the sender cannot take or send a reply once the buyer wrote again: the task is cancelled, the permit refused", async () => {
-  const again = async () => { throw new Error("Blocked: the buyer wrote again"); };
-  const queued = claimed({ status: "QUEUED", claimedBy: null, claimedAt: null });
-  await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(queued, { ...ON }).db, again), /no longer open \(Blocked: the buyer wrote again\)/);
-  assert.equal(queued.status, "CANCELLED");
-  // The follow-up may land after the claim: the permit is the last gate.
-  const running = claimed();
-  await assert.rejects(() => issueSendPermit("t1", "tok-1", ORDER, bodyHash(BODY), fakeDb(running, { ...ON }).db, again), /Permit refused: the case is no longer open/);
-  assert.equal(readPermit(running.resultJson), null);
-  // Otherwise the claim goes through and carries a token.
-  const fine = claimed({ status: "QUEUED", claimedBy: null, claimedAt: null });
-  const got = await claimTask("t1", "salutem-vps", fakeDb(fine, { ...ON }).db, open);
-  assert.equal(fine.status, "CLAIMED");
-  assert.ok(got.claimToken && String(fine.claimedBy).endsWith(`#${got.claimToken}`));
+test("what the reply answers is handed to the sender as the buyer's own words", () => {
+  assert.equal(buyerWords("I am requesting a refund because you guys did not send me what I bought \r\n\r\n  \r\n\r\n    \t  View Message"), "I am requesting a refund because you guys did not send me what I bought");
+  assert.equal(buyerWords(null), "");
 });

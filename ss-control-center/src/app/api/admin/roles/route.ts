@@ -11,7 +11,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireAdmin } from "@/lib/auth-server";
+import { requireAdmin, requireHumanAdmin } from "@/lib/auth-server";
 import { GRANTABLE_MODULE_KEYS } from "@/lib/rbac/modules";
 import { parseModules } from "@/lib/rbac/access";
 
@@ -56,7 +56,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const auth = await requireAdmin(request);
+  const auth = await requireHumanAdmin(request);
   if (auth instanceof NextResponse) return auth;
 
   let body: { name?: string; modules?: unknown } = {};
