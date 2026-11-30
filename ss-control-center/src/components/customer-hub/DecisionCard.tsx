@@ -102,7 +102,12 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
     return { tone: "ok", head, title: head, detail: "The VPS agent picks it up on its next round, sends it and confirms it in the thread." };
   }
   if (send.status === "UNKNOWN" || (send.status === "FAILED" && !send.nothingSent))
-    return { tone: "bad", head: "Approved — send result unknown", title: "Auto-send: result unknown", detail: "The agent pressed Send but could not confirm the reply in the thread. Check the thread in Seller Central first — do not send the reply again if it is already there." };
+    return {
+      tone: "bad",
+      head: "Approved — send result unknown",
+      title: "Auto-send: result unknown",
+      detail: `The agent could not confirm what happened in the thread${send.error ? ` (${send.error})` : ""}. Check the thread in Seller Central first — the reply may already be there, or a draft may be left in the reply field. Do not send it again if it is there.`,
+    };
   if (send.status === "FAILED" || send.status === "BLOCKED")
     return { tone: "bad", head: "Approved — auto-send failed", title: "Auto-send did not go through — nothing was sent", detail: send.error ? `Reason: ${send.error}` : "Try again, or send it yourself." };
   return { tone: "plain", head: "Approved", title: "Approved", detail: "" };

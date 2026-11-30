@@ -13,7 +13,7 @@ import {
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
-import { assertReplyCurrent, newerBuyerMessages } from "./case-queue";
+import { assertReplyCurrent, caseEvidence, loadQueueSources, newerBuyerMessages } from "./case-queue";
 /**
  * Customer Hub VPS agent tasks (SEND / LOOKUP / INBOX_SCAN) — queue, claim, complete.
  * One task = one attempt. An UNKNOWN send result is never re-queued; the
@@ -70,11 +70,26 @@ const approvalFresh = (t: { kind: string; approvedAt: Date | null }, now = Date.
   t.kind !== "SEND" || Boolean(t.approvedAt && now - t.approvedAt.getTime() < SEND_APPROVAL_TTL_H * 3600_000);
 export const approvalExpired = (t: { kind: string; approvedAt: Date | null }) => !approvalFresh(t);
 
-function sendPayload(m: Msg, body: string, mode: SendMode, attachments: string[] = []) {
+/**
+ * The buyer's name as Seller Central shows it. Amazon's relay email often
+ * hides it from the hub row; the mail history has it. The sender finds the
+ * thread by this name and the exact order number, so a reply without a name
+ * cannot be sent automatically.
+ */
+async function buyerNameOf(m: Msg): Promise<string | null> {
+  if (m.customerName?.trim()) return m.customerName.trim();
+  try {
+    return caseEvidence(m, await loadQueueSources()).buyer?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function sendPayload(m: Msg, body: string, mode: SendMode, attachments: string[] = [], buyerName: string | null = m.customerName) {
   return JSON.stringify({
     body,
     attachments,
-    buyerName: m.customerName,
+    buyerName,
     sendMode: mode,
     // What this reply answers. The sender compares it with the LAST buyer
     // message it reads in the live thread: a follow-up the hub has not seen
@@ -123,7 +138,7 @@ export async function enqueueSendTask(
   if (newer.length) throw new Error("The buyer wrote again after this card was written — the hub is preparing a new card for the new message; decide on that one");
   if (m.responseSentAt) throw new Error(`Already sent ${m.responseSentAt.toISOString()}`);
   const idempotencyKey = `send:${m.id}:${sha(body)}`;
-  const payloadJson = sendPayload(m, body, mode, opts.attachments);
+  const payloadJson = sendPayload(m, body, mode, opts.attachments, await buyerNameOf(m));
   const existing = await prisma.csTask.findUnique({ where: { idempotencyKey } });
   if (existing) {
     // Approving the same text again renews the approval (it expires after
@@ -353,7 +368,7 @@ export async function setSendMode(taskId: string, mode: SendMode, actor: string,
     data: {
       status: STATUS_OF[mode],
       // Same text, one newline style, and the owner's choice written into the task.
-      payloadJson: sendPayload(m, normalizeBody(String(payloadOf(t).body)), mode, (payloadOf(t).attachments as string[] | undefined) ?? []),
+      payloadJson: sendPayload(m, normalizeBody(String(payloadOf(t).body)), mode, (payloadOf(t).attachments as string[] | undefined) ?? [], (payloadOf(t).buyerName as string | null | undefined) || (await buyerNameOf(m))),
       claimedBy: null,
       claimedAt: null,
       completedAt: null,
