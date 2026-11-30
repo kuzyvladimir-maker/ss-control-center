@@ -468,6 +468,24 @@ Rules the figures follow (`hub-dashboard.ts`, `complaint-types.ts`, `hub-history
 - Volume counts messages; everything under "work on mistakes" counts **orders** — three messages about one thawed box are one mistake.
 - Money is an **estimate from the hub's own decisions**, not a payment ledger, and the screen says "estimate": a refund = the order total, a partial refund = 30 % of it, a replacement = cost of goods (Setting `cogs_percent`, 40 % by default) plus a label (`replacement_label_cost`, $12). A-to-z claims and chargebacks are named as missing when there is no record of them.
 - A figure without a source is left out; a zero is only ever a counted zero.
-- Who answered: a reply that Amazon's mail confirms within two minutes before to fifteen minutes after the sender's own Send click is recorded as the agent's (`agentClickedThis`), anything else as sent by hand.
+- Who answered: a reply is recorded as the agent's only when the sender got past the Send click (its last phase is `verify` — `send` is written before the click and proves nothing) and Amazon's mail confirms it between two minutes before and five minutes after that click (`agentClickedThis`). Anything else is "sent in Seller Central", by whom unknown.
 
 Page mechanics: the section lives in the address (`?tab=cases|history|atoz|chargebacks|feedback`, no tab = dashboard; the old `?tab=messages` and any `?message=<id>` open Cases), so links and Back work (`case-navigation.ts`: `useHubTab`, `openHubTab`). Each section brings only its own header controls: the dashboard its period, the three archives the old period and account pickers.
+
+## Independent review of the dashboard figures (Codex, 2026-11-29, night)
+
+Run right after the dashboard went live. Verdict: volume, complaint types and products hold; **the two money figures and the reply speed did not** — the block was relabelled on production within minutes and the calculation handed back for rework.
+
+| Finding | What it meant |
+|---|---|
+| "Lost" counted offers and never-sent drafts as money paid | A two-option letter the buyer has not answered was already $35 "lost"; a draft closed as "no reply needed" counted in full |
+| "Saved" was the order value of any case answered without a payout | A question with `whoShouldPay=buyer` became a "declined refund" worth the whole order |
+| The same decision repeated on a follow-up moved money between periods; partial offer followed by a full refund counted as both | $130 on a $100 order |
+| A claim lost in a period without buyer mail was hidden by the "nothing to count" state | A real loss invisible |
+| One reply that answers two messages of an order counted as two replies | An order that waited 25 h read as "50 % within 24 h" |
+| The new routes checked only the session, not the Customer Hub module permission | Any signed-in user could page through buyer names and orders |
+| "Sent by the agent" was decided by time alone | An attempt that died before the click could take credit for a manual reply |
+
+Rules after the rework: the money block shows three things, all from replies actually sent — **promised** (the latest sent decision per order, dated by its first day), **offered, waiting for the buyer's choice** (a range, never part of promised) and **declined or passed to Amazon** (order count and order value, where money was at stake — never called a saving). Only A-to-z claims and chargebacks are "lost". Reply speed is counted per reply. Details: [dashboard and history note](customer-hub-dashboard-history-2026-11-29.md).
+
+Lesson for next time: a screen that shows money goes to the independent reviewer **before** the owner is pointed at it. The visual check was done; the figures were not, and they were the part that was wrong.
