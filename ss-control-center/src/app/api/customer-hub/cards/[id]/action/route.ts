@@ -17,7 +17,7 @@
  * verified by the server, not a claim relayed by an agent.
  */
 import { after, NextRequest, NextResponse } from "next/server";
-import { cardAction, cardSendMode } from "@/lib/customer-hub/cs-cards";
+import { CardOutdated, cardAction, cardSendMode } from "@/lib/customer-hub/cs-cards";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
 import { ownerSession } from "@/lib/customer-hub/owner-session";
 
@@ -65,6 +65,18 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     return NextResponse.json(result);
   } catch (e) {
+    if (e instanceof CardOutdated) {
+      // The tracking moved on since the card was written: build the new one now.
+      const messageId = e.messageId;
+      after(async () => {
+        try {
+          await processCase(messageId, { forceCard: true });
+        } catch (err) {
+          console.error("[customer-hub] rebuild of an outdated card failed:", err);
+        }
+      });
+      return NextResponse.json({ error: e.message, rebuilding: true }, { status: 409 });
+    }
     return NextResponse.json({ error: e instanceof Error ? e.message : "Action failed" }, { status: 422 });
   }
 }

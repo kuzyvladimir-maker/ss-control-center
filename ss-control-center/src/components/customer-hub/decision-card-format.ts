@@ -103,6 +103,7 @@ const ACTION_LABEL: Record<string, string> = {
   no_refund: "No refund",
   full_refund: "Full refund",
   replacement: "Send a replacement",
+  partial_refund: "Refund offer",
   redirect_amazon: "Refer to Amazon",
 };
 

@@ -363,3 +363,33 @@ The review ran before anything could send (switch off, no sender installed). It 
 | The screen offered "Copy reply" on a queued automatic send (double send); a manual card did not refresh | No "Copy" while the sender may take the reply — "I'll send it myself" takes it back first. An approved card refreshes every 30 s and on window focus |
 
 Left as is, knowingly: the execution journal endpoint still lists send tasks including manual ones (ids and status only, no executor reads it); a Send already permitted can go out up to 30 s after the switch is turned off.
+
+## The owner's word on a card binds the hub; "we sent the wrong thing" → two options (2026-11-29, late evening)
+
+**What happened.** On Jason's second card the owner pressed Rework and said: apologise, offer two options — return for a full refund, or keep the order with 30 % back; make it a rule for cases where we sent the wrong thing. The hub saved the comment, rebuilt the card — and the model wrote the same "send photos" draft, noting under "not in the reply": «возврат товара и 30 % — еду не возвращаем, ошибка не подтверждена». The engine's guard rails (food is not asked back; over $50 the owner decides; the plan's permitted actions) exist for cases where the owner has NOT decided. Here he had, and the hub overruled him.
+
+**Now.**
+
+- `two-options.ts` holds the ruling: `wantsTwoOptions(comment)` recognises the instruction in his own words (and the percent he names, capped at 30), `buildOffer` writes the reply in both languages with computed amounts, the keep-and-partial-refund option first. `processCase` takes this path before the model: the rebuild is instant and says exactly what he asked.
+- Every card on a wrong-item or missing-item claim carries **ready variants** (`payload.variants`): the card's own decision ("Ask for photos first") and the offer, one click apart on the screen — no rework round, no waiting. For a frozen order there is a third, "Keep + 30 %, no return".
+- A reply that names money is approved only with the tick "I authorize this offer…"; the buttons stay disabled without it. The server's send policy checks the same (`ownerRefundAuthorized`).
+- The picked variant is recorded on the card and in the owner-learning log as a choice of decision, not as an edit of wording.
+- The matrix rows for our own error and the standing rules of the analyzer now state the ruling; a replacement is the owner's separate decision. `docs/cs-decision-matrix.md` §15.
+- A product title cut off mid-word (the hub's display shorthand "1× … (ASIN)") never goes into a letter: `letterTitle` uses the full listing title or none.
+
+**Frozen orders — open.** The standing rule "never ask a buyer to send frozen food back" conflicts with a return option. The ruling was given on a frozen order, so the text keeps the return as he said, the card shows a warning inside the decision block, and the no-return variant is ready. Waiting for the owner's word.
+
+## Cards could not be approved two hours after they were written
+
+`assertGeneratedDecisionEvidence` allowed an approval only within two hours of the facts being collected, whatever the parcel's state. On 29.11 four of the five waiting cards were built at 17:10 ET and became unapprovable at 19:10 — the owner would have got "Recollect facts before approving this generated reply" with nothing to press. Found while working on the ruling above, before he hit it.
+
+- A delivered parcel's tracking is final: its facts stand for 24 hours (`evidenceMaxAgeMs`). A parcel still moving keeps two hours.
+- When the facts are complete but too old, the approval collects them again on the spot (`refreshCardEvidence`): the same facts (`factsFingerprint` ignores only the stamps of collecting) → the card stands on the new stamp and is approved; different facts → the card is rebuilt at once and the screen says so and follows the rebuild; a collection that came back poorer than the one the card rests on is treated as a source that did not answer — nothing is changed, the owner is asked to try again in a minute.
+
+## Case screen, third pass: cards on half-tones, unfolding in place
+
+Owner: «всё опять сплошняком… полутонами подсвечивать эти карточки, раскрывать их… как ты сделал, только чуть-чуть доработать».
+
+- The queue is a list of **case cards**, each on the tone of whose move it is (amber — your decision, green — queued or sending, red — failed or unknown, neutral — approved, you send). A click unfolds the case **in place of its card**; the others stay around it. A case that is not in the visible list (answered, filtered out, older than seven days) unfolds above the list. The cross-check chips appear only when they say something unusual.
+- Inside a case every part is its own block on a tinted ground: buyer wrote · order and delivery · decision (green, with the switch between ready decisions and the decision's own caveat) · the case's warnings (amber) · why / not in the reply · the reply · the decision bar.
+- A rebuild (rework, wrong decision, facts moved on) is followed by the screen itself: a status strip, the previous version dimmed, the new card swapped in when it is ready — no "refresh in a minute".

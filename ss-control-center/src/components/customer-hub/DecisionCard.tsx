@@ -14,7 +14,7 @@
  * ("Approve and send", while the owner's auto-send switch is on) or the owner
  * himself ("I'll send it myself").
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Ban, Check, ChevronDown, Copy, Info, Loader2, RefreshCw, Send, TriangleAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CardSummary } from "@/lib/customer-hub/card-summary";
@@ -37,6 +37,29 @@ interface CardPayload {
   decisionRu?: string;
   draftRu?: string | null;
   draftEn?: string;
+  /** What the card's own decision is, for the switch between variants. */
+  mainLabelEn?: string;
+  /** The card's own reply names a refund. */
+  mainRefund?: boolean;
+  mainOffer?: { key: string; percent: number; partialAmount: number | null; fullAmount: number | null };
+  mainWarningsRu?: string[];
+  /** Other ready decisions for this case, each with its own reply. */
+  variants?: CardVariant[];
+}
+
+interface CardVariant {
+  key: string;
+  labelEn: string;
+  headlineRu: string;
+  nextRu: string[];
+  notSaidRu: string[];
+  warningsRu: string[];
+  draftEn: string;
+  draftRu: string;
+  refund: boolean;
+  percent?: number;
+  partialAmount?: number | null;
+  fullAmount?: number | null;
 }
 
 interface SendState {
@@ -113,6 +136,20 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
   return { tone: "plain", head: "Approved", title: "Approved", detail: "" };
 }
 
+function Panel({ className, children }: { className?: string; children: ReactNode }) {
+  return <div className={cn("rounded-xl border border-rule bg-surface px-4 py-3.5", className)}>{children}</div>;
+}
+
+const usd = (n: number | null | undefined) => (typeof n === "number" ? `$${n.toFixed(2)}` : null);
+
+/** What the owner authorizes when the reply names money, in his terms. */
+function refundLine(o: { key: string; percent?: number; partialAmount?: number | null; fullAmount?: number | null } | null): string {
+  if (!o) return "I authorize the refund this reply offers";
+  const part = `${o.percent ?? 30}% back${usd(o.partialAmount) ? ` (${usd(o.partialAmount)})` : ""}`;
+  if (o.key === "partial_only") return `I authorize this offer: ${part}, the buyer keeps the order`;
+  return `I authorize this offer: ${part} if the buyer keeps the order, or a full refund${usd(o.fullAmount) ? ` (${usd(o.fullAmount)})` : ""} on return`;
+}
+
 export default function DecisionCard({ messageId, onDecided, onClose }: { messageId: string; onDecided?: () => void; onClose?: () => void }) {
   const [data, setData] = useState<CardResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -124,6 +161,12 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [allReasons, setAllReasons] = useState(false);
+  /** Which ready decision is on the screen: null = the card's own. */
+  const [variantKey, setVariantKey] = useState<string | null>(null);
+  /** The card is being rebuilt (rework, wrong decision, facts moved on): the version it replaces and since when. */
+  const [rebuild, setRebuild] = useState<{ from: number; since: number } | null>(null);
+  const rebuildRef = useRef<{ from: number; since: number } | null>(null);
+  rebuildRef.current = rebuild;
   const autoSend = useAutoSend();
 
   const load = useCallback(
@@ -132,9 +175,22 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
         const res = await fetch(`/api/customer-hub/cards?messageId=${encodeURIComponent(messageId)}`, { cache: "no-store" });
         const body = (await res.json()) as CardResponse;
         if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+        const waitingFor = rebuildRef.current;
+        const arrived = Boolean(waitingFor && body.card && body.card.version > waitingFor.from && body.actionable);
         setData(body);
         setError(null);
-        if (!keepText) setText(body.finalReply || body.card?.payload?.draftEn || "");
+        if (arrived) {
+          setRebuild(null);
+          setNotice(`Card v${body.card!.version} is ready — rebuilt just now.`);
+        }
+        if (!keepText || arrived) {
+          const reply = body.finalReply || body.card?.payload?.draftEn || "";
+          setText(reply);
+          // An approved reply may be one of the ready variants: show that decision, not the card's own.
+          const picked = (body.card?.payload?.variants || []).find((v) => v.draftEn.trim() === reply.trim());
+          setVariantKey(picked && body.card?.status === "APPROVED" ? picked.key : null);
+          setRefundOk(false);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : "Card unavailable");
       }
@@ -149,6 +205,8 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
     setNotice(null);
     setRefundOk(false);
     setAllReasons(false);
+    setVariantKey(null);
+    setRebuild(null);
     void load();
   }, [load]);
 
@@ -167,12 +225,30 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
     };
   }, [follow, load]);
 
+  // A card that is being rebuilt arrives by itself: no "refresh in a minute".
+  const cardStatus = data?.card?.status;
+  const cardVersion = data?.card?.version;
+  const replaced = Boolean(data?.card && !data.actionable && !data.newerMessage && !data.message.responseSentAt && ["REWORK", "WRONG", "SUPERSEDED"].includes(cardStatus || ""));
+  useEffect(() => {
+    if (replaced && !rebuildRef.current && typeof cardVersion === "number") setRebuild({ from: cardVersion, since: Date.now() });
+  }, [replaced, cardVersion]);
+  const rebuilding = Boolean(rebuild);
+  useEffect(() => {
+    if (!rebuilding) return;
+    const timer = setInterval(() => void load(true), 8_000);
+    return () => clearInterval(timer);
+  }, [rebuilding, load]);
+
   const post = async (body: Record<string, unknown>) => {
     if (!data?.card) throw new Error("No card");
     const res = await fetch(`/api/customer-hub/cards/${data.card.id}/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const result = await res.json();
-    if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
-    return result as { askOwnerRu?: string };
+    const result = (await res.json()) as { askOwnerRu?: string; error?: string; rebuilding?: boolean };
+    if (!res.ok) {
+      // The tracking moved on since the card was written: the hub is already building the new one.
+      if (result.rebuilding) setRebuild({ from: data.card.version, since: Date.now() });
+      throw new Error(result.error || `HTTP ${res.status}`);
+    }
+    return result;
   };
 
   const act = async (action: "approve" | "wrong" | "rework", sendMode?: SendMode) => {
@@ -194,12 +270,12 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
       if (action !== "approve") {
         if (result.askOwnerRu) setNotice("Add a comment: what is wrong and how you would answer. The hub keeps it as a rule and rebuilds the reply.");
         else {
-          setNotice("Saved. The hub is rebuilding the card with your comment — refresh in about a minute.");
+          setRebuild({ from: data.card.version, since: Date.now() });
           setMode("idle");
           setComment("");
         }
       }
-      await load(action === "approve");
+      await load(true);
       onDecided?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Action failed");
@@ -241,39 +317,58 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
   const answered = Boolean(data.message.responseSentAt) || ["SENT", "RESOLVED", "CLOSED"].includes(data.message.status);
   const approved = card?.status === "APPROVED";
   const info = p?.kind === "info";
-  const needsRefundOk = Boolean(error && /refund/i.test(error));
-  const draft = p?.draftEn || "";
+  const variants = p?.variants || [];
+  const chosen = variants.find((v) => v.key === variantKey) || null;
+  const draft = chosen ? chosen.draftEn : p?.draftEn || "";
+  const translation = chosen ? chosen.draftRu : p?.draftRu || null;
   const edited = text.trim() !== draft.trim();
   const sending = sendStatus(data.send, auto);
   const sendMode: SendMode = data.send?.mode === "manual" || data.send?.status === "MANUAL" || !data.send ? "manual" : "auto";
   const outdated = !answered ? (data.newerMessage ?? null) : null;
+  // A reply that names money is approved only with the owner's explicit tick.
+  const refundOffer = chosen?.refund ? chosen : !chosen && p?.mainRefund ? (p.mainOffer ?? { key: "main" }) : null;
+  const refundAsked = Boolean(refundOffer) || Boolean(error && /refund/i.test(error));
+  const blocked = busy || !text.trim() || Boolean(p?.missingRu) || (Boolean(refundOffer) && !refundOk);
 
-  const state = answered ? "Answered" : outdated ? "Out of date — the buyer wrote again" : approved ? sending.head : info ? "Information" : card ? "Your decision is needed" : "No card yet";
-  const waiting = !answered && !approved && !info && !outdated && Boolean(card);
+  const state = answered ? "Answered" : outdated ? "Out of date — the buyer wrote again" : rebuilding ? "Rebuilding the card" : approved ? sending.head : info ? "Information" : card ? "Your decision is needed" : "No card yet";
+  const waiting = !answered && !approved && !info && !outdated && !rebuilding && Boolean(card);
   const buyerName = s?.buyer.name || data.message.customerName || "Buyer";
   const orderId = s?.order.orderId || data.message.amazonOrderId;
   const product = s?.order.lines.length ? s.order.lines.map((l) => (s.order.lines.length > 1 || (l.qty ?? 1) > 1 ? `${l.qty ?? "?"} × ${l.title}` : l.title)).join(" · ") : null;
   const total = money(s?.order.total);
 
   const decision = s?.decision || null;
-  const structured = Boolean(decision?.structured && decision.headline);
+  const structured = Boolean(chosen || (decision?.structured && decision.headline));
   const brief = (p?.decisionRu || "").trim();
+  const headline = chosen ? chosen.headlineRu : decision?.headline || null;
+  const nextLines = chosen ? chosen.nextRu : decision?.next || [];
+  const notSaid = chosen ? chosen.notSaidRu : decision?.notSaid || [];
   const reasons = decision?.reasons || [];
   const shownReasons = allReasons ? reasons : reasons.slice(0, 3);
   const warnings = (s ? s.warnings : p?.alertRu ? [{ tone: "danger" as const, text: p.alertRu }] : []).filter((w) => w.text);
+  // What the chosen decision itself needs the owner to know (a frozen order and a return, for one).
+  const caveats = chosen ? chosen.warningsRu : p?.mainWarningsRu || [];
   const callouts = warnings.filter((w) => w.tone !== "note");
   const notes = warnings.filter((w) => w.tone === "note");
   const missing = s?.missing.length ? s.missing : p?.missingRu ? [p.missingRu] : [];
-  const action = actionLabel(decision?.action);
-  const payer = payerLabel(decision?.whoPays);
+  const action = chosen ? "Refund offer" : actionLabel(decision?.action);
+  const payer = chosen ? "We pay" : payerLabel(decision?.whoPays);
   const showDecision = Boolean(p && (brief || missing.length || callouts.length));
   const showReply = Boolean(p && !info && (draft || text));
   const hasFacts = Boolean(s && (s.order.orderId || s.order.lines.length || s.delivery.state !== "unknown"));
   const dueTone = due.overdue ? "bg-danger-tint text-destructive" : due.soon ? "bg-warn-tint text-warn-strong" : "bg-surface-tint text-ink";
-  const stateDot = outdated ? "bg-danger" : waiting ? (due.overdue ? "bg-danger" : "bg-green") : approved && sending.tone === "bad" ? "bg-danger" : approved && sending.tone === "wait" ? "bg-warn" : answered || approved ? "bg-green" : "bg-ink-4";
+  const stateDot = outdated ? "bg-danger" : rebuilding ? "bg-warn" : waiting ? (due.overdue ? "bg-danger" : "bg-green") : approved && sending.tone === "bad" ? "bg-danger" : approved && sending.tone === "wait" ? "bg-warn" : answered || approved ? "bg-green" : "bg-ink-4";
+  const canSwitch = Boolean(data.canDecide && data.actionable && !rebuilding && variants.length > 0);
+  const pick = (key: string | null) => {
+    const v = variants.find((x) => x.key === key) || null;
+    setVariantKey(v ? v.key : null);
+    setText(v ? v.draftEn : data.finalReply || p?.draftEn || "");
+    setRefundOk(false);
+    setError(null);
+  };
 
   return (
-    <section aria-label="Decision card" className="overflow-clip rounded-[14px] border border-rule bg-surface shadow-[0_1px_2px_rgba(21,32,27,0.04)]">
+    <section aria-label="Decision card" className="overflow-clip rounded-[14px] border border-rule-strong bg-surface shadow-[0_2px_10px_rgba(21,32,27,0.06)]">
       {/* ── Who, what, how urgent — one compact band ─────────────── */}
       <header className={cn(PAD, "pb-3.5 pt-3")}>
         <div className="flex items-center justify-between gap-3">
@@ -340,139 +435,190 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
         </div>
       )}
 
-      {!card && <p className={cn(PAD, "border-t border-rule py-4 text-[14.5px] leading-relaxed text-ink-2")}>The hub is still collecting the facts for this case. A card appears here within about 15 minutes of the buyer&apos;s email.</p>}
-
-      {/* ── Left: the message and the decision. Right: order and delivery ── */}
-      {(p || hasFacts) && (
-        <div className={cn("border-t border-rule", s && hasFacts && "lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,400px)] lg:grid-rows-[auto_1fr] xl:grid-cols-[minmax(0,1fr)_minmax(0,440px)]")}>
-          {p && (
-            <div className={cn(PAD, "py-4 lg:col-start-1 lg:row-start-1")}>
-              <BuyerBlock summary={s} gist={p.clientRu || null} original={p.clientOriginal || null} history={p.historyRu || null} />
+      {rebuild && !outdated && (
+        <div className={cn(PAD, "border-t border-rule py-3")}>
+          <div role="status" className="flex items-center gap-3 rounded-lg bg-warn-tint px-3.5 py-2.5 text-[13.5px] text-warn-strong">
+            <Loader2 size={16} className="shrink-0 animate-spin" />
+            <div className="min-w-0">
+              <span className="font-semibold">The hub is rebuilding this card.</span>{" "}
+              <span>
+                {Date.now() - rebuild.since > 4 * 60_000
+                  ? "It is taking longer than usual; the new version appears here by itself as soon as it is ready."
+                  : "The new version appears here by itself, usually within a minute. What you see below is the previous version."}
+              </span>
             </div>
-          )}
-
-          {s && hasFacts && (
-            <div className={cn(PAD, "border-t border-rule bg-surface-tint/50 py-4 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:border-l lg:border-t-0")}>
-              <FactsRail summary={s} />
-            </div>
-          )}
-
-          {/* ── The proposed decision ───────────────────────────── */}
-          {showDecision && (
-            <div className={cn(PAD, "space-y-3 border-t border-rule py-4 lg:col-start-1 lg:row-start-2")}>
-              {missing.length > 0 && (
-                <Callout tone="warn">
-                  <div className="font-semibold">Facts are missing — no reply is proposed</div>
-                  <ul className="mt-1 space-y-0.5 font-normal">
-                    {missing.map((line, i) => (
-                      <li key={i} className="whitespace-pre-wrap">{line}</li>
-                    ))}
-                  </ul>
-                </Callout>
-              )}
-
-              {brief && brief !== "—" && (
-                <div className={cn("rounded-xl px-4 py-3.5", structured ? "bg-green-soft" : "bg-surface-tint")}>
-                  <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1">
-                    <BlockLabel className={structured ? "text-green-ink/70" : undefined}>{structured || draft ? "Proposed decision" : "No decision proposed"}</BlockLabel>
-                    {structured && (action || payer) && (
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px] text-green-ink">
-                        {action && <span className="font-semibold">{action}</span>}
-                        {action && payer && <span className="text-green-ink/40">·</span>}
-                        {payer && <span>{payer}</span>}
-                      </div>
-                    )}
-                  </div>
-                  {structured && decision ? (
-                    <>
-                      <p className="mt-1.5 text-[19px] font-semibold leading-[1.25] tracking-tight text-green-ink">{decision.headline}</p>
-                      {decision.next.length > 0 && (
-                        <div className="mt-1.5 space-y-0.5 text-[14px] leading-snug text-green-ink/85">
-                          {decision.next.map((line, i) => (
-                            <p key={i}>{line}</p>
-                          ))}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <p className="mt-1.5 whitespace-pre-wrap text-[14.5px] leading-relaxed text-ink">{brief}</p>
-                  )}
-                </div>
-              )}
-
-              {callouts.map((w, i) => (
-                <Callout key={i} tone={w.tone === "danger" ? "danger" : "warn"}>
-                  {w.text}
-                </Callout>
-              ))}
-
-              {structured && decision && (reasons.length > 0 || decision.notSaid.length > 0 || notes.length > 0) && (
-                <div className="grid gap-x-8 gap-y-3 pt-0.5 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-                  {reasons.length > 0 && (
-                    <div>
-                      <BlockLabel>Why</BlockLabel>
-                      <ul className="mt-1.5 space-y-1.5">
-                        {shownReasons.map((reason, i) => (
-                          <li key={i} className="flex gap-2.5 text-[13.5px] leading-[1.45] text-ink">
-                            <span className="mt-[8px] size-[4px] shrink-0 rounded-full bg-green-mid" />
-                            <span className="min-w-0">{reason}</span>
-                          </li>
-                        ))}
-                      </ul>
-                      {reasons.length > 3 && (
-                        <button type="button" onClick={() => setAllReasons((v) => !v)} className="mt-1.5 pl-[14px] text-[12.5px] font-medium text-green underline decoration-green/30 underline-offset-4 hover:decoration-green">
-                          {allReasons ? "Show fewer" : `Show ${reasons.length - 3} more`}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {(decision.notSaid.length > 0 || notes.length > 0) && (
-                    <div className="space-y-3">
-                      {decision.notSaid.length > 0 && (
-                        <div>
-                          <BlockLabel>Not in the reply</BlockLabel>
-                          <ul className="mt-1.5 space-y-1.5">
-                            {decision.notSaid.map((line, i) => (
-                              <li key={i} className="flex gap-2 text-[13.5px] leading-[1.45] text-ink">
-                                <Ban size={13} className="mt-[4px] shrink-0 text-ink-3" />
-                                <span className="min-w-0">{line}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                      {notes.length > 0 && (
-                        <ul className="space-y-1.5">
-                          {notes.map((n, i) => (
-                            <li key={i} className="flex gap-2 text-[13px] leading-[1.45] text-ink-2">
-                              <Info size={13} className="mt-[3px] shrink-0 text-ink-3" />
-                              <span className="min-w-0">{n.text}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          </div>
         </div>
       )}
 
-      {/* ── The reply ─────────────────────────────────────────────── */}
-      {showReply && (
-        <div className={cn(PAD, "border-t border-rule py-4")}>
-          <BlockLabel>Reply to the buyer</BlockLabel>
-          <div className="mt-2">
-            <DecisionCardReply text={text} onChange={setText} draft={draft} translation={p?.draftRu || null} readOnly={approved || answered || Boolean(outdated) || !data.canDecide} />
+      {!card && <p className={cn(PAD, "border-t border-rule py-4 text-[14.5px] leading-relaxed text-ink-2")}>The hub is still collecting the facts for this case. A card appears here within about 15 minutes of the buyer&apos;s email.</p>}
+
+      {/* ── The case in blocks: each on its own tone ──────────────── */}
+      {(p || hasFacts) && (
+        <div className={cn("space-y-3 border-t border-rule bg-bg p-3 sm:p-4", rebuilding && "opacity-60")}>
+          <div className={cn("space-y-3", s && hasFacts && "lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,400px)] lg:gap-3 lg:space-y-0 xl:grid-cols-[minmax(0,1fr)_minmax(0,430px)]")}>
+            {p && (
+              <Panel className="lg:col-start-1 lg:row-start-1">
+                <BuyerBlock summary={s} gist={p.clientRu || null} original={p.clientOriginal || null} history={p.historyRu || null} />
+              </Panel>
+            )}
+
+            {s && hasFacts && (
+              <Panel className="lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:self-start">
+                <FactsRail summary={s} />
+              </Panel>
+            )}
+
+            {/* ── The decision: the card's own, or a ready variant ── */}
+            {showDecision && (
+              <div className="space-y-3 lg:col-start-1 lg:row-start-2">
+                {missing.length > 0 && (
+                  <Callout tone="warn">
+                    <div className="font-semibold">Facts are missing — no reply is proposed</div>
+                    <ul className="mt-1 space-y-0.5 font-normal">
+                      {missing.map((line, i) => (
+                        <li key={i} className="whitespace-pre-wrap">{line}</li>
+                      ))}
+                    </ul>
+                  </Callout>
+                )}
+
+                {brief && brief !== "—" && (
+                  <div className={cn("rounded-xl border px-4 py-3.5", structured ? "border-green/15 bg-green-soft" : "border-rule bg-surface")}>
+                    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1">
+                      <BlockLabel className={structured ? "text-green-ink/70" : undefined}>{structured || draft ? (variants.length ? "Decision" : "Proposed decision") : "No decision proposed"}</BlockLabel>
+                      {structured && (action || payer) && (
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px] text-green-ink">
+                          {action && <span className="font-semibold">{action}</span>}
+                          {action && payer && <span className="text-green-ink/40">·</span>}
+                          {payer && <span>{payer}</span>}
+                        </div>
+                      )}
+                    </div>
+
+                    {variants.length > 0 && (
+                      <div role="radiogroup" aria-label="Decision" className="mt-2.5 flex flex-wrap gap-1.5">
+                        {[{ key: null as string | null, label: p?.mainLabelEn || "As proposed" }, ...variants.map((v) => ({ key: v.key as string | null, label: v.labelEn }))].map((o) => {
+                          const on = (o.key ?? null) === (chosen?.key ?? null);
+                          return (
+                            <button
+                              key={o.key ?? "main"}
+                              type="button"
+                              role="radio"
+                              aria-checked={on}
+                              disabled={!canSwitch && !on}
+                              onClick={() => pick(o.key)}
+                              className={cn(
+                                "inline-flex min-h-8 items-center rounded-lg border px-3 py-1 text-left text-[13px] leading-tight transition-colors disabled:cursor-default disabled:opacity-45",
+                                on ? "border-green bg-green font-semibold text-green-cream" : "border-green/25 bg-surface/70 font-medium text-green-ink hover:bg-surface",
+                              )}
+                            >
+                              {o.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {structured ? (
+                      <>
+                        <p className={cn("text-[19px] font-semibold leading-[1.25] tracking-tight text-green-ink", variants.length ? "mt-3" : "mt-1.5")}>{headline}</p>
+                        {nextLines.length > 0 && (
+                          <div className="mt-1.5 space-y-0.5 text-[14px] leading-snug text-green-ink/85">
+                            {nextLines.map((line, i) => (
+                              <p key={i}>{line}</p>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <p className="mt-1.5 whitespace-pre-wrap text-[14.5px] leading-relaxed text-ink">{brief}</p>
+                    )}
+                    {caveats.map((line, i) => (
+                      <div key={i} role="note" className="mt-2.5 flex gap-2 rounded-lg bg-warn-tint px-3 py-2 text-[13px] leading-snug text-warn-strong">
+                        <TriangleAlert size={15} className="mt-px shrink-0" />
+                        <span className="min-w-0">{line}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {callouts.map((w, i) => (
+                  <Callout key={i} tone={w.tone === "danger" ? "danger" : "warn"}>
+                    {w.text}
+                  </Callout>
+                ))}
+
+              </div>
+            )}
+
+            {/* ── Why, and what the reply leaves out: one row under both columns ── */}
+            {showDecision && structured && (reasons.length > 0 || notSaid.length > 0 || notes.length > 0) && (
+              <Panel className={cn("grid gap-x-10 gap-y-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]", s && hasFacts && "lg:col-span-2 lg:row-start-3")}>
+                    {reasons.length > 0 && (
+                      <div>
+                        <BlockLabel>Why</BlockLabel>
+                        <ul className="mt-1.5 space-y-1.5">
+                          {shownReasons.map((reason, i) => (
+                            <li key={i} className="flex gap-2.5 text-[13.5px] leading-[1.45] text-ink">
+                              <span className="mt-[8px] size-[4px] shrink-0 rounded-full bg-green-mid" />
+                              <span className="min-w-0">{reason}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        {reasons.length > 3 && (
+                          <button type="button" onClick={() => setAllReasons((v) => !v)} className="mt-1.5 pl-[14px] text-[12.5px] font-medium text-green underline decoration-green/30 underline-offset-4 hover:decoration-green">
+                            {allReasons ? "Show fewer" : `Show ${reasons.length - 3} more`}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {(notSaid.length > 0 || notes.length > 0) && (
+                      <div className="space-y-3">
+                        {notSaid.length > 0 && (
+                          <div>
+                            <BlockLabel>Not in the reply</BlockLabel>
+                            <ul className="mt-1.5 space-y-1.5">
+                              {notSaid.map((line, i) => (
+                                <li key={i} className="flex gap-2 text-[13.5px] leading-[1.45] text-ink">
+                                  <Ban size={13} className="mt-[4px] shrink-0 text-ink-3" />
+                                  <span className="min-w-0">{line}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {notes.length > 0 && (
+                          <ul className="space-y-1.5">
+                            {notes.map((n, i) => (
+                              <li key={i} className="flex gap-2 text-[13px] leading-[1.45] text-ink-2">
+                                <Info size={13} className="mt-[3px] shrink-0 text-ink-3" />
+                                <span className="min-w-0">{n.text}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+              </Panel>
+            )}
           </div>
+
+          {/* ── The reply ─────────────────────────────────────────── */}
+          {showReply && (
+            <Panel>
+              <BlockLabel>Reply to the buyer</BlockLabel>
+              <div className="mt-2">
+                <DecisionCardReply text={text} onChange={setText} draft={draft} translation={translation} readOnly={approved || answered || rebuilding || Boolean(outdated) || !data.canDecide} />
+              </div>
+            </Panel>
+          )}
         </div>
       )}
 
       {/* ── The decision, always in reach ─────────────────────────── */}
       {(error || notice || (card && !info && !answered && !outdated)) && (
-        <div className={cn(PAD, "sticky bottom-0 z-10 space-y-2.5 border-t border-rule bg-surface/95 py-3 backdrop-blur")}>
+        <div className={cn(PAD, "sticky bottom-0 z-10 space-y-2.5 border-t border-rule-strong bg-surface/95 py-3 shadow-[0_-4px_14px_rgba(21,32,27,0.05)] backdrop-blur")}>
           {error && <div role="alert" className="rounded-lg bg-danger-tint px-3 py-2 text-[13.5px] text-destructive">{error}</div>}
           {autoSend.error && <div role="alert" className="rounded-lg bg-danger-tint px-3 py-2 text-[13.5px] text-destructive">Auto-send switch: {autoSend.error}</div>}
           {notice && <div className="rounded-lg bg-green-soft px-3 py-2 text-[13.5px] text-green-ink">{notice}</div>}
@@ -529,34 +675,41 @@ export default function DecisionCard({ messageId, onDecided, onClose }: { messag
                     {data.canDecide && <AutoSendSwitch compact state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />}
                   </div>
                 </div>
+              ) : rebuilding ? (
+                <p className="py-1 text-[13.5px] text-ink-3">The buttons come back with the new card.</p>
               ) : !data.canDecide ? (
                 <p className="py-1 text-[13.5px] text-ink-3">Only the owner decides on replies.</p>
               ) : !data.actionable ? (
-                <p className="py-1 text-[13.5px] text-ink-3">This card is {card.status.toLowerCase()} — a newer version is being prepared. Refresh in a minute.</p>
+                <p className="py-1 text-[13.5px] text-ink-3">This card is {card.status.toLowerCase()} — a newer version is being prepared.</p>
               ) : mode === "idle" ? (
-                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between lg:gap-6">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {autoOn && (
-                      <button type="button" disabled={busy || !text.trim() || Boolean(p?.missingRu)} onClick={() => void act("approve", "auto")} className={cn(BTN_PRIMARY, "max-sm:w-full")}>
-                        <Send size={15} /> {busy ? "Saving…" : edited ? "Approve my text and send" : "Approve and send"}
+                <div className="space-y-2.5">
+                  {refundAsked && (
+                    <label className={cn("flex items-start gap-2.5 rounded-lg px-3 py-2 text-[13.5px] leading-snug", refundOk ? "bg-green-soft text-green-ink" : "bg-warn-tint text-warn-strong")}>
+                      <input type="checkbox" checked={refundOk} onChange={(e) => setRefundOk(e.target.checked)} className="mt-[3px] size-[15px] shrink-0 accent-[var(--green)]" />
+                      <span>
+                        <span className="font-semibold">{refundLine(refundOffer)}.</span> The reply offers money — it is approved only with this tick. You issue the refund yourself in Seller Central after the buyer answers.
+                      </span>
+                    </label>
+                  )}
+                  <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between lg:gap-6">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {autoOn && (
+                        <button type="button" disabled={blocked} onClick={() => void act("approve", "auto")} className={cn(BTN_PRIMARY, "max-sm:w-full")}>
+                          <Send size={15} /> {busy ? "Saving…" : edited ? "Approve my text and send" : "Approve and send"}
+                        </button>
+                      )}
+                      <button type="button" disabled={blocked} onClick={() => void act("approve", "manual")} className={cn(autoOn ? BTN_SECOND : BTN_PRIMARY, "max-sm:w-full")}>
+                        <Check size={15} /> {autoOn ? "Approve, I’ll send it myself" : busy ? "Saving…" : edited ? "Approve my text" : "Approve reply"}
                       </button>
-                    )}
-                    <button type="button" disabled={busy || !text.trim() || Boolean(p?.missingRu)} onClick={() => void act("approve", "manual")} className={cn(autoOn ? BTN_SECOND : BTN_PRIMARY, "max-sm:w-full")}>
-                      <Check size={15} /> {autoOn ? "Approve, I’ll send it myself" : busy ? "Saving…" : edited ? "Approve my text" : "Approve reply"}
-                    </button>
-                    <button type="button" disabled={busy} onClick={() => setMode("rework")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
-                      Rework
-                    </button>
-                    <button type="button" disabled={busy} onClick={() => setMode("wrong")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
-                      Wrong decision
-                    </button>
-                    {needsRefundOk && (
-                      <label className="inline-flex w-full items-center gap-2 text-[13px] text-ink-2 sm:w-auto">
-                        <input type="checkbox" checked={refundOk} onChange={(e) => setRefundOk(e.target.checked)} /> I authorize the refund this reply promises
-                      </label>
-                    )}
+                      <button type="button" disabled={busy} onClick={() => setMode("rework")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
+                        Rework
+                      </button>
+                      <button type="button" disabled={busy} onClick={() => setMode("wrong")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
+                        Wrong decision
+                      </button>
+                    </div>
+                    <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
                   </div>
-                  <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
                 </div>
               ) : (
                 <div className="space-y-2">

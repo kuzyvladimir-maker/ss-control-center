@@ -82,6 +82,13 @@ export async function markPublished(cardId: string, telegramMessageId: string) {
   return { ok: true };
 }
 
+/** The card's facts moved on since it was written: it is rebuilt, not approved. */
+export class CardOutdated extends Error {
+  constructor(public messageId: string, message: string) {
+    super(message);
+  }
+}
+
 export const ASK_COMMENT_RU =
   "Что именно не так и как бы вы ответили? Ответьте на карточку голосом или текстом — я сохраню это как правило и пересоберу ответ.";
 
@@ -99,6 +106,16 @@ export interface CardActionResult {
   /** wrong/rework with a comment → re-run processCase(messageId) in the background. */
   reprocessMessageId?: string;
   ownerInstruction?: string;
+}
+
+/** The ready variant of the card whose reply is exactly the approved text, if any. */
+function pickedVariant(cardJson: string, shown: string): { labelEn: string; headlineRu: string } | null {
+  try {
+    const variants = (JSON.parse(cardJson) as { variants?: Array<{ labelEn: string; headlineRu: string; draftEn: string }> }).variants || [];
+    return variants.find((v) => normalizeBody(v.draftEn) === shown) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function sendNoteRu(mode: SendMode): Promise<string> {
@@ -169,6 +186,19 @@ export async function cardAction(
   if (action === "approve") {
     const mode: SendMode = sendMode ?? "manual";
     if (mode === "auto" && !(await sendTransportEnabled(prisma))) throw new Error("Auto-send is switched off — turn it on, or approve and send the reply yourself");
+    // Facts older than the send gate allows are checked again here, so a card
+    // read in the evening can still be approved: the same facts → it stands;
+    // new scans → it is rebuilt and the owner reads the new one.
+    const { refreshCardEvidence } = await import("./cs-pipeline");
+    const freshness = await refreshCardEvidence(m.id, cardId);
+    if (freshness === "changed") throw new CardOutdated(m.id, "The facts changed since this card was written (the tracking moved on). The hub is rebuilding the card — it will be here in about a minute.");
+    if (freshness === "unavailable") throw new Error("The facts could not be re-checked just now — a data source did not answer. Try again in a minute.");
+    if (freshness === "refreshed") {
+      const again = await prisma.csCard.findUnique({ where: { id: cardId } });
+      m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
+      if (!again || !m) throw new Error("Card not found after the facts were re-checked");
+      Object.assign(card, again);
+    }
     const stored = normalizeBody(m.editedResponse || m.suggestedResponse || "");
     const shown = normalizeBody(shownText ?? overrideText ?? stored);
     if (!shown) throw new Error("No reply text to approve");
@@ -187,7 +217,11 @@ export async function cardAction(
       if (!m) throw new Error("Buyer message not found");
       assertActiveCsStore(m.storeIndex);
       const task = await enqueueSendTask(m, { approvedBy: `owner via ${actor}`, cardId, ownerRefundAuthorized, sendMode: mode, expectedBody: shown });
-      await learnOwnerReply(m, shown, cardId, comment, ownerEdited);
+      // One of the hub's own ready variants, picked with a click: his choice of
+      // decision, recorded as such — not an edit of the wording.
+      const variant = pickedVariant(card.cardJson, shown);
+      if (variant) await prisma.csCard.update({ where: { id: cardId }, data: { ownerComment: [comment, `Выбран вариант: ${variant.labelEn}`].filter(Boolean).join(" · ") } });
+      await learnOwnerReply(m, shown, cardId, variant ? `${comment ? `${comment}. ` : ""}Владелец выбрал готовый вариант решения: ${variant.headlineRu}` : comment, variant ? false : ownerEdited);
       return { ok: true, taskId: task.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
     } catch (e) {
       // Nothing was queued: the card goes back to where the owner found it.

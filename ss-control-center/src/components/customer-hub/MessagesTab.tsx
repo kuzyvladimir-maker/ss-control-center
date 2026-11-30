@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { ChevronDown } from "lucide-react";
 import ExecutionPanel from "./ExecutionPanel";
 import MailInboxPanel from "./MailInboxPanel";
@@ -24,16 +24,9 @@ export default function MessagesTab({
   onQueueFilterChange,
 }: MessagesTabProps) {
   const caseId = useSelectedCaseId();
-  const detailRef = useRef<HTMLDivElement | null>(null);
 
   const handleOpenCase = (messageId: string) => {
     openCaseInUrl(messageId);
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => {
-        // The case opens from its first line: who, the deadline, the facts.
-        detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    }
   };
 
   const handleCloseCase = () => {
@@ -43,42 +36,48 @@ export default function MessagesTab({
   // The legacy case record is loaded only when the owner asks for it.
   // Remembered per case, so opening another case starts collapsed again.
   const [recordFor, setRecordFor] = useState<string | null>(null);
-  const showRecord = Boolean(caseId && recordFor === caseId);
+
+  /**
+   * The open case: the decision card IS the case view; the older, full record
+   * stays one click away for the rare look-up. Drawn by the queue in place of
+   * the case's own card.
+   */
+  const renderCase = (id: string) => {
+    const showRecord = recordFor === id;
+    return (
+      <div id="active-case-detail" className="space-y-2">
+        <DecisionCard messageId={id} onClose={handleCloseCase} />
+        <div className="rounded-xl border border-rule bg-surface">
+          <button
+            type="button"
+            aria-expanded={showRecord}
+            aria-controls="full-case-record"
+            onClick={() => setRecordFor(showRecord ? null : id)}
+            className="flex w-full items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-left text-[13px] font-medium text-ink-2 hover:bg-surface-tint sm:px-6"
+          >
+            <span>Full case record</span>
+            <ChevronDown size={16} className={showRecord ? "shrink-0 rotate-180 text-ink-3 transition-transform" : "shrink-0 text-ink-3 transition-transform"} />
+          </button>
+          {showRecord && (
+            <div id="full-case-record" className="border-t border-rule p-3 sm:p-4">
+              <MessageDetail messageId={id} onClose={handleCloseCase} />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-4">
-      {caseId && (
-        <div ref={detailRef} id="active-case-detail" className="scroll-mt-4 space-y-4">
-          {/* The decision card IS the case view. The older, full record of the
-              case stays one click away for the rare look-up. */}
-          <DecisionCard messageId={caseId} onClose={handleCloseCase} />
-          <div className="rounded-[14px] border border-rule bg-surface">
-            <button
-              type="button"
-              aria-expanded={showRecord}
-              aria-controls="full-case-record"
-              onClick={() => setRecordFor(showRecord ? null : caseId)}
-              className="flex w-full items-center justify-between gap-3 rounded-[14px] px-5 py-3.5 text-left text-[13.5px] font-medium text-ink-2 hover:bg-surface-tint sm:px-7"
-            >
-              <span>Full case record</span>
-              <ChevronDown size={16} className={showRecord ? "shrink-0 rotate-180 text-ink-3 transition-transform" : "shrink-0 text-ink-3 transition-transform"} />
-            </button>
-            {showRecord && (
-              <div id="full-case-record" className="border-t border-rule p-3 sm:p-4">
-                <MessageDetail messageId={caseId} onClose={handleCloseCase} />
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 1. Primary block: open cases waiting for a reply */}
+      {/* 1. Primary block: open cases waiting for a reply; the open case unfolds inside it */}
       <OpenCasesPanel
         storeFilter={storeFilter}
         filter={queueFilter}
         onFilterChange={onQueueFilterChange}
         selectedCaseId={caseId}
         onOpenCase={handleOpenCase}
+        renderCase={renderCase}
       />
 
       {/* 2. Compact Seller Central cross-check line right below open cases */}

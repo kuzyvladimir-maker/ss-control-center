@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
-import { RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { openCaseInUrl } from "./case-navigation";
 import AutoSendSwitch, { useAutoSend } from "./AutoSendSwitch";
@@ -74,6 +74,13 @@ interface OpenCasesPanelProps {
   onFilterChange?: (filter: QueueFilter) => void;
   selectedCaseId?: string | null;
   onOpenCase?: (messageId: string) => void;
+  /**
+   * The open case, drawn in place of its row: the queue is a list of cards
+   * that unfold where they stand (owner, 2026-11-29). A case that is not in
+   * the visible list — answered, filtered out, older than 7 days — unfolds
+   * above it.
+   */
+  renderCase?: (messageId: string) => ReactNode;
 }
 
 const REFRESH_INTERVAL_MS = 120_000;
@@ -135,81 +142,59 @@ function formatCountdown(hoursLeft: number): {
   return { label: `${Math.round(hoursLeft)} h left`, tone: "ok" };
 }
 
-const TONE = {
+type StatusTone = "act" | "ok" | "bad" | "plain" | "quiet";
+
+/** The chip of a status, and the half-tone of the whole case card that carries it. */
+const CHIP: Record<StatusTone, string> = {
   act: "bg-warn-tint text-warn-strong font-semibold",
-  ok: "bg-green-soft text-green-ink",
+  ok: "bg-green-soft2/70 text-green-ink font-semibold",
   bad: "bg-danger-tint text-destructive font-semibold",
-  plain: "bg-surface-tint text-ink-2 border border-rule",
+  plain: "bg-surface text-ink-2 border border-rule",
   quiet: "bg-bg-elev text-ink-3",
+};
+const CARD_TINT: Record<StatusTone, string> = {
+  act: "border-warn/25 bg-warn-tint/40 hover:bg-warn-tint/70",
+  ok: "border-green/20 bg-green-soft/60 hover:bg-green-soft",
+  bad: "border-danger/25 bg-danger-tint/45 hover:bg-danger-tint/75",
+  plain: "border-rule bg-surface-tint hover:bg-bg-elev/70",
+  quiet: "border-rule bg-surface hover:bg-surface-tint",
 };
 
 /**
  * Where the case stands, as one line: whose move it is. An approved reply
  * shows who sends it (the VPS agent or the owner) and how that is going.
  */
-function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; className: string } {
+function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; tone: StatusTone } {
   const stuck = item.urgencyFlags?.includes("send_stuck");
   switch (item.sendTaskStatus) {
     case "CLAIMED":
-      return stuck ? { label: "Auto-send stuck on the VPS", className: TONE.bad } : { label: "Sending now", className: TONE.ok };
+      return stuck ? { label: "Auto-send stuck on the VPS", tone: "bad" } : { label: "Sending now", tone: "ok" };
     case "QUEUED":
-      if (item.sendMode === "manual") return { label: "Approved · you send it", className: TONE.plain };
-      if (item.sendApprovalExpired) return { label: "Approval expired · approve again", className: TONE.act };
-      if (!autoSendOn) return { label: "Approved · auto-send is off", className: TONE.act };
-      return stuck ? { label: "Auto-send waiting too long", className: TONE.bad } : { label: "Queued for auto-send", className: TONE.ok };
+      if (item.sendMode === "manual") return { label: "Approved · you send it", tone: "plain" };
+      if (item.sendApprovalExpired) return { label: "Approval expired · approve again", tone: "act" };
+      if (!autoSendOn) return { label: "Approved · auto-send is off", tone: "act" };
+      return stuck ? { label: "Auto-send waiting too long", tone: "bad" } : { label: "Queued for auto-send", tone: "ok" };
     case "MANUAL":
-      return { label: "Approved · you send it", className: TONE.plain };
+      return { label: "Approved · you send it", tone: "plain" };
     case "FAILED":
     case "BLOCKED":
-      return { label: "Auto-send failed", className: TONE.bad };
+      return { label: "Auto-send failed", tone: "bad" };
     case "UNKNOWN":
-      return { label: "Send result unknown", className: TONE.bad };
+      return { label: "Send result unknown", tone: "bad" };
   }
   switch (item.cardStatus) {
     case "PUBLISHED":
     case "PENDING":
-      return { label: item.urgencyFlags?.includes("card_stale") ? "Your decision needed (2h+)" : "Your decision needed", className: TONE.act };
+      return { label: "Your decision needed", tone: "act" };
     case "APPROVED":
-      return { label: "Approved · you send it", className: TONE.plain };
+      return { label: "Approved · you send it", tone: "plain" };
     case "REWORK":
     case "WRONG":
-      return { label: "Rebuilding with your note", className: TONE.plain };
+      return { label: "Rebuilding with your note", tone: "plain" };
     default:
-      if (item.cardStatus) return { label: item.cardStatus, className: TONE.quiet };
-      return { label: item.urgencyFlags?.includes("no_card") ? "No card yet" : "Collecting facts", className: item.urgencyFlags?.includes("no_card") ? TONE.act : TONE.quiet };
+      if (item.cardStatus) return { label: item.cardStatus, tone: "quiet" };
+      return item.urgencyFlags?.includes("no_card") ? { label: "No card yet", tone: "act" } : { label: "Collecting facts", tone: "quiet" };
   }
-}
-
-function mailBadge(mail: string): { label: string; className: string } {
-  if (mail === "awaiting") {
-    return {
-      label: "Mail: awaiting",
-      className: "bg-surface-tint text-ink-2 border border-rule",
-    };
-  }
-  return {
-    label: "Mail: unverified",
-    className: "bg-warn-tint text-warn-strong",
-  };
-}
-
-function screenBadge(screenCheck: string): { label: string; className: string } {
-  if (screenCheck === "listed") {
-    return {
-      label: "SC: listed",
-      className: "bg-green-soft text-green-ink",
-    };
-  }
-  if (screenCheck === "not_listed") {
-    return {
-      label: "SC: not listed",
-      className: "bg-warn-tint text-warn-strong",
-    };
-  }
-  return {
-    label: "SC: unchecked",
-    className: "bg-bg-elev text-ink-3",
-  };
 }
 
 function sortByDeadline(list: OpenCaseItem[]): OpenCaseItem[] {
@@ -229,6 +214,7 @@ export default function OpenCasesPanel({
   onFilterChange,
   selectedCaseId,
   onOpenCase,
+  renderCase,
 }: OpenCasesPanelProps) {
   const [data, setData] = useState<OpenCasesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -331,142 +317,73 @@ export default function OpenCasesPanel({
       ? activeCases.length
       : activeCases.length + (data?.notIngested?.length ?? 0);
 
-  const renderCaseRows = (rows: OpenCaseItem[]) => (
-    <>
-      {/* Phone: one tappable block per case — who, how late, whose move. */}
-      <ul className="divide-y divide-rule sm:hidden">
-        {rows.map((item) => {
-          const id = item.id || item.messageId || "";
-          const countdown = formatCountdown(liveHoursLeft(item, nowMs));
-          const status = statusBadge(item, autoSendOn);
+  const idOf = (item: OpenCaseItem) => item.id || item.messageId || "";
+  const openInList = Boolean(selectedCaseId && renderCase && filteredActiveCases.some((m) => idOf(m) === selectedCaseId));
+  const openRef = useRef<HTMLLIElement | null>(null);
+  const topRef = useRef<HTMLDivElement | null>(null);
+  // A case unfolds from its first line: who, the deadline, the facts.
+  useEffect(() => {
+    if (!selectedCaseId || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return;
+    window.requestAnimationFrame(() => (openRef.current ?? topRef.current)?.scrollIntoView?.({ behavior: "smooth", block: "start" }));
+  }, [selectedCaseId, openInList]);
+
+  /**
+   * The queue as cards on half-tones: the tone says whose move it is, the
+   * chip on the right how late it is. `unfold` = the selected case opens in
+   * place of its card (the main list); elsewhere a card only points to it.
+   */
+  const renderCaseRows = (rows: OpenCaseItem[], unfold = false) => (
+    <ul className="space-y-2 px-3 py-2.5 sm:px-4">
+      {rows.map((item) => {
+        const id = idOf(item);
+        const selected = Boolean(id && selectedCaseId === id);
+        if (selected && unfold && renderCase) {
           return (
-            <li key={`${id}:${item.order || "no-order"}`}>
-              <button type="button" onClick={() => handleSelectCase(item)} className={cn("flex w-full items-start justify-between gap-3 px-4 py-3 text-left", id && selectedCaseId === id ? "bg-green-soft" : "active:bg-surface-tint")}>
-                <span className="min-w-0">
-                  <span className="block truncate text-[15px] font-semibold text-ink">{item.buyer || "Unknown buyer"}</span>
-                  <span className="mt-0.5 block font-mono text-[12px] text-ink-2">{item.order || "No order ID"}</span>
-                  <span className={cn("mt-1.5 inline-flex items-center rounded px-2 py-0.5 text-[11.5px] font-medium", status.className)}>{status.label}</span>
-                </span>
-                <span className="shrink-0 text-right">
-                  <span
-                    className={cn(
-                      "inline-flex items-center rounded px-2 py-0.5 text-xs tabular",
-                      countdown.tone === "overdue" ? "bg-danger-tint text-destructive font-semibold" : countdown.tone === "due_soon" ? "bg-warn-tint text-warn-strong font-semibold" : "bg-bg-elev text-ink-2 font-medium"
-                    )}
-                  >
-                    {countdown.label}
-                  </span>
-                  <span className="mt-1 block text-[11px] text-ink-3 tabular">Due {formatEt(item.deadline)}</span>
-                </span>
-              </button>
+            <li key={`${id}:open`} ref={openRef} className="scroll-mt-4 space-y-2">
+              {renderCase(id)}
             </li>
           );
-        })}
-      </ul>
-    <div className="hidden overflow-x-auto sm:block">
-      <table className="w-full text-left text-sm">
-        <thead>
-          <tr className="border-b border-rule bg-surface-tint text-[11px] font-mono uppercase tracking-wider text-ink-3">
-            <th className="px-4 py-2.5">Buyer / order</th>
-            <th className="px-3 py-2.5">Buyer wrote (ET)</th>
-            <th className="px-3 py-2.5">24h deadline</th>
-            <th className="px-3 py-2.5">Status</th>
-            <th className="px-3 py-2.5">Evidence</th>
-            <th className="px-4 py-2.5 text-right">Case</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((item) => {
-            const id = item.id || item.messageId || "";
-            const hours = liveHoursLeft(item, nowMs);
-            const countdown = formatCountdown(hours);
-            const status = statusBadge(item, autoSendOn);
-            const mail = mailBadge(item.mail);
-            const screen = screenBadge(item.screenCheck);
-            const selected = Boolean(id && selectedCaseId === id);
-
-            return (
-              <tr
-                key={`${id}:${item.order || "no-order"}`}
-                role="button"
-                tabIndex={0}
-                onClick={() => handleSelectCase(item)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    handleSelectCase(item);
-                  }
-                }}
-                className={cn(
-                  "border-b border-rule last:border-b-0 cursor-pointer transition-colors",
-                  selected
-                    ? "bg-green-soft"
-                    : "hover:bg-surface-tint"
-                )}
-              >
-                <td className="px-4 py-3 align-top">
-                  <div className="font-semibold text-ink">
-                    {item.buyer || "Unknown buyer"}
-                  </div>
-                  <div className="mt-0.5 font-mono text-xs text-ink-2">
-                    {item.order || "No order ID"}
-                  </div>
-                </td>
-                <td className="px-3 py-3 align-top text-xs text-ink-2 tabular whitespace-nowrap">
-                  {formatEt(item.receivedAt)}
-                </td>
-                <td className="px-3 py-3 align-top whitespace-nowrap">
-                  <span
-                    className={cn(
-                      "inline-flex items-center rounded px-2 py-0.5 text-xs tabular",
-                      countdown.tone === "overdue"
-                        ? "bg-danger-tint text-destructive font-semibold"
-                        : countdown.tone === "due_soon"
-                          ? "bg-warn-tint text-warn-strong font-semibold"
-                          : "bg-bg-elev text-ink-2 font-medium"
-                    )}
-                  >
-                    {countdown.label}
-                  </span>
-                  <div className="mt-1 text-[11px] text-ink-3 tabular">
-                    Due {formatEt(item.deadline)}
-                  </div>
-                </td>
-                <td className="px-3 py-3 align-top whitespace-nowrap">
-                  <span className={cn("inline-flex items-center rounded px-2 py-0.5 text-[11.5px] font-medium", status.className)}>{status.label}</span>
-                </td>
-                <td className="px-3 py-3 align-top">
-                  <div className="flex flex-wrap gap-1">
-                    <span
-                      className={cn(
-                        "inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap",
-                        mail.className
-                      )}
-                    >
-                      {mail.label}
-                    </span>
-                    <span
-                      className={cn(
-                        "inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap",
-                        screen.className
-                      )}
-                    >
-                      {screen.label}
-                    </span>
-                  </div>
-                </td>
-                <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                  <span className="text-xs font-medium text-green">
-                    {selected ? "Open" : "Open case →"}
-                  </span>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-    </>
+        }
+        const countdown = formatCountdown(liveHoursLeft(item, nowMs));
+        const status = statusBadge(item, autoSendOn);
+        return (
+          <li key={`${id}:${item.order || "no-order"}`}>
+            <button
+              type="button"
+              aria-expanded={false}
+              onClick={() => handleSelectCase(item)}
+              className={cn("group flex w-full items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors sm:gap-4", CARD_TINT[status.tone], selected && "ring-2 ring-green/40")}
+            >
+              <ChevronRight size={16} className="shrink-0 text-ink-3 transition-transform group-hover:translate-x-0.5" />
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <span className="truncate text-[15px] font-semibold text-ink">{item.buyer || "Unknown buyer"}</span>
+                  <span className="font-mono text-[12px] text-ink-2">{item.order || "No order ID"}</span>
+                </span>
+                <span className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span className={cn("inline-flex items-center rounded px-2 py-0.5 text-[11.5px]", CHIP[status.tone])}>{status.label}</span>
+                  <span className="tabular text-[12px] text-ink-3">wrote {formatEt(item.receivedAt)}</span>
+                  {/* The cross-checks are shown only when they say something unusual. */}
+                  {item.mail !== "awaiting" && <span className="inline-flex items-center rounded bg-warn-tint px-1.5 py-0.5 text-[10.5px] font-medium text-warn-strong">Mail: unverified</span>}
+                  {item.screenCheck === "not_listed" && <span className="inline-flex items-center rounded bg-warn-tint px-1.5 py-0.5 text-[10.5px] font-medium text-warn-strong">Not on the Seller Central list</span>}
+                </span>
+              </span>
+              <span className="shrink-0 text-right">
+                <span
+                  className={cn(
+                    "inline-flex items-center rounded px-2 py-0.5 text-xs tabular",
+                    countdown.tone === "overdue" ? "bg-danger-tint text-destructive font-semibold" : countdown.tone === "due_soon" ? "bg-warn-tint text-warn-strong font-semibold" : "bg-surface text-ink-2 font-medium"
+                  )}
+                >
+                  {countdown.label}
+                </span>
+                <span className="mt-1 block text-[11px] text-ink-3 tabular">due {formatEt(item.deadline)}</span>
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
   );
 
   return (
@@ -686,12 +603,19 @@ export default function OpenCasesPanel({
         </div>
       )}
 
-      {/* Primary open-cases rows */}
+      {/* A case that is open but not in the list below (answered, filtered out, older than 7 days). */}
+      {selectedCaseId && renderCase && (data || error) && !openInList && (
+        <div ref={topRef} className="scroll-mt-4 space-y-2 px-3 pt-3 sm:px-4">
+          {renderCase(selectedCaseId)}
+        </div>
+      )}
+
+      {/* The queue: one card per case, unfolding in place */}
       <div className="py-1">
         {!data && !error ? (
           <p className="px-4 py-6 text-sm text-ink-3">Loading open cases…</p>
         ) : filteredActiveCases.length > 0 ? (
-          renderCaseRows(filteredActiveCases)
+          renderCaseRows(filteredActiveCases, true)
         ) : isStaleOrFailed ? (
           <p className="px-4 py-6 text-sm text-ink-2">
             Live queue status is unverified until the mail source refreshes.
@@ -725,9 +649,7 @@ export default function OpenCasesPanel({
             Unanswered buyer messages older than 7 days are listed for review
             rather than chased automatically. Click any row to inspect the case.
           </p>
-          <div className="-mx-4 border-t border-rule">
-            {renderCaseRows(agedCases)}
-          </div>
+          <div className="-mx-4 border-t border-rule">{renderCaseRows(agedCases)}</div>
         </details>
       )}
     </section>

@@ -37,6 +37,10 @@ import {
 import { runAutosend } from "./autosend-runner";
 import { FACT_LABEL_RU, renderCardText, verdictFromBrief } from "./card-format";
 import { cancelAlertRu, cancelFactRu, easternDay } from "./cancel-rules";
+import { buildOffer, offerBriefRu, ourErrorClaimed, wantsTwoOptions, type Offer } from "./two-options";
+import { splitDecision } from "./card-summary";
+import { requestsPhotos } from "./reply-policy";
+import { STALE_EVIDENCE, evidenceOnlyStale, factsFingerprint } from "./decision-send-gate";
 export { enqueueSendTask } from "./cs-tasks";
 
 type Msg = NonNullable<Awaited<ReturnType<typeof prisma.buyerMessage.findUnique>>>;
@@ -158,11 +162,62 @@ export interface CardPayload {
   decisionRu: string;
   /** Russian translation of draftEn for the owner (never sent). */
   draftRu: string | null;
+  /** What the card's own decision is, for the switch between variants (English, UI). */
+  mainLabelEn?: string;
+  /** The card's own reply names a refund: approving it needs the owner's explicit authorization. */
+  mainRefund?: boolean;
+  /** The amounts of the card's own offer, for the authorization line. */
+  mainOffer?: { key: string; percent: number; partialAmount: number | null; fullAmount: number | null };
+  /** What the owner must know about the card's own offer (a frozen order and a return, for one). */
+  mainWarningsRu?: string[];
+  /**
+   * Other ready decisions for the same case — the owner picks one with a
+   * click instead of a rework round (owner, 2026-11-29: "я предложил
+   * альтернативное решение"). Each carries its own reply in both languages.
+   */
+  variants?: CardVariant[];
   draftEn: string;
   attachments: string[];
   buttons: Array<{ action: "approve" | "wrong" | "rework"; label: string; callbackData: string }>;
   textRu: string;
 }
+
+export interface CardVariant {
+  key: string;
+  labelEn: string;
+  headlineRu: string;
+  nextRu: string[];
+  notSaidRu: string[];
+  warningsRu: string[];
+  draftEn: string;
+  draftRu: string;
+  /** The reply names money: the owner authorizes it when he approves. */
+  refund: boolean;
+  percent?: number;
+  partialAmount?: number | null;
+  fullAmount?: number | null;
+}
+
+/** The listing title in full: the order line the facts carry (one-item orders), else the message's own field. */
+function listingTitle(m: Msg, snap: CaseDataSnapshot): string | null {
+  const lines = (snap.evidence as { orderLines?: Array<{ title?: string | null }> } | undefined)?.orderLines || [];
+  return lines.length === 1 && lines[0].title?.trim() ? lines[0].title.trim() : m.product;
+}
+
+const asVariant = (o: Offer): CardVariant => ({
+  key: o.key,
+  labelEn: o.labelEn,
+  headlineRu: o.headlineRu,
+  nextRu: o.nextRu,
+  notSaidRu: o.notSaidRu,
+  warningsRu: o.warningsRu,
+  draftEn: o.draftEn,
+  draftRu: o.draftRu,
+  refund: o.refund,
+  percent: o.percent,
+  partialAmount: o.partialAmount,
+  fullAmount: o.fullAmount,
+});
 
 export async function createCard(
   m: Msg,
@@ -181,7 +236,11 @@ export async function createCard(
    * already answered — no buttons, no draft to send, the message's
    * caseStage is left as is.
    */
-  opts: { infoOnly?: boolean } = {}
+  opts: {
+    infoOnly?: boolean;
+    /** The card's own decision is this offer (the owner instructed it, or the facts call for it). */
+    offer?: Offer;
+  } = {}
 ) {
   assertActiveCsStore(m.storeIndex);
   const queueEvidence = opts.infoOnly ? null : await assertCaseOpen(m);
@@ -296,6 +355,23 @@ export async function createCard(
         ],
     textRu: "",
   };
+  // Ready alternatives for "we sent the wrong thing" (owner ruling 2026-11-29,
+  // two-options.ts): the offer in two shapes, one click away from the card's
+  // own decision. Never on an information card or one without a reply.
+  if (!opts.infoOnly && !missingRu && payload.draftEn) {
+    const offerInput = { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(m, snap), productType: m.productType, percent: opts.offer?.percent };
+    const frozen = m.productType === "Frozen";
+    if (opts.offer) {
+      payload.mainLabelEn = opts.offer.labelEn;
+      payload.mainRefund = true;
+      payload.mainOffer = { key: opts.offer.key, percent: opts.offer.percent, partialAmount: opts.offer.partialAmount, fullAmount: opts.offer.fullAmount };
+      payload.mainWarningsRu = opts.offer.warningsRu;
+      payload.variants = frozen && opts.offer.key === "two_options" ? [asVariant(buildOffer("partial_only", offerInput))] : [];
+    } else if (!m.editedResponse && ourErrorClaimed([m.customerMessage], m.problemType)) {
+      payload.mainLabelEn = requestsPhotos(payload.draftEn) ? "Ask for photos first" : "Reply as proposed";
+      payload.variants = [asVariant(buildOffer("two_options", offerInput)), ...(frozen ? [asVariant(buildOffer("partial_only", offerInput))] : [])];
+    }
+  }
   payload.draftRu = opts.infoOnly || missingRu
     ? null
     : (m.editedResponse ? m.editedResponseRu : m.suggestedResponseRu) ||
@@ -364,6 +440,38 @@ export async function setApprovedReply(
   const card = await prisma.csCard.findUnique({ where: { id: cardId } });
   return { cardId, version: card?.version ?? 1 };
 }
+
+/**
+ * A card whose facts are complete but older than the send gate allows (two
+ * hours for a parcel still moving): collect them again. The same facts → the
+ * card stands, on the new stamp. Different facts → the card is out of date and
+ * must be rebuilt. A collection that came back poorer than the one the card
+ * rests on is a source that did not answer, not news: nothing is changed.
+ */
+export async function refreshCardEvidence(messageId: string, cardId: string): Promise<"fresh" | "refreshed" | "changed" | "unavailable"> {
+  const m = await prisma.buyerMessage.findUnique({ where: { id: messageId } });
+  const card = await prisma.csCard.findUnique({ where: { id: cardId } });
+  if (!m || !card) return "fresh";
+  if (!evidenceOnlyStale(m.caseDataJson)) return "fresh";
+  const prev = parseSnapshot(m.caseDataJson) as CaseDataSnapshot;
+  const { snapshot, patch } = await collectCaseData(m, prev);
+  if (!snapshot.decision?.ready || missingKeys(snapshot).length > missingKeys(prev).length) return "unavailable";
+  if (factsFingerprint(snapshot) !== factsFingerprint(prev)) return "changed";
+  const json = JSON.stringify(snapshot);
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(card.cardJson) as Record<string, unknown>;
+  } catch {
+    return "changed";
+  }
+  payload.evidenceHash = createHash("sha256").update(json).digest("hex");
+  await prisma.$transaction([
+    prisma.buyerMessage.update({ where: { id: m.id }, data: { ...patch, caseDataJson: json } }),
+    prisma.csCard.update({ where: { id: card.id }, data: { cardJson: JSON.stringify(payload) } }),
+  ]);
+  return "refreshed";
+}
+export { STALE_EVIDENCE };
 
 // ── Main entry ────────────────────────────────────────────────────────
 
@@ -444,6 +552,32 @@ export async function processCase(
     const cardId = await createCard(m, snapshot, { ownerBriefRu: m.ownerBrief }, missingRu);
     return { stage: "NEEDS_OWNER_DATA", cardId, missing: missingKeys(snapshot) };
   }
+  // Owner ruling 2026-11-29: "offer two options" on a card is carried out as
+  // he gave it — by the hub's own wording with computed amounts, not by the
+  // model, whose rules ("food is not asked back", "over $50 the owner
+  // decides") exist for cases where he has NOT decided. Here he has.
+  const offerAsked = wantsTwoOptions(ownerInstruction);
+  if (offerAsked) {
+    const prevCard = await prisma.csCard.findFirst({ where: { buyerMessageId: m.id }, orderBy: { version: "desc" }, select: { cardJson: true } });
+    let prevPayload: Partial<CardPayload> = {};
+    try {
+      prevPayload = prevCard ? (JSON.parse(prevCard.cardJson) as Partial<CardPayload>) : {};
+    } catch {
+      prevPayload = {};
+    }
+    const offer = buildOffer("two_options", { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(m, snapshot), productType: m.productType, percent: offerAsked.percent });
+    const facts = prevPayload.decisionRu ? splitDecision(prevPayload.decisionRu).reasons : snapshot.decision?.factsRu || [];
+    const brief = offerBriefRu(offer, facts, { byOwnerInstruction: true });
+    m = await prisma.buyerMessage.update({
+      where: { id: m.id },
+      data: { action: "partial_refund", whoShouldPay: "us", suggestedResponse: offer.draftEn, suggestedResponseRu: offer.draftRu, editedResponse: null, editedResponseRu: null, ownerBrief: brief, status: "ANALYZED" },
+    });
+    // The buyer's words and the thread summary stay as the previous card had them.
+    const historyRu = (prevPayload.historyRu || "").split("\n").filter((l) => l.trim() && !/запись хаба|служебная пометка/i.test(l)).join("\n") || null;
+    const cardId = await createCard(m, snapshot, { ownerBriefRu: brief, clientGistRu: prevPayload.clientRu || null, historyRu }, null, { offer });
+    return { stage: "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
+  }
+
   const input = analysisInput(
       m,
       thread,
