@@ -29,6 +29,8 @@ export interface OpenCaseItem {
   /** Who sends the approved reply. Absent on an older server. */
   sendMode?: "auto" | "manual" | null;
   sendApprovalExpired?: boolean;
+  /** Send was pressed and the thread left Amazon's "Response needed" list. */
+  sendLeftList?: boolean;
   telegramLink: string | null;
 }
 
@@ -172,15 +174,15 @@ function statusBadge(item: OpenCaseItem, autoSendOn: boolean): { label: string; 
     case "QUEUED":
       if (item.sendMode === "manual") return { label: "Approved · you send it", tone: "plain" };
       if (item.sendApprovalExpired) return { label: "Approval expired · approve again", tone: "act" };
-      if (!autoSendOn) return { label: "Approved · auto-send is off", tone: "act" };
-      return stuck ? { label: "Auto-send waiting too long", tone: "bad" } : { label: "Queued for auto-send", tone: "ok" };
+      if (!autoSendOn) return { label: "Approved · NOT sent, auto-send is off", tone: "act" };
+      return stuck ? { label: "NOT sent · waiting too long", tone: "bad" } : { label: "Approved · NOT sent yet", tone: "act" };
     case "MANUAL":
       return { label: "Approved · you send it", tone: "plain" };
     case "FAILED":
     case "BLOCKED":
       return { label: "Auto-send failed", tone: "bad" };
     case "UNKNOWN":
-      return { label: "Send result unknown", tone: "bad" };
+      return item.sendLeftList ? { label: "Sent · awaiting Amazon's confirmation", tone: "ok" } : { label: "Send result unknown", tone: "bad" };
   }
   switch (item.cardStatus) {
     case "PUBLISHED":

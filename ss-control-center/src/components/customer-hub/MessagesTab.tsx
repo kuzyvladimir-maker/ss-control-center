@@ -46,7 +46,8 @@ export default function MessagesTab({
     const showRecord = recordFor === id;
     return (
       <div id="active-case-detail" className="space-y-2">
-        <DecisionCard messageId={id} onClose={handleCloseCase} />
+        {/* A decision changes whose move it is: the queue is read again at once. */}
+        <DecisionCard messageId={id} onClose={handleCloseCase} onDecided={() => window.dispatchEvent(new Event("cs-mail-refresh"))} />
         <div className="rounded-xl border border-rule bg-surface">
           <button
             type="button"

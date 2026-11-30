@@ -78,7 +78,7 @@ export interface OpenCase {
   /** When the buyer's latest message arrived (Amazon's time, else the hub's). */
   newestReceivedAt: Date;
   card: { id: string; status: string; version: number; createdAt: Date; publishedAt: Date | null; telegramMessageId: string | null } | null;
-  sendTask: { id: string; status: string; createdAt: Date; mode: "auto" | "manual"; expired: boolean } | null;
+  sendTask: { id: string; status: string; createdAt: Date; mode: "auto" | "manual"; expired: boolean; leftList: boolean } | null;
   lookupTask: { id: string; status: string; createdAt: Date } | null;
   covered: boolean;
   urgency: Urgency;
@@ -170,7 +170,7 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
       card: card
         ? { id: card.id, status: card.status, version: card.version, createdAt: card.createdAt, publishedAt: card.publishedAt, telegramMessageId: card.telegramMessageId }
         : null,
-      sendTask: sendTask ? { id: sendTask.id, status: sendTask.status, createdAt: sendTask.createdAt, mode: sendModeOf(sendTask), expired: approvalExpired(sendTask) } : null,
+      sendTask: sendTask ? { id: sendTask.id, status: sendTask.status, createdAt: sendTask.createdAt, mode: sendModeOf(sendTask), expired: approvalExpired(sendTask), leftList: /"leftResponseNeeded":true/.test(sendTask.resultJson || "") } : null,
       lookupTask: lookupTask ? { id: lookupTask.id, status: lookupTask.status, createdAt: lookupTask.createdAt } : null,
       covered,
       // A queued reply is "stuck" only while something is meant to take it:
@@ -256,7 +256,7 @@ const LEVEL_RU: Record<UrgencyLevel, string> = {
 };
 
 const SEND_STATE_RU: Record<string, string> = {
-  QUEUED: "ждёт автоотправки",
+  QUEUED: "ЕЩЁ НЕ ОТПРАВЛЕН, ждёт отправщика",
   CLAIMED: "агент на VPS отправляет",
   MANUAL: "отправляете сами",
   FAILED: "автоотправка не удалась — нужно ваше решение",
@@ -266,6 +266,7 @@ const SEND_STATE_RU: Record<string, string> = {
 
 function cardStateRu(c: OpenCase): string {
   if (c.sendTask) {
+    if (c.sendTask.status === "UNKNOWN" && c.sendTask.leftList) return "ответ отправлен, ждём письмо-подтверждение Amazon";
     const state = c.sendTask.status === "QUEUED" && c.sendTask.mode === "manual" ? "MANUAL" : c.sendTask.status;
     const expired = c.sendTask.status === "QUEUED" && c.sendTask.expired ? " — утверждение старше 24 ч, нужно утвердить заново" : "";
     return `ответ утверждён, ${SEND_STATE_RU[state] || `отправка ${state}`}${expired} (с ${etTime(c.sendTask.createdAt)} ET)`;
@@ -421,6 +422,8 @@ async function buildView(now: Date) {
         // Who sends the approved reply; a queued one whose approval ran out waits for the owner again.
         sendMode: c.sendTask?.mode ?? null,
         sendApprovalExpired: c.sendTask?.expired ?? false,
+        // Send was pressed and the thread left Amazon's "Response needed" list.
+        sendLeftList: c.sendTask?.leftList ?? false,
         telegramLink: telegramLink(c.card?.telegramMessageId),
         stale: false,
         lastScanAt,

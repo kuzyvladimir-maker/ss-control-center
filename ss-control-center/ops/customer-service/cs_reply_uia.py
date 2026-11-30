@@ -196,13 +196,14 @@ class Desktop:
     def open(self, *, no_typing=False):
         worker.TAB_OPENED = False
         worker.ZOOM_CHANGED = False
-        if no_typing:
-            self.hands('key', 'super+r')
-            time.sleep(1)
-            route = self.read('run-inbox')
-            if not route['ready']:
-                self.hands('key', 'Escape')
-                raise Refused('saved_inbox_route_unavailable')
+        # The proven way in (live, 2026-11-29): the Run dialog still holds the
+        # collector's own inbox command — verify it through UI Automation and
+        # press OK. Nothing is typed, and no OCR box calibrated for one page
+        # zoom decides whether the right profile is in front.
+        self.hands('key', 'super+r')
+        time.sleep(1)
+        route = self.read('run-inbox')
+        if route['ready']:
             point(route['open'])
             worker.TAB_OPENED = True
             self.click(route['open'])
@@ -211,7 +212,11 @@ class Desktop:
             self.hands('shot', shot)
             require(worker.own_tab_in_front(shot), 'owned_browser_window_unproven')
         else:
-            worker.focus_default_profile(self.folder, hands_fn=self.hands, attempts=1, normalize_zoom=False)
+            self.hands('key', 'Escape')
+            require(not no_typing, 'saved_inbox_route_unavailable')
+            # No saved command: type it, exactly as the collector does — with the
+            # page zoom its account check is calibrated for (75 %).
+            worker.focus_default_profile(self.folder, hands_fn=self.hands, attempts=2, normalize_zoom=True)
         require(worker.TAB_OPENED, 'owned_browser_tab_unproven')
         # Bind the tab before any Seller Central content action.
         self.tab = self.read('tab')['tabKey']
@@ -546,35 +551,94 @@ class Reply:
         self.desktop.click(button, final_check=arm_click)
         sent_at = self.state['sendIntent']
         self.mark('verify')
-        self.desktop.reload()
-        for _ in range(5):
+        trace = self.result.setdefault('verifyTrace', [])
+
+        def proven(observed_at, left):
+            self.result['sentVerification'] = dict(
+                source='seller_central_screen', method='uia_read', storeIndex=1, orderId=self.order,
+                bodySha256=self.task['bodySha256'], sentAt=sent_at, observedAt=observed_at,
+                sellerMessageVisible=True, followsBuyerMessage=True, afterReload=True,
+                processingResponse=False, leftResponseNeeded=left,
+                evidenceRef='cs-reply-uia/' + self.task['id'], permit=permit['permit'])
+            proof = self.result['sentVerification']
+            self.mark('send_verified', evidence={key: value for key, value in proof.items() if key != 'permit'},
+                      report=dict(outcome='DONE', result={'phase': 'send_verified', 'sentVerification': proof}))
+
+        # Seller Central posts the reply in the background. Reloading the page
+        # in the same second could cut that request short: give it time first.
+        time.sleep(6)
+        # 1. The thread as it stands on the screen, BEFORE any reload. An
+        #    answered thread leaves the "Response needed" list, so after a
+        #    reload it can no longer be opened from that list (first live
+        #    send, 2026-11-29: sent, and unprovable for exactly this reason).
+        seen = False
+        for _ in range(3):
+            snap = None
+            for mode in ('reply', 'composer'):
+                try:
+                    snap = self.scoped(mode)
+                    break
+                except (Refused, ValueError) as exc:
+                    trace.append(dict(step='before_reload', mode=mode, error=error_code(exc)))
+            if snap is not None:
+                shown = self.sent_shown(snap)
+                trace.append(dict(step='before_reload', messages=len(snap['messages']),
+                                  last=snap['messages'][-1]['author'] if snap['messages'] else None,
+                                  processing=snap['reply']['processing'], shown=shown))
+                seen = seen or shown
+                if shown and not snap['reply']['processing']:
+                    break
+            time.sleep(3)
+        # 2. After a reload — Amazon's own state, not this page's memory of
+        #    it: either the thread is gone from "Response needed" (and the
+        #    reply was read in it a moment ago), or it is still listed and
+        #    shows the reply when opened again.
+        for _ in range(4):
+            self.desktop.reload()
             try:
-                snap = self.scoped('reply')
-                observed_at = hub_now().isoformat()
-            except (Refused, ValueError):
-                time.sleep(1)
+                inbox = self.desktop.read('reply-inbox')
+            except (Refused, ValueError) as exc:
+                trace.append(dict(step='after_reload', error=error_code(exc)))
+                time.sleep(3)
                 continue
-            if snap['documentKey'] != old_document and self.sent_visible(snap):
-                self.result['sentVerification'] = dict(
-                    source='seller_central_screen', method='uia_read', storeIndex=1, orderId=self.order,
-                    bodySha256=self.task['bodySha256'], sentAt=sent_at, observedAt=observed_at,
-                    sellerMessageVisible=True, followsBuyerMessage=True, afterReload=True,
-                    processingResponse=False, evidenceRef='cs-reply-uia/' + self.task['id'], permit=permit['permit'])
-                proof = self.result['sentVerification']
-                self.mark('send_verified', evidence={key: value for key, value in proof.items() if key != 'permit'},
-                          report=dict(outcome='DONE', result={'phase': 'send_verified', 'sentVerification': proof}))
-                return
-            time.sleep(1)
+            listed = [row for row in inbox['rows'] if row['buyer'] == self.buyer]
+            reloaded = inbox['documentKey'] != old_document
+            trace.append(dict(step='after_reload', rows=len(inbox['rows']), listed=len(listed), reloaded=reloaded))
+            if reloaded and not listed:
+                # Not a proof of WHAT was sent — but the hub should know the
+                # thread was answered: it then waits for Amazon's confirmation
+                # email instead of raising an alarm.
+                self.result['leftResponseNeeded'] = True
+                if seen:
+                    return proven(hub_now().isoformat(), True)
+                # The thread was answered, but its text was not read back:
+                # nothing more can be learned from the list — Amazon's
+                # confirmation email settles it.
+                raise Refused('sent_text_not_read_back')
+            if reloaded and len(listed) == 1:
+                try:
+                    self.locate(inbox)
+                    snap = self.scoped('reply', foreground=True)
+                except (Refused, ValueError) as exc:
+                    trace.append(dict(step='after_reload_thread', error=error_code(exc)))
+                else:
+                    if self.sent_shown(snap) and not snap['reply']['processing']:
+                        return proven(hub_now().isoformat(), False)
+            time.sleep(5)
         raise Refused('sent_message_unproven')
 
-    def sent_visible(self, snap):
+    def sent_shown(self, snap):
+        """Our reply stands after the history the send started from — and nothing else does."""
         messages = snap['messages']
-        if snap['reply']['processing'] or messages[:len(self.history)] != self.history:
+        if messages[:len(self.history)] != self.history:
             return False
         # A new buyer message makes this ambiguous, even if one seller body matches.
         tail = messages[len(self.history):]
         return bool(tail) and all(m['author'] == 'seller' for m in tail) and sum(
             norm(m['text']) == norm(self.body) for m in tail) == 1
+
+    def sent_visible(self, snap):
+        return not snap['reply']['processing'] and self.sent_shown(snap)
 
     def finish(self):
         self.desktop.close()

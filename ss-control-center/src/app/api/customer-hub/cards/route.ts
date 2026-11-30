@@ -14,6 +14,16 @@ import { approvalExpired, nothingSent, sendModeOf } from "@/lib/customer-hub/cs-
 import { caseEvidence, loadQueueSources, newerBuyerMessages, openSiblings } from "@/lib/customer-hub/case-queue";
 import { buildCardSummary } from "@/lib/customer-hub/card-summary";
 
+/** What the sender reported about the Send click itself. */
+function sendReport(resultJson: string | null): { leftResponseNeeded: boolean; sendClickedAt: string | null } {
+  try {
+    const r = resultJson ? (JSON.parse(resultJson) as { leftResponseNeeded?: boolean; sendClickedAt?: string | null }) : {};
+    return { leftResponseNeeded: r.leftResponseNeeded === true, sendClickedAt: typeof r.sendClickedAt === "string" ? r.sendClickedAt : null };
+  } catch {
+    return { leftResponseNeeded: false, sendClickedAt: null };
+  }
+}
+
 export async function GET(request: NextRequest) {
   const user = await getCurrentUser(request);
   if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
@@ -76,6 +86,7 @@ export async function GET(request: NextRequest) {
             claimedAt: task.claimedAt,
             completedAt: task.completedAt,
             nothingSent: nothingSent(task),
+            ...sendReport(task.resultJson),
             error: task.error,
           }
         : null,

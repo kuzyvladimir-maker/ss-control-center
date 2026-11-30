@@ -55,6 +55,8 @@ class FakeDesktop:
         self.crash_on_send = False
         self.reloaded = False
         self.keep_document = False
+        self.answered = False
+        self.stays_listed = False
         self.write_offscreen = False
         self.scroll_supported = True
         self.on_scroll = lambda: None
@@ -80,7 +82,9 @@ class FakeDesktop:
         if mode == 'reply-inbox':
             row = dict(buyer=self.inbox_buyer, active=False, date='Nov 29, 2026', preview='fixture',
                        overSla=False, unread=False, rect=RECT)
-            return dict(**common, counters=dict(responseNeeded=1), rows=[row],
+            # An answered thread is gone from "Response needed" once the page is loaded again.
+            gone = self.reloaded and self.answered and not self.stays_listed
+            return dict(**common, counters=dict(responseNeeded=0 if gone else 1), rows=[] if gone else [row],
                         pagination=dict(page=1, hasPrevious=False, hasNext=False))
         reply = dict(caseKey=self.case, processing=self.processing, write=None, field=None, send=None,
                      value=None, wheelPoint={'x': 100, 'y': 300}, scope=None, close=None, scrolled=False)
@@ -106,6 +110,10 @@ class FakeDesktop:
             raise AbruptCrash
         name = control.get('name', 'inbox_row')
         self.events.append(name)
+        if name == 'Send' and self.sent:
+            # The reply shows in the open thread right away.
+            self.messages.append(self.sent)
+            self.answered = self.sent.get('author') == 'seller'
         if name == 'Write Message':
             self.value = self.open_value
         if name == 'Reply':
@@ -144,8 +152,6 @@ class FakeDesktop:
         self.reloaded = True
         if not self.keep_document:
             self.document = '0,5'
-        if self.sent:
-            self.messages.append(self.sent)
 
     def close(self):
         self.events.append('close')
@@ -421,6 +427,32 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(self.desktop.events.count('Send'), 1)
         self.assertEqual(self.desktop.events.count('reload'), 1)
         self.assertNotIn('permit', json.loads(self.path.read_text())['evidence'])
+
+    def test_answered_thread_gone_from_response_needed_is_the_proof_after_reload(self):
+        # First live send, 2026-11-29: the reply went out, the thread left the
+        # list, and a check that reopened it from that list could prove nothing.
+        self.desktop.sent = SELLER
+        proof = self.execute()['result']['sentVerification']
+        self.assertTrue(proof['leftResponseNeeded'] and proof['afterReload'])
+
+    def test_thread_still_listed_after_reload_must_show_the_reply_when_reopened(self):
+        self.desktop.sent = SELLER
+        self.desktop.stays_listed = True
+        result = self.execute()
+        self.assertEqual(result['outcome'], 'DONE')
+        self.assertFalse(result['result']['sentVerification']['leftResponseNeeded'])
+
+    def test_thread_gone_but_reply_never_read_in_it_is_unknown(self):
+        # The list alone does not say WHAT was sent: without the reply read in
+        # the thread, a thread that left the list proves nothing.
+        self.desktop.sent = SELLER
+        original = sender.Reply.sent_shown
+        with patch.object(sender.Reply, 'sent_shown', lambda reply, snap: False):
+            result = self.execute()
+        self.assertEqual(result['outcome'], 'UNKNOWN')
+        self.assertNotIn('sentVerification', result['result'])
+        self.assertTrue(result['result']['sendClickedAt'])
+        self.assertIs(sender.Reply.sent_shown, original)
 
     def test_disabled_send_never_gets_permit(self):
         self.desktop.send_enabled = False

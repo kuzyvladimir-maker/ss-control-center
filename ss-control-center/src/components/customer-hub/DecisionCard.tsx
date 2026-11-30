@@ -74,6 +74,10 @@ interface SendState {
   approvalExpired?: boolean;
   /** The last automatic attempt provably typed or sent nothing. */
   nothingSent?: boolean;
+  /** The sender pressed Send and the thread then left Amazon's "Response needed" list. */
+  leftResponseNeeded?: boolean;
+  /** When the sender pressed Send, if it did. */
+  sendClickedAt?: string | null;
   error: string | null;
 }
 
@@ -119,12 +123,22 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
   if (send.status === "CLAIMED")
     return { tone: "ok", head: "Approved — sending now", title: "The VPS agent is sending it now", detail: "It types the reply in Seller Central, presses Send once and checks that the reply stands in the thread. Do not paste it yourself meanwhile." };
   if (send.status === "QUEUED") {
-    const head = "Approved — queued for auto-send";
+    // "Approved" is not "sent": until the agent has pressed Send, the screen says NOT SENT in so many words.
+    const head = "Approved — NOT sent yet";
     if (send.approvalExpired) return { tone: "wait", head: "Approval expired — approve again", title: "This approval is older than 24 hours", detail: "Nothing is sent on an approval that old. Read the reply once more and approve it again, or send it yourself." };
-    if (!auto?.enabled) return { tone: "wait", head: "Approved — waiting, auto-send is off", title: "Approved — waiting: auto-send is off", detail: "Turn auto-send on and the VPS agent sends it, or take it back and send it yourself." };
-    if (!auto.executorLive) return { tone: "wait", head, title: head, detail: "The sender on the VPS is not on duty yet; the reply goes out as soon as it is. To send it yourself, take it back first." };
-    return { tone: "ok", head, title: head, detail: "The VPS agent picks it up on its next round, sends it and confirms it in the thread." };
+    if (!auto?.enabled) return { tone: "wait", head, title: "Approved, NOT sent — auto-send is off", detail: "Nothing has gone to the buyer. Turn auto-send on and the VPS agent sends it, or take it back and send it yourself." };
+    if (!auto.executorLive) return { tone: "wait", head, title: "Approved, NOT sent yet — the sender is not on duty", detail: "Nothing has gone to the buyer. The reply goes out as soon as the sender on the VPS is running; to send it yourself, take it back first." };
+    return { tone: "wait", head, title: "Approved, NOT sent yet — the VPS agent takes it within a few minutes", detail: "It types the reply in Seller Central, presses Send once, and this line changes to “Sent”." };
   }
+  // Send was pressed and the thread left Amazon's "Response needed" list: answered. The
+  // exact text is confirmed by Amazon's own email, which closes the case.
+  if (send.status === "UNKNOWN" && send.leftResponseNeeded)
+    return {
+      tone: "ok",
+      head: "Sent — waiting for Amazon's confirmation",
+      title: `Sent${send.sendClickedAt ? ` at ${formatEt(send.sendClickedAt)} ET` : ""} — waiting for Amazon's confirmation email`,
+      detail: "The agent pressed Send and the thread left Amazon's “Response needed” list. The hub closes this case when Amazon's confirmation email arrives, usually within minutes. Do not send it again.",
+    };
   if (send.status === "UNKNOWN" || (send.status === "FAILED" && !send.nothingSent))
     return {
       tone: "bad",
