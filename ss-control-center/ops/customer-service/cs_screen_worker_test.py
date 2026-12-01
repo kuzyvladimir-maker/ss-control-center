@@ -497,6 +497,28 @@ class ReviewCardTest(unittest.TestCase):
 
 
 class UiaScreenCompareTest(unittest.TestCase):
+    def test_reconnect_waits_for_the_original_image_without_clicking(self):
+        from unittest.mock import call, patch
+        import cs_screen_worker as w
+        mismatch = ValueError('UIA screen changed during RDP reconnect')
+        with patch.object(w, 'hands') as hands, patch.object(w, 'transport_owner', return_value=w.OWNER), \
+                patch.object(w.time, 'sleep'), patch.object(w, 'verify_uia_screen', side_effect=[mismatch, None]) as verify:
+            w.wait_for_reconnected_screen('original', 'reconnected')
+            self.assertEqual(verify.call_args_list, [call('original', 'reconnected')] * 2)
+            self.assertEqual(hands.call_args_list, [call('shot', 'reconnected')] * 2)
+
+    def test_reconnect_refuses_a_persistently_different_screen_or_lost_transport(self):
+        from unittest.mock import patch
+        import cs_screen_worker as w
+        for owner, expected, shots in [(w.OWNER, 'screen changed', 5), ('other', 'lost its RDP', 1)]:
+            with self.subTest(owner=owner), patch.object(w, 'hands') as hands, \
+                    patch.object(w, 'transport_owner', return_value=owner), patch.object(w.time, 'sleep'), \
+                    patch.object(w, 'verify_uia_screen', side_effect=ValueError('UIA screen changed during RDP reconnect')):
+                with self.assertRaisesRegex(ValueError, expected):
+                    w.wait_for_reconnected_screen('original', 'reconnected')
+                self.assertEqual(hands.call_count, shots)
+                self.assertTrue(all(c.args == ('shot', 'reconnected') for c in hands.call_args_list))
+
     def shots(self, directory, *changes):
         from PIL import Image, ImageDraw
         before, after = directory/'before.png', directory/'after.png'

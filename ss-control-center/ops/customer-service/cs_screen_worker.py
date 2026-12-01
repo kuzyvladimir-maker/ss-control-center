@@ -369,6 +369,23 @@ def verify_uia_screen(before, current):
         raise ValueError('UIA screen changed during RDP reconnect')
 
 
+def wait_for_reconnected_screen(before, current):
+    # RDP sometimes paints the browser frame before it paints the page.
+    # Every sample must match the original image before we can use a row's coordinates.
+    for attempt in range(5):
+        if attempt:
+            time.sleep(2)
+            if transport_owner() != OWNER:
+                raise ValueError('UIA lost its RDP transport')
+        hands('shot', current)
+        try:
+            verify_uia_screen(before, current)
+            return
+        except ValueError as exc:
+            if str(exc) != 'UIA screen changed during RDP reconnect' or attempt == 4:
+                raise
+
+
 def uia_row_identity(row):
     return tuple(row[key] for key in ('buyer', 'date', 'preview', 'overSla'))
 
@@ -472,8 +489,7 @@ def collect_uia(folder):
                 start_uia_rdp()
                 connected = True
                 current = folder/f'uia-reconnected-{i}.png'
-                hands('shot', current)
-                verify_uia_screen(before, current)
+                wait_for_reconnected_screen(before, current)
                 hands('click', x, y)
                 time.sleep(3)
                 before = folder/f'uia-after-row-{i}.png'
