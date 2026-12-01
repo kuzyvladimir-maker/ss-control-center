@@ -118,9 +118,15 @@ class TransportOwnershipTest(unittest.TestCase):
    if a[0]=='down' and down_stops:seq[:]=[None]
    return ''
   d=tempfile.mkdtemp()
-  with patch.object(w,'STATE',Path(d)),patch.object(w,'transport_owner',side_effect=owner),patch.object(w,'run',side_effect=run),patch.object(w,'hands',side_effect=hands),patch.object(w,'session_free',return_value='USERNAME'),patch.object(w,'collect',side_effect=ValueError('stop after transport')),patch.object(w,'post',return_value={}),patch.object(w,'notify_failure'),patch.object(w,'queue_task_running',side_effect=lambda o:o=='vpsq-018-run'),patch.object(w.time,'sleep'):
+  with patch('vps_queue_priority.yield_to_customer_replies', return_value=False), patch.object(w,'STATE',Path(d)),patch.object(w,'transport_owner',side_effect=owner),patch.object(w,'run',side_effect=run),patch.object(w,'hands',side_effect=hands),patch.object(w,'session_free',return_value='USERNAME'),patch.object(w,'collect',side_effect=ValueError('stop after transport')),patch.object(w,'post',return_value={}),patch.object(w,'notify_failure'),patch.object(w,'queue_task_running',side_effect=lambda o:o=='vpsq-018-run'),patch.object(w.time,'sleep'):
    self.assertEqual(w.main(),1)
   return calls,runs
+ def test_approved_reply_defers_scan_before_acquiring_the_screen(self):
+  from unittest.mock import patch
+  import cs_screen_worker as w
+  with patch('vps_queue_priority.yield_to_customer_replies', return_value=True), patch.object(w,'run') as run:
+   self.assertEqual(w.main(), 0)
+   run.assert_not_called()
  def released(self,runs):return any('release' in r for r in runs)
  def test_own_leftover_and_orphan_are_stopped_then_cycle_continues(self):
   for leftover in ('cs-screen-worker','vpsq-017-blocked'):
@@ -528,7 +534,7 @@ class UiaScreenCompareTest(unittest.TestCase):
         from unittest.mock import patch
         import cs_screen_worker as w
         import cs_uia_reader as reader
-        with patch.object(reader, 'require_live_hours'), patch.object(w, 'transport_owner', return_value='vpsq-017'), \
+        with patch.object(w, 'transport_owner', return_value='vpsq-017'), \
              patch.object(w, 'session_free') as free:
             with self.assertRaisesRegex(ValueError, 'own RDP transport'):
                 reader._guarded_ps(object(), 'x', own_rdp=True)

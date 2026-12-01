@@ -1,0 +1,8 @@
+[Unit]
+Description=Record that the shared VPS queue changed
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/touch /run/sscc-vps-queue-dispatch.pending
+UMask=0077

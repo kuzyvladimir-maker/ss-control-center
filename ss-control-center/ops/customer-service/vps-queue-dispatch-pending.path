@@ -1,0 +1,10 @@
+[Unit]
+Description=Activate the VPS dispatcher until its pending wake is consumed
+
+[Path]
+PathExists=/run/sscc-vps-queue-dispatch.pending
+Unit=vps-queue-dispatch.service
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=paths.target

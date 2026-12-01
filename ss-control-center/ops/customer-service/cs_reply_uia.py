@@ -146,7 +146,6 @@ class Desktop:
                            action, '--owner', self.owner, *args])
 
     def guard(self, session=None, *, connected=True):
-        uia.require_live_hours()
         with lease.locked():
             lease.guard(self.owner, 'worker')
         transport = worker.transport_owner()
@@ -181,7 +180,6 @@ class Desktop:
         return self.raw_hands(*args)
 
     def start(self):
-        uia.require_live_hours()
         require(worker.transport_owner() is None, 'screen_transport_busy')
         self.lease_cmd('acquire', '--mode', 'worker', '--seconds', '900')
         self.leased = True
@@ -223,14 +221,19 @@ class Desktop:
         return self.read('reply-inbox')
 
     def read(self, mode, *, scroll=None):
-        try:
-            snap = uia.read(mode, guard=self.guard, scroll=scroll)
-        except ValueError as exc:
-            if scroll is not None or str(exc) != 'UIA WinRM command failed':
-                raise
-            # The hidden launcher can still be exiting when a fresh request arrives.
-            time.sleep(1)
-            snap = uia.read(mode, guard=self.guard, scroll=scroll)
+        # Chrome can update the document text and the accessibility tree at different
+        # times after opening a thread. Take a fresh read and require full agreement.
+        # A scroll request changes the view and is never replayed.
+        for attempt in range(3):
+            try:
+                snap = uia.read(mode, guard=self.guard, scroll=scroll)
+                break
+            except ValueError as exc:
+                retryable = str(exc) == 'UIA WinRM command failed' or (
+                    mode in ('reply', 'composer') and str(exc) == 'UIA refused: message_text')
+                if scroll is not None or not retryable or attempt == 2:
+                    raise
+                time.sleep(1)
         require(self.tab is None or snap['tabKey'] == self.tab, 'browser_tab_changed')
         return snap
 
@@ -402,6 +405,22 @@ class Reply:
         else:
             self.precheck(snap)
 
+    def first_thread(self):
+        # At some zoom levels Chrome inserts a visible hyphen in the document
+        # text which is absent from the message's accessible name. Change the
+        # display scale and read both again. Only an exact match may proceed.
+        for step in range(worker.UIA_ZOOM_OUT_MAX + 1):
+            try:
+                return self.scoped('reply', foreground=True)
+            except ValueError as exc:
+                if str(exc) != 'UIA refused: message_text' or step == worker.UIA_ZOOM_OUT_MAX:
+                    raise
+                inbox = self.desktop.foreground('reply-inbox')
+                worker.verify_uia_inbox(inbox)
+                active = [row['buyer'] for row in inbox['rows'] if row['active']]
+                require(active == [self.buyer], 'thread_identity_mismatch')
+                self.desktop.zoom_out()
+
     def fit_control(self, mode, snap, name):
         def visible():
             control = snap['reply'][name]
@@ -456,16 +475,19 @@ class Reply:
         self.mark('locate')
         self.locate(inbox)
         self.mark('precheck')
-        snap = self.scoped('reply', foreground=True)
+        snap = self.first_thread()
         self.case_key = snap['reply']['caseKey']
         self.history = snap['messages']
         self.check_history(snap)
         self.mark('thread_verified')
-        _, write = self.fit_control('reply', snap, 'write')
-        self.result['write'] = write
-        self.mark('write_visible')
-        self.desktop.click(write)
-        self.mark('write_clicked')
+        if snap['reply']['write'] is not None:
+            _, write = self.fit_control('reply', snap, 'write')
+            self.result['write'] = write
+            self.mark('write_visible')
+            self.desktop.click(write)
+            self.mark('write_clicked')
+        # Some threads open directly in the reply editor. Its identity, history
+        # and empty value must pass the same checks before touching the field.
         snap = self.scoped('composer', foreground=True)
         self.check_history(snap)
         reply = snap['reply']

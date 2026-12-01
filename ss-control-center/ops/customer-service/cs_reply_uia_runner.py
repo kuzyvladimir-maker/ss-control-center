@@ -2,8 +2,10 @@
 """Claim and execute at most one approved Hub SEND task. Default mode is off."""
 import argparse
 import datetime as dt
+import fcntl
 import hashlib
 import json
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -15,6 +17,13 @@ import cs_screen_worker as worker
 
 HUB = 'https://salutemsolutions.info/api/mcp'
 VPS = 'salutem-vps'
+DEFAULT_STATE = sender.STATE
+DEFAULT_WAKE_MARKER = Path('/run/sscc-customer-hub-send.pending')
+WAKE_MARKER = DEFAULT_WAKE_MARKER
+LIST_PAGE_LIMIT = 20
+# Safe backoff after consecutive NEVER-TYPED (`NOT_ATTEMPTED`) attempts so a
+# broken earlier task cannot monopolize the sender or starve later replies.
+NOT_ATTEMPTED_DELAYS_S = (120, 300, 600, 900)
 
 
 def hub(name, **arguments):
@@ -49,11 +58,108 @@ def list_tasks(executor_mode=None):
     return tasks
 
 
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def retry_delay_seconds(count):
+    index = min(max(int(count) - 1, 0), len(NOT_ATTEMPTED_DELAYS_S) - 1)
+    return NOT_ATTEMPTED_DELAYS_S[index]
+
+
+def _parse_json_object(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _read_local_state(task_id):
+    if not sender.STATE.is_dir():
+        return {}
+    path = sender.STATE / (task_id + '.json')
+    if not path.exists():
+        return {}
+    try:
+        parsed = json.loads(path.read_text())
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def retry_ready_at(task, *, state=None):
+    ready_times = []
+    hub_result = _parse_json_object(task.get('resultJson'))
+    hub_count = hub_result.get('notAttempted')
+    hub_at = hub_result.get('at')
+    if type(hub_count) is int and hub_count >= 1 and isinstance(hub_at, str):
+        try:
+            ready_times.append(sender.timestamp(hub_at) + dt.timedelta(seconds=retry_delay_seconds(hub_count)))
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+    local = _read_local_state(task['id']) if state is None else state
+    # A fresh owner approval (or send_mode='auto' switch) updates approvedAt.
+    if local.get('notAttemptedApprovedAt') == task.get('approvedAt'):
+        local_count = local.get('notAttemptedCount')
+        local_at = local.get('notAttemptedAt')
+        if type(local_count) is int and local_count >= 1 and isinstance(local_at, str):
+            try:
+                ready_times.append(sender.timestamp(local_at) + dt.timedelta(seconds=retry_delay_seconds(local_count)))
+            except (AttributeError, TypeError, ValueError):
+                pass
+    return max(ready_times) if ready_times else None
+
+
+def in_retry_delay(task, *, state=None, now=None):
+    if not isinstance(task, dict) or not isinstance(task.get('id'), str):
+        return False
+    ready_at = retry_ready_at(task, state=state)
+    if ready_at is None:
+        return False
+    current = now_utc() if now is None else now
+    return current < ready_at
+
+
 def deadline_key(task):
     try:
-        return sender.timestamp(task['deadline'])
+        due = sender.timestamp(task['deadline'])
     except (KeyError, AttributeError, TypeError, ValueError):
-        return dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+        due = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+    return (1 if in_retry_delay(task) else 0, due)
+
+
+def is_eligible_live_candidate(task, *, now=None):
+    state = _read_local_state(task['id'])
+    if (state.get('claimToken') or state.get('sendIntent') or state.get('draftPossible')
+            or state.get('completed') in ('DONE', 'UNKNOWN')):
+        return False
+    return not in_retry_delay(task, state=state, now=now)
+
+
+def wake_marker_path():
+    if WAKE_MARKER == DEFAULT_WAKE_MARKER and sender.STATE != DEFAULT_STATE:
+        return sender.STATE / DEFAULT_WAKE_MARKER.name
+    return WAKE_MARKER
+
+
+def rearm_wake_marker(marker=None):
+    target = wake_marker_path() if marker is None else Path(marker)
+    if not target.parent.is_dir():
+        return False
+    tmp = target.with_name(f'.{target.name}.{uuid4().hex}.tmp')
+    try:
+        tmp.write_bytes(b'1\n')
+        tmp.replace(target)
+        return True
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return False
 
 
 def approval_signature(task):
@@ -73,7 +179,18 @@ def report_claim(path, state, task_id):
     # Keep the permanent send marker after deleting the token from local state.
     state.pop('claimToken')
     state.pop('report')
+    prior_count = state.pop('priorNotAttemptedCount', 0)
+    approved_at = state.pop('claimedApprovedAt', None)
     state['completed'] = report['outcome']
+    if report['outcome'] == 'NOT_ATTEMPTED':
+        hub_count = returned.get('notAttempted')
+        state['notAttemptedCount'] = hub_count if type(hub_count) is int and hub_count >= 1 else prior_count + 1
+        state['notAttemptedAt'] = now_utc().isoformat()
+        state['notAttemptedApprovedAt'] = approved_at
+    else:
+        state.pop('notAttemptedCount', None)
+        state.pop('notAttemptedAt', None)
+        state.pop('notAttemptedApprovedAt', None)
     sender.save(path, state)
     return report['outcome']
 
@@ -104,12 +221,7 @@ def run(mode, task_id=None, *, required_mode=None):
     sender.require(required_mode is None or required_mode == mode, 'mode_switch_mismatch')
     if mode == 'off':
         return 'off'
-    sender.uia.require_live_hours()
     sender.require(sender.mode_switch() == mode, 'mode_changed')
-    if mode == 'live':
-        recovered = recover_pending(task_id)
-        if recovered is not None:
-            return recovered
 
     candidates = []
     for task in tasks:
@@ -119,14 +231,27 @@ def run(mode, task_id=None, *, required_mode=None):
             continue
         if task_id is None or task['id'] == task_id:
             candidates.append(task)
+    ordered = sorted(candidates, key=deadline_key)
 
-    for task in sorted(candidates, key=deadline_key):
+    if mode == 'live':
+        recovered = recover_pending(task_id)
+        if recovered is not None:
+            if task_id is None and (any(is_eligible_live_candidate(t) for t in ordered) or len(tasks) >= LIST_PAGE_LIMIT):
+                rearm_wake_marker()
+            return recovered
+
+    for index, task in enumerate(ordered):
         if mode == 'dry-run':
             report = sender.supervised_dry_run(task['id'], list_tasks)
             return report['error'] if not report['result'].get('cleanupErrors') else 'cleanup_unproven'
         result = run_live_task(task)
-        if result != 'task_already_attempted':
-            return result
+        if result in ('task_already_attempted', 'task_retry_delayed'):
+            continue
+        if result != 'screen_busy' and task_id is None and (
+            any(is_eligible_live_candidate(t) for t in ordered[index + 1:]) or len(tasks) >= LIST_PAGE_LIMIT
+        ):
+            rearm_wake_marker()
+        return result
     return 'no_eligible_task'
 
 
@@ -149,15 +274,28 @@ def run_live_task(task):
             return 'task_already_attempted'
         # Existing claims are recovered before task selection, including crashes after paste.
         sender.require(not state.get('claimToken'), 'claim_recovery_required')
+        if in_retry_delay(task, state=state):
+            return 'task_retry_delayed'
         sender.require(sender.mode_switch() == 'live', 'mode_changed')
         # The half-hourly screen check shares this screen; wait for the next run instead of
         # claiming a task that would only come back as "not attempted".
         if not screen_free():
             return 'screen_busy'
+        prior_count = (state.get('notAttemptedCount', 0)
+                       if state.get('notAttemptedApprovedAt') == task.get('approvedAt')
+                       else 0)
+        hub_prior = _parse_json_object(task.get('resultJson')).get('notAttempted')
+        if type(hub_prior) is int and hub_prior > prior_count:
+            prior_count = hub_prior
         claimed = hub('cs_task_claim', task_id=tid, vps=VPS)
         token = claimed.get('claimToken')
         sender.require(isinstance(token, str) and bool(token) and len(token) <= 4096, 'claim_token_missing')
-        state = {'claimToken': token, 'phase': 'preflight'}
+        state = {
+            'claimToken': token,
+            'phase': 'preflight',
+            'priorNotAttemptedCount': prior_count,
+            'claimedApprovedAt': task.get('approvedAt'),
+        }
         sender.save(path, state)
         try:
             current = dict(task, payload=json.loads(claimed['payloadJson']))
@@ -191,13 +329,29 @@ def confirm_by_mail(wait=45):
         pass
 
 
+def acquire_sender_lock():
+    sender.STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = (sender.STATE / 'runner.lock').open('a')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except BlockingIOError:
+        handle.close()
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=['dry-run', 'live'], help='require mode explicitly or use the mode file')
     parser.add_argument('--task-id', help='restrict execution or report recovery to one task')
     args = parser.parse_args()
+    lock_handle = None
     try:
         sender.require(args.task_id is None or sender.TASK_ID.fullmatch(args.task_id), 'invalid_task_id')
+        lock_handle = acquire_sender_lock()
+        if lock_handle is None:
+            print('sender_busy', flush=True)
+            return 0
         mode = sender.mode_switch()
         outcome = run(mode, args.task_id, required_mode=args.mode)
         print(outcome, flush=True)
@@ -207,6 +361,9 @@ def main():
     except Exception as exc:
         print(sender.error_code(exc), file=sys.stderr)
         return 1
+    finally:
+        if lock_handle is not None:
+            lock_handle.close()
 
 
 if __name__ == '__main__':

@@ -126,7 +126,7 @@ test("deadline ordering ranks closest reply deadline first even when >20 FIFO ta
   assert.ok(result.every((r) => !String(r.id).startsWith("legacy-")));
 });
 
-test("LOOKUP compatibility and mixed scope preserve LOOKUP tasks and sort missing deadlines last", async () => {
+test("ready replies take priority in mixed queues and ordinary lookups stay in submission order", async () => {
   const now = Date.parse("2026-11-30T21:00:00Z");
   const lookupNoMsg = makeTask(1, {
     id: "lookup-orphan",
@@ -158,10 +158,10 @@ test("LOOKUP compatibility and mixed scope preserve LOOKUP tasks and sort missin
   const db = multiRowDb([lookupNoMsg, lookupUrgent, sendLater], messages);
 
   const mixed = await listTasks(1, undefined, db, now);
-  assert.deepEqual(mixed.map((r) => r.id), ["lookup-urgent", "send-later", "lookup-orphan"]);
+  assert.deepEqual(mixed.map((r) => r.id), ["send-later", "lookup-orphan", "lookup-urgent"]);
 
   const lookupsOnly = await listTasks(1, "LOOKUP", db, now);
-  assert.deepEqual(lookupsOnly.map((r) => r.id), ["lookup-urgent", "lookup-orphan"]);
+  assert.deepEqual(lookupsOnly.map((r) => r.id), ["lookup-orphan", "lookup-urgent"]);
 });
 
 test("cooling-down NEVER-TYPED tasks do not crowd ready tasks out of the 20-row page", async () => {

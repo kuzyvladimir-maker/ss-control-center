@@ -9,8 +9,8 @@ block ID MSG— status: blocked, причина, освобождает арен
 owner ID    — печатает SS_SCREEN_OWNER для исполнителя (vpsq-<ID>)
 lint        — проверка полноты ТЗ (обязательные разделы), неполные -> needs-spec
 
-Порядок `next`: (priority, deadline, id); priority 0 = ответы покупателям (kind: cs-reply),
-deadline — ISO-время или дата (без него — в конец), not_before в будущем — не запускать.
+Порядок `next`: ответы покупателям по ближайшему сроку, затем остальные задания
+по (priority, deadline, id). not_before в будущем — не запускать.
 Поле kind необязательно; для kind: cs-reply lint дополнительно требует hub_task_id,
 order_id, body_sha256 и body_file с совпадающим хешем. Свежие media/*.png не задерживают
 cs-reply (арбитраж только по аренде экрана).
@@ -23,7 +23,7 @@ SS_SCREEN_OWNER=vpsq-<ID>), потом освобождают аренду: ин
 просроченную аренду другой задачи очереди (vpsq-*) снимаем только если та задача уже
 не running (умерший исполнитель), иначе ждём.
 """
-import sys, re, json, subprocess, glob, os, time, shlex, hashlib, datetime
+import sys, re, json, subprocess, glob, os, time, shlex, hashlib, datetime, fcntl, tempfile
 WS = os.environ.get("VPS_QUEUE_WS", "/root/.openclaw/workspace")
 D = os.environ.get("VPS_QUEUE_DIR", "/root/.openclaw/workspace/memory/vps_queue/tasks")
 REQ = ["# Цель", "# Контекст", "# Шаги", "# Критерий готовности", "# Запрещено", "# Как отчитаться"]
@@ -84,27 +84,62 @@ def reap_dead_queue_lease():
         return
     tid = x["owner"][5:]
     r = glob.glob(f"{D}/{tid}.md")
-    if r and load(r[0])[0].get("status") == "running":
-        return
+    if r:
+        fm, _, _ = load(r[0])
+        if not fm.get("status") or fm["status"] == "running":
+            return
+    for p in glob.glob(f"{D}/*.md"):
+        fm, _, _ = load(p)
+        if fm.get("id") == tid and fm.get("status") == "running":
+            return
     stop_own_transport(x["owner"])
     lease("release", "--owner", x["owner"])
 
 def load(p):
-    t = open(p).read()
+    try:
+        with open(p) as task:
+            t = task.read()
+    except (FileNotFoundError, UnicodeDecodeError):
+        return {}, "", ""
     m = re.match(r"---\n(.*?)\n---\n(.*)", t, re.S)
+    if not m:
+        return {}, "", t
     fm = {}
     for l in m.group(1).splitlines():
         k, _, v = l.partition(":")
         fm[k.strip()] = v.split("#")[0].strip().strip('"')
     return fm, m.group(2), t
 
-def setfield(p, k, v):
-    t = open(p).read()
-    if re.search(rf"^{k}:", t, re.M):
-        t = re.sub(rf"^{k}:.*$", f"{k}: {v}", t, count=1, flags=re.M)
-    else:
-        t = t.replace("\n---\n", f"\n{k}: {v}\n---\n", 1)
-    open(p, "w").write(t)
+def update_task(p, fields, result="", *, expected=None):
+    with open(p) as source:
+        original = source.read()
+        header, sep, body = original.partition("\n---\n")
+        previous = os.fstat(source.fileno())
+    if expected is not None and original != expected:
+        return False
+    if not sep or not header.startswith("---\n"):
+        raise ValueError("incomplete task")
+    for key, value in fields.items():
+        line = f"{key}: {value}"
+        if re.search(rf"^{key}:", header, flags=re.M):
+            header = re.sub(rf"^{key}:.*$", lambda _: line, header, count=1, flags=re.M)
+        else:
+            header += "\n" + line
+    with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(p), prefix=".vps-queue-", delete=False) as tmp:
+        try:
+            os.fchmod(tmp.fileno(), previous.st_mode & 0o777)
+            tmp.write(header + sep + body + result)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            if expected is not None:
+                current = os.stat(p)
+                if (current.st_ino, current.st_mtime_ns, current.st_size) != (previous.st_ino, previous.st_mtime_ns, previous.st_size):
+                    return False
+            os.replace(tmp.name, p)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+    return True
 
 def path(i):
     if os.path.exists(f"{D}/{i}.md"): return f"{D}/{i}.md"
@@ -152,10 +187,31 @@ def lint_cs_reply(fm):
 def lint_one(p):
     fm, body, _ = load(p)
     miss = [r for r in REQ if r not in body]
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,95}", fm.get("id", "")):
+        miss.append("нет допустимого id")
     steps = body.split("# Шаги")[-1].split("# Критерий")[0] if "# Шаги" in body else ""
     if not re.search(r"^\s*\d+\.\s+\S", steps, re.M): miss.append("пустые шаги")
     if fm.get("kind") == "cs-reply": miss += lint_cs_reply(fm)
     return miss
+
+def next_task():
+    tasks = [(p, load(p)[0]) for p in glob.glob(f"{D}/*.md")]
+    reap_dead_queue_lease()
+    if any(f.get("status") == "running" for _, f in tasks) or lease_status():
+        return None
+    now = time.time()
+    ready = [(p, f) for p, f in tasks if f.get("status") == "ready"
+             and when(f.get("not_before"), 0) <= now and not lint_one(p)]
+    if not ready:
+        return None
+    def order(item):
+        f = item[1]
+        reply = f.get("kind") == "cs-reply"
+        return (not reply, 0 if reply else prio(f), when(f.get("deadline"), float("inf")), f["id"])
+    p, f = min(ready, key=order)
+    if f.get("kind") != "cs-reply" and desk_busy():
+        return None
+    return p, f
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "next"
 if cmd == "owner":
@@ -165,40 +221,74 @@ elif cmd == "lint":
         fm, _, _ = load(p)
         if fm.get("status") in ("done",): continue
         m = lint_one(p)
-        if m and fm.get("status") == "ready":
-            setfield(p, "status", "needs-spec")
+        if m and fm.get("status") == "ready" and "--check" not in sys.argv[2:]:
+            update_task(p, {"status": "needs-spec"})
         print(os.path.basename(p), fm.get("status"), "НЕПОЛНОЕ: " + ", ".join(m) if m else "ok")
 elif cmd == "next":
-    tasks = []
-    for p in glob.glob(f"{D}/*.md"):
-        fm, _, _ = load(p)
-        tasks.append((p, fm))
-    reap_dead_queue_lease()
-    if any(f.get("status") == "running" for _, f in tasks) or lease_status(): print("{}"); sys.exit()
-    now = time.time()
-    ready = sorted([x for x in tasks if x[1].get("status") == "ready" and when(x[1].get("not_before"), 0) <= now
-                    and not lint_one(x[0])],
-                   key=lambda x: (prio(x[1]), when(x[1].get("deadline"), float("inf")), x[1].get("id", "")))
-    if not ready: print("{}"); sys.exit()
-    p, fm = ready[0]
-    # Свежие скрины — эвристика для кронов без аренды; ответ покупателю ждёт только аренду.
-    if fm.get("kind") != "cs-reply" and desk_busy(): print("{}"); sys.exit()
+    item = next_task()
+    if not item: print("{}"); sys.exit()
+    p, fm = item
     print(json.dumps({"id": fm["id"], "kind": fm.get("kind", ""), "model": fm.get("model", "opus"),
                       "topic": fm.get("topic"), "file": p}, ensure_ascii=False))
 elif cmd == "claim":
-    p = path(sys.argv[2]); fm, _, _ = load(p)
-    reap_dead_queue_lease()
-    r = lease("acquire", "--owner", owner_of(fm["id"]), "--mode", "worker", "--seconds", str(LEASE_SECONDS))
-    if r.returncode:
-        print(json.dumps({"claimed": False, "reason": (r.stderr or r.stdout).strip()}, ensure_ascii=False)); sys.exit(75)
-    setfield(p, "status", "running"); setfield(p, "attempts", int(fm.get("attempts", 0)) + 1)
-    print(json.dumps({"claimed": True, "SS_SCREEN_OWNER": owner_of(fm["id"])}))
+    from vps_queue_priority import yield_to_customer_replies
+
+    # Cron, file events and callers of the CLI can all observe the same "next".
+    # The screen lease allows renewals by its own ID, so a second claim for the
+    # same task must be rejected here, before it can create another executor.
+    with open(os.path.join(os.path.dirname(D), ".vps-queue-claim.lock"), "a") as claim_lock:
+        fcntl.flock(claim_lock, fcntl.LOCK_EX)
+        tid = sys.argv[2]
+        item = next_task()
+        # The dispatcher binds the exact selected file (including legacy
+        # filenames). Standalone ID-only claims address the canonical file.
+        p = sys.argv[3] if len(sys.argv) == 4 else os.path.join(D, tid + ".md")
+        if not item or item[0] != p or item[1].get("id") != tid or yield_to_customer_replies():
+            print(json.dumps({"claimed": False, "reason": "waiting for next eligible turn"})); sys.exit(75)
+        # A new file may have arrived during the Hub lookup or the task may
+        # have been withdrawn. Never act on the pre-lookup copy.
+        item = next_task()
+        if not item or item[0] != p or item[1].get("id") != tid:
+            print(json.dumps({"claimed": False, "reason": "file queue changed"})); sys.exit(75)
+        fm, _, original = load(p)
+        if fm != item[1] or fm.get("status") != "ready":
+            print(json.dumps({"claimed": False, "reason": "file queue changed"})); sys.exit(75)
+        r = lease("acquire", "--owner", owner_of(fm["id"]), "--mode", "worker", "--seconds", str(LEASE_SECONDS))
+        if r.returncode:
+            print(json.dumps({"claimed": False, "reason": (r.stderr or r.stdout).strip()}, ensure_ascii=False)); sys.exit(75)
+        try:
+            try:
+                claimed = update_task(p, {"status": "running", "attempts": int(fm.get("attempts", 0)) + 1},
+                                      expected=original)
+            except FileNotFoundError:
+                claimed = False
+            if not claimed:
+                lease("release", "--owner", owner_of(tid))
+                print(json.dumps({"claimed": False, "reason": "file queue changed"})); sys.exit(75)
+        except Exception:
+            lease("release", "--owner", owner_of(fm["id"]))
+            raise
+        print(json.dumps({"claimed": True, "SS_SCREEN_OWNER": owner_of(fm["id"])}))
 elif cmd in ("done", "block"):
-    p = path(sys.argv[2]); fm, _, _ = load(p)
-    setfield(p, "status", "done" if cmd == "done" else "blocked")
-    open(p, "a").write(f"\n# Result\n{time.strftime('%d.%m %H:%M')} {sys.argv[3] if len(sys.argv)>3 else ''}\n")
-    # Сначала свой транспорт, потом аренда — иначе остаётся RDP без владельца (затор 29.11).
-    print("transport:", stop_own_transport(owner_of(fm["id"])))
+    tid = sys.argv[2]
+    # Completion also belongs to its exact ID; a prefix must not close a new task.
+    files = [p for p in glob.glob(f"{D}/*.md") if load(p)[0].get("id") == tid]
+    if len(files) != 1: sys.exit(75)
+    p = files[0]; fm, _, original = load(p)
+    if fm.get("id") != tid: sys.exit(75)
+    result = f"\n# Result\n{time.strftime('%d.%m %H:%M')} {sys.argv[3] if len(sys.argv)>3 else ''}\n"
+    # Keep the task running during RDP shutdown. Publish completion and
+    # release back-to-back so observers cannot miss a long intermediate wait.
+    owner = owner_of(tid)
+    print("transport:", stop_own_transport(owner))
+    if transport_owner() == owner:
+        sys.exit(75)
     x = lease_status()
-    if x and x.get("owner") == owner_of(fm["id"]):
-        lease("release", "--owner", owner_of(fm["id"]))
+    try:
+        changed = update_task(p, {"status": "done" if cmd == "done" else "blocked"}, result, expected=original)
+    except FileNotFoundError:
+        changed = False
+    if not changed:
+        sys.exit(75)
+    if x and x.get("owner") == owner:
+        sys.exit(lease("release", "--owner", owner).returncode)

@@ -307,8 +307,6 @@ def save_snapshot(folder, count, unresolved, threads, errors):
 
 
 def start_uia_rdp():
-    from cs_uia_reader import require_live_hours
-    require_live_hours()
     session_free()
     hands('up')
     time.sleep(5)
@@ -586,6 +584,11 @@ def post_review_cards(payload, keys, folder):
 
 
 def main():
+    from vps_queue_priority import yield_to_customer_replies
+
+    if yield_to_customer_replies():
+        print('Screen check deferred for an approved customer reply', flush=True)
+        return 0
     os.umask(0o077);STATE.mkdir(parents=True,exist_ok=True)
     folder=STATE/dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ');folder.mkdir()
     acquired=False; started=False; uia=False; phase='lease'
@@ -597,8 +600,6 @@ def main():
         phase='transport ownership'
         uia = os.environ.get('CS_SCREEN_READER') == 'uia'
         if uia:
-            from cs_uia_reader import require_live_hours
-            require_live_hours()
             session_free()  # Also check before taking down a leftover transport.
         found=transport_owner();decision=transport_decision(found)
         if decision!='none': (folder/'transport.json').write_text(json.dumps({'owner':found,'decision':decision,'at':stamp()}))

@@ -225,19 +225,26 @@ export function notAttemptedDelayedUntilMs(resultJson: string | null | undefined
 export async function listTasks(storeIndex: number, kind?: string, db = prisma, now = Date.now()) {
   if (kind === "INBOX_SCAN" || !(await sendTransportEnabled(db))) return [];
   assertActiveCsStore(storeIndex);
+  if (kind && kind !== "SEND") {
+    return db.csTask.findMany({
+      where: { storeIndex, status: "QUEUED", kind },
+      orderBy: { createdAt: "asc" },
+      take: LIST_TASKS_LIMIT,
+    });
+  }
   // A stale approval is never executed: the owner approves again. Filtered
   // in the query, so expired tasks cannot crowd fresh ones out of the page.
   const cutoff = new Date(now - SEND_APPROVAL_TTL_H * 3600_000);
   const send = { kind: "SEND", approvedAt: { gte: cutoff } };
   const rows = await db.csTask.findMany({
-    where: { storeIndex, status: "QUEUED", ...(kind === "SEND" ? send : kind ? { kind } : { OR: [send, { kind: "LOOKUP" }] }) },
+    where: { storeIndex, status: "QUEUED", ...(kind === "SEND" ? send : { OR: [send, { kind: "LOOKUP" }] }) },
     orderBy: { createdAt: "asc" },
   });
   // Only replies the owner himself marked "send automatically".
   const eligible = rows.filter((t) => t.kind !== "SEND" || isAutoSend(t));
   if (eligible.length <= 1) return eligible;
 
-  const messageIds = [...new Set(eligible.map((t) => t.buyerMessageId))];
+  const messageIds = [...new Set(eligible.filter((t) => t.kind === "SEND").map((t) => t.buyerMessageId))];
   const messages = await db.buyerMessage.findMany({
     where: { id: { in: messageIds } },
     select: { id: true, receivedAt: true, createdAt: true },
@@ -249,16 +256,17 @@ export async function listTasks(storeIndex: number, kind?: string, db = prisma, 
       deadlineByMessageId.set(m.id, base.getTime() + REPLY_DEADLINE_WINDOW_MS);
     }
   }
-  const coolingDown = (t: (typeof eligible)[number]) =>
-    t.kind === "SEND" && (notAttemptedDelayedUntilMs(t.resultJson) ?? 0) > now ? 1 : 0;
+  const priority = (t: (typeof eligible)[number]) => {
+    if (t.kind !== "SEND") return 1;
+    return (notAttemptedDelayedUntilMs(t.resultJson) ?? 0) > now ? 2 : 0;
+  };
   const deadlineOf = (t: (typeof eligible)[number]) =>
     deadlineByMessageId.get(t.buyerMessageId) ?? Number.POSITIVE_INFINITY;
 
   eligible.sort((a, b) => {
-    const coolDiff = coolingDown(a) - coolingDown(b);
-    if (coolDiff !== 0) return coolDiff;
-    const deadlineDiff = deadlineOf(a) - deadlineOf(b);
-    if (deadlineDiff !== 0) return deadlineDiff;
+    const rank = priority(a) - priority(b);
+    if (rank !== 0) return rank;
+    if (a.kind === "SEND" && deadlineOf(a) !== deadlineOf(b)) return deadlineOf(a) - deadlineOf(b);
     const createdDiff = a.createdAt.getTime() - b.createdAt.getTime();
     if (createdDiff !== 0) return createdDiff;
     return a.id.localeCompare(b.id);

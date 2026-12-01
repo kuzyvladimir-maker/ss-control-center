@@ -333,12 +333,20 @@ function ReadReply($page, $history, $buyer, $activeRow, $orderPanel, $readMode) 
         $reply.write = DescribeControl $wanted[0]
         $scrollTargets['write'] = $wanted[0]
     } else {
-        # The composer also contains a type-ahead Edit. Bind the reply
-        # only through the measured editor group and textarea classes.
-        $editor = One @(ScopedClass $composer 'editor' | Where-Object Type -CEQ 'Group') 'reply_field'
-        $edit = One @(ScopedClass $editor 'editor-textarea' | Where-Object {
-            $_.Type -ceq 'Edit' -and (HasClass $_ 'fake-kat-textarea')
-        }) 'reply_field'
+        # Amazon exposes either a nested editor or a textarea directly below the
+        # composer. The editable template selector belongs to a separate subtree.
+        $edit = One @(ScopedClass $composer 'fake-kat-textarea' | Where-Object Type -CEQ 'Edit') 'reply_field'
+        $editors = @(ScopedClass $composer 'editor' | Where-Object Type -CEQ 'Group')
+        if ($editors.Count) {
+            $editor = One $editors 'reply_field'
+            if ($edit.Index -le $editor.Index -or $edit.Index -ge $editor.End -or
+                -not (HasClass $edit 'editor-textarea')) { Refuse 'reply_field' }
+        } else {
+            if ($edit.Parent -ne $composer.Index -or $edit.Class.Trim() -cne 'undefined fake-kat-textarea') {
+                Refuse 'reply_field'
+            }
+            $editor = $composer
+        }
         $pattern = $null
         if (-not $edit.Element.TryGetCurrentPattern($value::Pattern, [ref]$pattern) -or $pattern.Current.IsReadOnly) {
             Refuse 'reply_field'

@@ -1,0 +1,15 @@
+[Unit]
+Description=Dispatch new or updated VPS tasks and resume when the screen is released
+Wants=vps-queue-dispatch-pending.path
+After=vps-queue-dispatch-pending.path
+
+[Path]
+# Watch changes, since the catalog also contains completed task files.
+PathChanged=/root/.openclaw/workspace/memory/vps_queue/tasks
+PathChanged=/run/ss-screen/owner.json
+Unit=vps-queue-dispatch-wake.service
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=paths.target
+Also=vps-queue-dispatch-pending.path

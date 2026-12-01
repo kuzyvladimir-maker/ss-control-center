@@ -196,6 +196,38 @@ class ReplyTest(unittest.TestCase):
         self.desktop.buyer += ' extra'
         self.assert_stopped('thread_identity_mismatch')
 
+    def test_reflow_requires_the_selected_buyer_and_a_complete_reread(self):
+        reply = sender.Reply(TASK, self.desktop, self.path, self.state, 'live', self.permit, self.switch)
+        inbox = self.desktop.read('reply-inbox')
+        inbox['rows'][0]['active'] = True
+        matched = self.desktop.read('reply')
+        refused = ValueError('UIA refused: message_text')
+        with patch.object(reply, 'scoped', side_effect=[refused, matched]), \
+                patch.object(self.desktop, 'foreground', return_value=inbox):
+            self.assertIs(reply.first_thread(), matched)
+        self.assertEqual(self.desktop.events.count('zoom_out'), 1)
+        inbox['rows'][0]['buyer'] = 'Different buyer'
+        with patch.object(reply, 'scoped', side_effect=refused), \
+                patch.object(self.desktop, 'foreground', return_value=inbox):
+            with self.assertRaisesRegex(ValueError, 'thread_identity_mismatch'):
+                reply.first_thread()
+        self.assertEqual(self.desktop.events.count('zoom_out'), 1)
+
+    def test_open_editor_is_verified_before_use_without_clicking_write(self):
+        original_read = self.desktop.read
+
+        def already_open(mode):
+            snap = original_read(mode)
+            if mode == 'reply':
+                snap['reply']['write'] = None
+            return snap
+
+        with patch.object(self.desktop, 'read', side_effect=already_open):
+            self.desktop.value = 'Existing draft'
+            self.assert_stopped('composer_not_empty')
+        self.assertNotIn('Write Message', self.desktop.events)
+        self.assertNotIn('paste', self.desktop.events)
+
     def test_body_already_present_in_buyer_message(self):
         self.desktop.messages = [dict(BUYER, text='quoted ' + BODY), BUYER]
         self.assert_stopped('approved_body_already_present')
@@ -475,9 +507,6 @@ class RunnerTest(unittest.TestCase):
             patcher = patch.object(sender, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.hours = patch.object(reader, 'require_live_hours')
-        self.hours.start()
-        self.addCleanup(self.hours.stop)
 
     def test_off_checks_in_and_ignores_returned_tasks(self):
         with patch.object(runner, 'hub', return_value=[TASK]) as hub:
@@ -606,10 +635,27 @@ class SupervisedTest(unittest.TestCase):
 
 
 class ConnectedGuardTest(unittest.TestCase):
+    def test_transient_thread_text_requires_a_fresh_complete_read(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        desktop.tab = '0,1'
+        refused = ValueError('UIA refused: message_text')
+        with patch.object(reader, 'read', side_effect=[refused, {'tabKey': '0,1'}]) as read, patch.object(sender.time, 'sleep'):
+            self.assertEqual(desktop.read('reply'), {'tabKey': '0,1'})
+            self.assertEqual(read.call_count, 2)
+            self.assertTrue(all(call.kwargs['guard'] == desktop.guard for call in read.call_args_list))
+        with patch.object(reader, 'read', side_effect=refused) as read, patch.object(sender.time, 'sleep'):
+            with self.assertRaisesRegex(ValueError, 'message_text'):
+                desktop.read('composer')
+            self.assertEqual(read.call_count, 3)
+            read.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'message_text'):
+                desktop.read('composer', scroll={'control': 'field'})
+            read.assert_called_once()
+
     def test_active_owner_or_reconnect_refused(self):
         desktop = sender.Desktop(Path('/tmp'))
         winrm = Mock()
-        with patch.object(reader, 'require_live_hours'), patch.object(sender.lease, 'locked'), \
+        with patch.object(sender.lease, 'locked'), \
              patch.object(sender.lease, 'guard'), patch.object(sender.worker, 'transport_owner') as owner:
             owner.return_value = None
             winrm.run_cmd.return_value = SimpleNamespace(status_code=0, std_out=b'USERNAME\n user console 2 Active')
@@ -656,6 +702,21 @@ class ComposerEnvelopeTest(unittest.TestCase):
             reader.validate(raw, 'request', 'composer')
         data['reply']['scope']['dismissWrapperClass'] = 'case-message-composer-back-to-experience-selection'
         self.assertEqual(reader.validate(raw, 'request', 'composer'), data)
+
+    def test_direct_textarea_must_belong_to_the_composer_and_match_its_measured_class(self):
+        data = FakeDesktop().read('composer')
+        reply = data['reply']
+        reply['scope']['editorClass'] = reply['scope']['composerClass']
+        reply['field']['class'] = 'undefined fake-kat-textarea'
+        raw = dict(id='request', mode='composer', data=data)
+        self.assertEqual(reader.validate(raw, 'request', 'composer'), data)
+        for group, cls in [('header-row', 'undefined fake-kat-textarea'),
+                           ('editor', 'undefined fake-kat-textarea'),
+                           ('case-message-view-composer', 'placeholder')]:
+            with self.subTest(group=group, cls=cls), self.assertRaisesRegex(ValueError, 'composer scope'):
+                reply['scope']['editorClass'] = group
+                reply['field']['class'] = cls
+                reader.validate(raw, 'request', 'composer')
 
     def test_requires_the_exact_send_label_and_value_pattern(self):
         data = FakeDesktop().read('composer')

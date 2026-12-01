@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Request-scoped, Seller Central UI Automation reads and scoped ScrollItem requests."""
 import base64
-import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -10,7 +9,6 @@ from pathlib import Path
 import re
 import time
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 TASK = 'SSCC-SellerCentral-Reader'
 UIA_DIR = Path(__file__).with_name('uia')
@@ -139,10 +137,14 @@ def validate(raw, request_id, mode):
                          'sendWrapperClass', 'dismissWrapperClass')
                     and all(isinstance(value, str) and len(value) <= 512 for value in scope.values())
                     and 'case-message-view-composer' in scope['composerClass'].split()
-                    and 'editor' in scope['editorClass'].split()
-                    and 'send-message-button' in scope['sendWrapperClass'].split()
-                    and {'editor-textarea', 'fake-kat-textarea'}.issubset(reply['field']['class'].split()),
+                    and 'send-message-button' in scope['sendWrapperClass'].split(),
                     'composer scope')
+            field_class = reply['field']['class']
+            nested = ('editor' in scope['editorClass'].split()
+                      and {'editor-textarea', 'fake-kat-textarea'}.issubset(field_class.split()))
+            direct = (scope['editorClass'] == scope['composerClass']
+                      and field_class.strip() == 'undefined fake-kat-textarea')
+            require(nested or direct, 'composer scope')
             if reply['close'] is not None:
                 control(reply['close'], ('Button',))
                 direct = reply['close']['name'] in ('Close', 'Cancel', 'Close message', 'Cancel message')
@@ -154,7 +156,6 @@ def validate(raw, request_id, mode):
 
 def _guarded_ps(session, code, own_rdp=False, *, guard=None):
     from cs_screen_worker import OWNER, session_free, transport_owner
-    require_live_hours()
     if guard is not None:
         guard(session)
     elif own_rdp:
@@ -175,11 +176,6 @@ def _guarded_ps(session, code, own_rdp=False, *, guard=None):
         return result.std_out.decode('ascii').strip()
     except UnicodeError:
         raise ValueError('UIA WinRM response encoding invalid') from None
-
-
-def require_live_hours():
-    if not 8 <= dt.datetime.now(ZoneInfo('America/New_York')).hour < 22:
-        raise ValueError('UIA live hours are 08:00–22:00 Eastern')
 
 
 def read(mode, own_rdp=False, *, guard=None, scroll=None):

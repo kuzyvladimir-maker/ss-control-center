@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Диспетчер очереди VPS для command-cron `vps-queue-dispatch` (без модели).
+"""Диспетчер файловой очереди VPS для событий systemd и command-cron (без модели).
 
 Почему command-cron: запланированный agentTurn получает только self-scoped `automations`
 (status/list/get/remove/runs/next_check, без add) — это задокументированная граница
@@ -7,8 +7,8 @@ OpenClaw, не баг. Решение «какую задачу запускат
 не получает права создавать задания.
 
 Шаги: lint → next → claim (аренда экрана) → одноразовый isolated agentTurn-исполнитель
-через `openclaw cron add` → проверка `openclaw cron get`. Не удалось создать/проверить →
-`vps_queue.py block` (освобождает аренду) и rc 1 (ошибка видна в истории крона).
+через `openclaw cron add` → проверка `openclaw cron get`. Если создание отклонено,
+`vps_queue.py block` освобождает аренду. Для принятого задания аренду освобождает исполнитель.
 Нечего делать / экран занят → печатает NO_REPLY, rc 0.
 
 kind: cs-reply (ответ покупателю, одобренный владельцем в хабе) получает отдельный короткий
@@ -20,9 +20,13 @@ kind: cs-reply (ответ покупателю, одобренный владе
 исполнителю в тексте задания; VPS_DISPATCH_DELIVERY=none отключает доставку в topic.
 """
 import datetime, fcntl, json, os, subprocess, sys
+from pathlib import Path
 
 WS = "/root/.openclaw/workspace"
 Q = [sys.executable, f"{WS}/scripts/vps_queue.py"]
+DISPATCH_LOCK = "/tmp/vps-queue-dispatch.lock"
+QUEUE_DIR = Path("/root/.openclaw/workspace/memory/vps_queue/tasks")
+PENDING = Path("/run/sscc-vps-queue-dispatch.pending")
 MODELS = {"opus": "anthropic/claude-opus-5-5", "sonnet": "anthropic/claude-sonnet-5-5",
           "haiku": "anthropic/claude-haiku-5-5"}
 # Исполнителю нужны только shell, файлы и просмотр скриншотов; без automations/sessions/message.
@@ -44,13 +48,55 @@ def block(tid, why):
     sys.exit(1)
 
 
+def queue_paths():
+    tasks = Path(os.environ.get("VPS_QUEUE_DIR", QUEUE_DIR))
+    owner = Path(os.environ.get("SS_SCREEN_LEASE_DIR", "/run/ss-screen")) / "owner.json"
+    pending = PENDING if tasks == QUEUE_DIR else tasks.parent / ".dispatch.pending"
+    return tasks, owner, pending
+
+
+def queue_revision(tasks, owner):
+    # Directory mtime alone cannot see an in-place edit to an existing file.
+    revision = []
+    for path in [*sorted(tasks.glob("*.md")), owner]:
+        try:
+            stat = path.stat()
+            revision.append((path, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        except FileNotFoundError:
+            pass
+    return revision
+
+
 def main():
-    lock = open("/tmp/vps-queue-dispatch.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("NO_REPLY"); return
-    r = q("lint")
+    tasks, owner, pending = queue_paths()
+    with open(DISPATCH_LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not pending.exists():
+                print("NO_REPLY"); return
+            # A level-triggered wake must not loop while the cron owns the lock.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        for _ in range(4):
+            pending.unlink(missing_ok=True)
+            before = queue_revision(tasks, owner)
+            dispatch_one()
+            if not pending.exists() and queue_revision(tasks, owner) == before:
+                break
+            # A concurrent task change or a screen release requires a fresh
+            # choice. The file watcher records later events even after this
+            # final check, independently of how long the current service runs.
+        else:
+            # Under continuous producer writes, hand the recorded wake back to
+            # systemd instead of holding the dispatch lock indefinitely.
+            pending.touch()
+    print("NO_REPLY")
+
+
+def dispatch_one():
+    # A producer can write a task in place. Checking an unfinished file must
+    # not rewrite it to needs-spec while the producer is filling in the steps.
+    r = q("lint", "--check")
     if r.returncode:
         print(r.stdout + r.stderr, file=sys.stderr); sys.exit(1)
     r = q("next")
@@ -59,11 +105,11 @@ def main():
     if task is None:
         print(r.stdout + r.stderr, file=sys.stderr); sys.exit(1)
     if not task:
-        print("NO_REPLY"); return
+        return
     tid, f = task["id"], task["file"]
-    c = q("claim", tid)
+    c = q("claim", tid, f)
     if c.returncode == 75:
-        print("NO_REPLY"); return
+        return
     if c.returncode:
         print(c.stdout + c.stderr, file=sys.stderr); sys.exit(1)
 
@@ -110,7 +156,9 @@ def main():
             f"failed\"`. Финальный ответ — одна строка по разделу «Как отчитаться»."
         )
         timeout = "1200"
-    at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The CLI resolves this relative to the gateway submission, after startup.
+    # The worker can take its already-acquired screen as soon as it is scheduled.
+    at = "3s"
     model = task.get("model") or "opus"
     args = ["add", "--name", f"vpsq-exec-{tid}", "--at", at, "--session", "isolated",
             "--delete-after-run", "--message", msg, "--model", MODELS.get(model, model),
@@ -135,10 +183,12 @@ def main():
         block(tid, f"cron add без id: {a.stdout.strip()[:300]}")
     g = oc("get", jid, "--json")
     if g.returncode or jid not in g.stdout:
-        block(tid, f"запуск {jid} не найден после создания")
+        # A quick one-shot can already be deleted when we ask for it. A
+        # successful add with a job ID is authoritative: its executor still
+        # owns the lease. Releasing it here could overlap two screen tasks.
+        print(f"vps-queue-dispatch: accepted job {jid}, readback unavailable", file=sys.stderr)
     with open(f"{WS}/.state/vps-queue-dispatch.log", "a") as lf:
         lf.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} dispatched {tid} -> {jid} at {at}\n")
-    print("NO_REPLY")
 
 
 if __name__ == "__main__":

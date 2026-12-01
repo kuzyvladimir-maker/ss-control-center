@@ -1,0 +1,12 @@
+[Unit]
+Description=Recheck deferred VPS tasks throughout the day and night
+
+[Timer]
+# not_before and a recently occupied desktop can become due without a file change.
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=1s
+Unit=vps-queue-dispatch.service
+
+[Install]
+WantedBy=timers.target

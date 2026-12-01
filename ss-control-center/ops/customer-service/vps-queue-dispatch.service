@@ -1,0 +1,11 @@
+[Unit]
+Description=Select the next eligible task for the shared Salutem screen
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/.openclaw/workspace
+ExecStart=/usr/bin/python3 /root/.openclaw/workspace/scripts/vps_queue_dispatch.py
+TimeoutStartSec=5min
+UMask=0077

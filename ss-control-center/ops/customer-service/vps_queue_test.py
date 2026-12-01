@@ -15,6 +15,10 @@ class Env:
         self.q = self.d / 'tasks'; self.q.mkdir()
         self.lease = self.d / 'lease'; self.lease.mkdir()
         self.bin = self.d / 'bin'; self.bin.mkdir()
+        # Even when this suite runs on OpenClawHelper its fake queue must
+        # neither ask the real Hub for work nor wake its real sender.
+        (self.bin / 'sitecustomize.py').write_text(
+            "import vps_queue_priority\nvps_queue_priority.sender_mode = lambda: 'off'\n")
         self.rdp = self.d / 'rdp-owner'     # exists = transport active, content = owner
         self.calls = self.d / 'hands.log'
         (self.bin / 'systemctl').write_text(
@@ -26,6 +30,7 @@ class Env:
             '#!/bin/bash\necho "$1 $SS_SCREEN_OWNER" >> "$FAKE_HANDS_LOG"\n'
             'if [ "$1" = down ]; then python3 "$LEASE_SCRIPT" check --owner "$SS_SCREEN_OWNER" || exit 75; rm -f "$FAKE_RDP"; fi\n')
         self.env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'VPS_QUEUE_DIR': str(self.q),
+                    'PYTHONPATH': os.pathsep.join((str(self.bin), str(HERE.resolve()))),
                     'SS_SCREEN_LEASE_DIR': str(self.lease), 'VPS_QUEUE_LEASE_SCRIPT': LEASE,
                     'VPS_QUEUE_HANDS': str(self.hands), 'FAKE_RDP': str(self.rdp), 'FAKE_HANDS_LOG': str(self.calls),
                     'LEASE_SCRIPT': LEASE, 'VPS_QUEUE_DESK_GLOB': str(self.d / 'media/*.png'), 'VPS_QUEUE_WS': str(self.d)}
@@ -46,6 +51,19 @@ class Env:
 
 
 class DoneStopsOwnTransportTest(unittest.TestCase):
+    def test_completion_is_published_after_rdp_finishes_shutting_down(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Env(d)
+            p = e.task('current')
+            e.q_('claim', 'current')
+            e.rdp.write_text('vpsq-current')
+            e.hands.write_text(e.hands.read_text().replace('if [ "$1" = down ]; then',
+                'if [ "$1" = down ]; then grep -Fx "status: running" "$CURRENT_TASK" || exit 1;'))
+            e.env['CURRENT_TASK'] = str(p)
+            self.assertEqual(e.q_('done', 'current', 'finished').returncode, 0)
+            self.assertIn('status: done', p.read_text())
+            self.assertIsNone(e.owner())
+
     def test_done_and_block_stop_own_transport_then_release(self):
         for cmd in ('done', 'block'):
             with tempfile.TemporaryDirectory() as d:
@@ -92,6 +110,90 @@ class DoneStopsOwnTransportTest(unittest.TestCase):
 
 
 class OrderingTest(unittest.TestCase):
+    def test_claim_never_substitutes_a_prefix_or_a_different_frontmatter_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Env(d)
+            other = e.task('001-new')
+            old_path = e.q / '001.md'
+            self.assertEqual(e.q_('claim', '001', str(old_path)).returncode, 75)
+            self.assertEqual(e.q_('claim', '001').returncode, 75)
+            other.rename(old_path)
+            self.assertEqual(e.q_('claim', '001', str(old_path)).returncode, 75)
+            self.assertIn('status: ready', old_path.read_text())
+            self.assertIsNone(e.owner())
+            old_path.write_text(old_path.read_text().replace('id: 001-new', 'id: 001'))
+            relocated = e.q / '001-moved.md'
+            old_path.rename(relocated)
+            self.assertEqual(e.q_('claim', '001').returncode, 75)
+            self.assertEqual(e.q_('claim', '001', str(old_path)).returncode, 75)
+            self.assertEqual(e.q_('claim', '001', str(relocated)).returncode, 0)
+
+    def test_rename_or_frontmatter_replacement_during_hub_check_is_contended(self):
+        for mutate in ("p.rename(p.with_name('moved.md'))", "p.write_text(p.read_text().replace('id: first', 'id: second'))"):
+            with self.subTest(mutate=mutate), tempfile.TemporaryDirectory() as d:
+                e = Env(d)
+                p = e.task('first')
+                e.env['CHANGE_TASK'] = str(p)
+                with (e.bin / 'sitecustomize.py').open('a') as f:
+                    f.write("from pathlib import Path\nimport os\ndef change():\n"
+                            " p=Path(os.environ['CHANGE_TASK'])\n " + mutate + "\n return False\n"
+                            "vps_queue_priority.yield_to_customer_replies=change\n")
+                self.assertEqual(e.q_('claim', 'first', str(p)).returncode, 75)
+                self.assertIsNone(e.owner())
+                self.assertTrue(all('status: ready' in x.read_text() for x in e.q.glob('*.md')))
+
+    def test_withdrawn_task_after_lease_acquisition_is_released_without_recreation(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Env(d)
+            p = e.task('withdrawn')
+            wrapper = e.d / 'withdraw.py'
+            wrapper.write_text("import subprocess, sys, os\nfrom pathlib import Path\n"
+                               "r=subprocess.run([sys.executable, os.environ['LEASE_SCRIPT'], *sys.argv[1:]])\n"
+                               "if r.returncode == 0 and sys.argv[1] == 'acquire': Path(os.environ['CHANGE_TASK']).unlink()\n"
+                               "sys.exit(r.returncode)\n")
+            e.env.update(VPS_QUEUE_LEASE_SCRIPT=str(wrapper), CHANGE_TASK=str(p))
+            self.assertEqual(e.q_('claim', 'withdrawn', str(p)).returncode, 75)
+            self.assertFalse(p.exists())
+            self.assertIsNone(e.owner())
+    def test_reply_precedes_any_regular_priority_and_uses_closest_deadline(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Env(d)
+            e.task('normal', priority='-1', deadline='2026-01-01')
+            (e.d / 'body.txt').write_bytes(b'Approved')
+            for tid, priority, deadline in [('first', '9', '2026-12-01'), ('later', '0', '2026-12-02')]:
+                e.task('cs-' + tid, kind='cs-reply', priority=priority, deadline=deadline,
+                       hub_task_id=tid, order_id='114-1234567-1234567', store_index='1',
+                       body_sha256=hashlib.sha256(b'Approved').hexdigest(), body_file='body.txt')
+            self.assertEqual(json.loads(e.q_('next').stdout)['id'], 'cs-first')
+            self.assertEqual(e.q_('claim', 'normal').returncode, 75)
+            self.assertIsNone(e.owner())
+
+    def test_partial_producer_does_not_rewrite_its_task_or_block_ready_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Env(d)
+            partial = e.q / '001-writing.md'
+            for content in ('---\nid: 001-writing\n', '---\nid: 001-writing\nstatus: ready\n---\n# Цель\n'):
+                partial.write_text(content)
+                e.task('002-ready')
+                self.assertEqual(e.q_('lint', '--check').returncode, 0)
+                self.assertEqual(json.loads(e.q_('next').stdout)['id'], '002-ready')
+                self.assertEqual(partial.read_text(), content)
+            e.task('001-writing')
+            self.assertEqual(json.loads(e.q_('next').stdout)['id'], '001-writing')
+
+    def test_concurrent_claims_create_exactly_one_executor_turn(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Env(d)
+            task = e.task('001-only')
+            args = [sys.executable, QUEUE, 'claim', '001-only']
+            procs = [subprocess.Popen(args, env=e.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                     for _ in range(2)]
+            for p in procs:
+                p.communicate(timeout=15)
+            self.assertEqual(sorted(p.returncode for p in procs), [0, 75])
+            self.assertIn('attempts: 1', task.read_text())
+            self.assertEqual(e.owner(), 'vpsq-001-only')
+
     def test_priority_deadline_id_and_not_before(self):
         with tempfile.TemporaryDirectory() as d:
             e = Env(d)

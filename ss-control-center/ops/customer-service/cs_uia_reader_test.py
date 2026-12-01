@@ -49,7 +49,7 @@ class FakeWinRM:
 class WinRmReaderTest(unittest.TestCase):
     def call(self, fake, reader):
         with tempfile.TemporaryDirectory() as folder, patch.object(worker, 'STATE', Path(folder)), \
-             patch.object(worker, 'winrm_session', return_value=fake), patch.object(uia, 'require_live_hours'):
+             patch.object(worker, 'winrm_session', return_value=fake):
             return reader()
 
     def test_fixed_task_id_ttl_reads_and_deletes_matching_result(self):
