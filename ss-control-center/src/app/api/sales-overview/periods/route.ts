@@ -20,6 +20,9 @@
  * query, not their sum. With our cached AmazonOrder + WalmartOrder
  * tables this comes back in well under a second.
  */
+import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
+import { readOverviewScope } from "@/lib/sales/overview-scope";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { fetchOrdersInRange } from "@/lib/veeqo/client";
@@ -35,7 +38,7 @@ import {
   differenceInDays,
 } from "date-fns";
 
-export const maxDuration = 30;
+export const maxDuration = 120;
 
 const TZ = "America/New_York";
 
@@ -114,41 +117,24 @@ function normalizeStatus(raw: string): string {
  * BROADEST needed range (start-of-last-month → now), then filter the
  * in-memory array into each period below.
  *
- * Best-effort: a Veeqo failure logs a warning and returns [].
  */
 async function loadOtherChannelOrdersFromVeeqo(
   from: Date,
   to: Date,
+  allowed: (key: string) => boolean,
 ): Promise<Array<NormalizedOrder & { createdAt: Date; channel: string }>> {
-  let raw: unknown[];
-  try {
-    raw = await fetchOrdersInRange({
-      createdAtMin: from.toISOString(),
-      createdAtMax: to.toISOString(),
-      batchSize: 2,
-    });
-  } catch (e) {
-    console.warn(
-      "[sales-overview/periods] Veeqo fetch failed:",
-      e instanceof Error ? e.message : e,
-    );
-    return [];
-  }
+  const raw = await fetchOrdersInRange({
+    createdAtMin: from.toISOString(), createdAtMax: to.toISOString(), batchSize: 2,
+  });
   const out: Array<NormalizedOrder & { createdAt: Date; channel: string }> = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const o = item as Record<string, unknown>;
     const ch = o.channel as Record<string, unknown> | undefined;
-    const typeCode =
-      typeof ch?.type_code === "string"
-        ? (ch.type_code as string).toLowerCase()
-        : "";
-    if (typeCode === "amazon" || typeCode === "walmart") continue;
-    // NAN health (and other fulfilment-only client stores) ship from our
-    // warehouse but the revenue is the client's — keep them out of OUR
-    // numbers, same as Procurement and the main overview endpoint.
+    const channel = salesChannelKey(ch ?? {}, o.channel_id);
+    if (!allowed(channel)) continue;
     const channelName = typeof ch?.name === "string" ? (ch.name as string) : "";
-    if (isFulfillmentOnlyStoreName(channelName)) continue;
+    if (channel !== "nan-health" && isFulfillmentOnlyStoreName(channelName)) continue;
     const createdAtRaw = String(o.created_at ?? "");
     if (!createdAtRaw) continue;
     const createdAt = new Date(createdAtRaw);
@@ -171,7 +157,7 @@ async function loadOtherChannelOrdersFromVeeqo(
       itemsCount: itemsCount || 1,
       status: normalizeStatus(String(o.status ?? "unknown")),
       createdAt,
-      channel: typeCode || "other",
+      channel,
     });
   }
   return out;
@@ -186,7 +172,7 @@ async function loadCachedOrders(
   to: Date,
   wantAmazon: boolean,
   wantWalmart: boolean,
-  storeIndex: number | null,
+  amazonIndexes: number[] | null,
 ): Promise<NormalizedOrder[]> {
   const tasks: Array<Promise<NormalizedOrder[]>> = [];
   if (wantAmazon) {
@@ -195,7 +181,7 @@ async function loadCachedOrders(
         .findMany({
           where: {
             purchaseDate: { gte: from, lte: to },
-            ...(storeIndex ? { storeIndex } : {}),
+            ...(amazonIndexes ? { storeIndex: { in: amazonIndexes } } : {}),
           },
           select: { orderTotal: true, numberOfItems: true, status: true },
         })
@@ -238,7 +224,7 @@ interface Summary {
 }
 
 function summarize(orders: NormalizedOrder[]): Summary {
-  const revenue = orders.reduce((s, o) => s + o.total, 0);
+  const revenue = orders.reduce((s, o) => s + (o.status === "Cancelled" ? 0 : o.total), 0);
   const units = orders.reduce((s, o) => s + (o.itemsCount || 0), 0);
   const n = orders.length;
   const status = (s: string) =>
@@ -255,8 +241,7 @@ function summarize(orders: NormalizedOrder[]): Summary {
 
 async function summarizeWindow(
   win: Window,
-  sel: ChannelSelection,
-  storeIndex: number | null,
+  sel: Awaited<ReturnType<typeof readOverviewScope>>,
   veeqoOthers: Array<NormalizedOrder & { createdAt: Date; channel: string }>,
 ): Promise<Summary> {
   const cached = await loadCachedOrders(
@@ -264,59 +249,19 @@ async function summarizeWindow(
     win.to,
     sel.wantAmazon,
     sel.wantWalmart,
-    storeIndex,
+    sel.amazonIndexes,
   );
   // Filter the pre-fetched Veeqo "other channels" array into this window
   // and down to the requested channel set. Cheap in-memory pass — no
   // extra API call.
-  const others = sel.wantOthers
-    ? veeqoOthers.filter(
-        (o) =>
-          o.createdAt >= win.from &&
-          o.createdAt <= win.to &&
-          (sel.set === null || sel.set.has(o.channel)),
-      )
-    : [];
+  const others = veeqoOthers.filter(o => o.createdAt >= win.from && o.createdAt <= win.to);
   return summarize([...cached, ...others]);
-}
-
-/** Resolved multi-select channel filter. `set === null` ⇒ all channels. */
-interface ChannelSelection {
-  set: Set<string> | null;
-  wantAmazon: boolean;
-  wantWalmart: boolean;
-  wantOthers: boolean;
-}
-
-function resolveChannelSelection(raw: string): ChannelSelection {
-  const requested = raw
-    .split(",")
-    .map((c) => c.trim().toLowerCase())
-    .filter(Boolean);
-  const set: Set<string> | null =
-    requested.length === 0 || requested.includes("all")
-      ? null
-      : new Set(requested);
-  return {
-    set,
-    wantAmazon: set === null || set.has("amazon"),
-    wantWalmart: set === null || set.has("walmart"),
-    wantOthers:
-      set === null ||
-      [...set].some((c) => c !== "amazon" && c !== "walmart"),
-  };
 }
 
 export async function GET(request: NextRequest) {
   try {
     const sp = request.nextUrl.searchParams;
-    // Multi-select channel filter — comma list via `channels=` (preferred)
-    // or legacy single `channel=`. "all" / empty ⇒ every channel.
-    const sel = resolveChannelSelection(
-      sp.get("channels") ?? sp.get("channel") ?? "all",
-    );
-    const storeIndexRaw = sp.get("storeIndex");
-    const storeIndex = storeIndexRaw ? parseInt(storeIndexRaw, 10) : null;
+    const sel = await readOverviewScope(sp);
 
     const now = new Date();
     const w = buildWindows(now);
@@ -334,7 +279,7 @@ export async function GET(request: NextRequest) {
         // apples-to-apples runrates rather than full-yesterday-vs-
         // partial-today which would always show today losing.
         from: asUtc(startOfDay(subDays(nowEt, 1))),
-        to: new Date(now.getTime() - 86400_000),
+        to: asUtc(subDays(nowEt, 1)),
         label: "Yesterday so far",
       },
       yesterday: {
@@ -378,9 +323,14 @@ export async function GET(request: NextRequest) {
     // and silently dropped every non-cached channel).
     const broadestFrom = priorWindows.lastMonth.from; // start of month-before-last
     const broadestTo = now;
-    const veeqoOthers = sel.wantOthers
-      ? await loadOtherChannelOrdersFromVeeqo(broadestFrom, broadestTo)
-      : [];
+    const [veeqo, frozen] = await Promise.all([
+      sel.wantVeeqo ? loadOtherChannelOrdersFromVeeqo(broadestFrom, broadestTo, sel.allowsVeeqo) : [],
+      sel.wantFrozen ? readStillFrozenSales(broadestFrom, broadestTo) : [],
+    ]);
+    const veeqoOthers = [...veeqo, ...frozen.map(o => ({
+      total: o.total, status: normalizeStatus(o.status), itemsCount: o.units,
+      createdAt: o.date, channel: "still-frozen",
+    }))];
 
     // Fire every window query in parallel — current + prior, all 5 periods.
     // All summarizeWindow calls now reuse the SAME veeqoOthers array,
@@ -396,16 +346,16 @@ export async function GET(request: NextRequest) {
       lastMonthCur,
       lastMonthPrior,
     ] = await Promise.all([
-      summarizeWindow(w.today, sel, storeIndex, veeqoOthers),
-      summarizeWindow(priorWindows.today, sel, storeIndex, veeqoOthers),
-      summarizeWindow(w.yesterday, sel, storeIndex, veeqoOthers),
-      summarizeWindow(priorWindows.yesterday, sel, storeIndex, veeqoOthers),
-      summarizeWindow(w.mtd, sel, storeIndex, veeqoOthers),
-      summarizeWindow(priorWindows.mtd, sel, storeIndex, veeqoOthers),
+      summarizeWindow(w.today, sel, veeqoOthers),
+      summarizeWindow(priorWindows.today, sel, veeqoOthers),
+      summarizeWindow(w.yesterday, sel, veeqoOthers),
+      summarizeWindow(priorWindows.yesterday, sel, veeqoOthers),
+      summarizeWindow(w.mtd, sel, veeqoOthers),
+      summarizeWindow(priorWindows.mtd, sel, veeqoOthers),
       // thisMonth current = mtd (same set of orders); skip.
-      summarizeWindow(priorWindows.thisMonth, sel, storeIndex, veeqoOthers),
-      summarizeWindow(w.lastMonth, sel, storeIndex, veeqoOthers),
-      summarizeWindow(priorWindows.lastMonth, sel, storeIndex, veeqoOthers),
+      summarizeWindow(priorWindows.thisMonth, sel, veeqoOthers),
+      summarizeWindow(w.lastMonth, sel, veeqoOthers),
+      summarizeWindow(priorWindows.lastMonth, sel, veeqoOthers),
     ]);
 
     // Forecast extrapolates current MTD pace through the rest of the
@@ -436,24 +386,28 @@ export async function GET(request: NextRequest) {
       },
       tiles: {
         today: {
+          partialHistory: sel.wantFrozen && priorWindows.today.from < stillFrozenCompleteFrom(now),
           label: w.today.label,
           summary: todayCur,
           prior: todayPrior,
           priorLabel: priorWindows.today.label,
         },
         yesterday: {
+          partialHistory: sel.wantFrozen && priorWindows.yesterday.from < stillFrozenCompleteFrom(now),
           label: w.yesterday.label,
           summary: yesterdayCur,
           prior: yesterdayPrior,
           priorLabel: priorWindows.yesterday.label,
         },
         mtd: {
+          partialHistory: sel.wantFrozen && priorWindows.mtd.from < stillFrozenCompleteFrom(now),
           label: w.mtd.label,
           summary: mtdCur,
           prior: mtdPrior,
           priorLabel: priorWindows.mtd.label,
         },
         thisMonth: {
+          partialHistory: sel.wantFrozen && priorWindows.thisMonth.from < stillFrozenCompleteFrom(now),
           label: w.thisMonth.label,
           summary: thisMonthForecast,
           prior: thisMonthPrior, // last full month
@@ -461,6 +415,7 @@ export async function GET(request: NextRequest) {
           isForecast: true,
         },
         lastMonth: {
+          partialHistory: sel.wantFrozen && priorWindows.lastMonth.from < stillFrozenCompleteFrom(now),
           label: w.lastMonth.label,
           summary: lastMonthCur,
           prior: lastMonthPrior,
@@ -469,9 +424,9 @@ export async function GET(request: NextRequest) {
       },
     });
   } catch (err) {
-    console.error("[sales-overview/periods]", err);
+    console.error("[sales-overview/periods] Source unavailable", err instanceof Error ? err.name : "Error");
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to load periods" },
+      { error: "Failed to load sales periods" },
       { status: 500 },
     );
   }

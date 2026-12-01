@@ -33,10 +33,12 @@
  * HYBRID source (mirrors /api/sales-overview/periods so the page's chart +
  * breakdowns reconcile with the tiles): Amazon + Walmart from our local
  * cache (AmazonOrder / WalmartOrder, kept fresh by the orders-* crons),
- * every other channel (eBay / Merged / etc.) live from Veeqo. Fulfilment-
- * only client stores (NAN health) are excluded everywhere. `channels=` is
- * a comma list (multi-select); "all" / empty means every channel.
+ * Still Frozen directly from Shopify, and other channels from Veeqo.
+ * Client order totals for NAN Health require an explicit client selection.
  */
+import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
+import { readOverviewScope } from "@/lib/sales/overview-scope";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { fetchOrdersInRange } from "@/lib/veeqo/client";
@@ -125,11 +127,9 @@ function parseDateParam(value: string | null, endOfTheDay = false): Date | null 
   if (!value) return null;
   const m = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return null;
-  const wall = new Date(
-    Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])),
-  );
-  const inEt = toZonedTime(wall, TZ);
-  return asUtc(endOfTheDay ? endOfDay(inEt) : startOfDay(inEt));
+  const wall = value + (endOfTheDay ? "T23:59:59.999" : "T00:00:00");
+  const result = fromZonedTime(wall, TZ);
+  return Number.isFinite(result.getTime()) ? result : null;
 }
 
 function amazonStoreName(storeIndex: number): string {
@@ -155,14 +155,14 @@ interface OrderLineItem {
 }
 
 interface NormalizedOrder {
-  source: "amazon" | "walmart" | "veeqo";
+  source: "amazon" | "walmart" | "veeqo" | "shopify";
   id: string;
   number: string;
   date: Date;
   total: number;
   /** What the customer paid for shipping (delivery_cost in Veeqo).
    *  Distinct from `total` (= subtotal + shipping + tax).
-   *  Cached AmazonOrder/WalmartOrder don't store this — only Veeqo
+   *  AmazonOrder/WalmartOrder do not store this — only the Veeqo
    *  loader populates it. */
   customerPaidShipping: number | null;
   currency: string;
@@ -216,7 +216,7 @@ function buildDailyRevenue(
     const etDate = toZonedTime(o.date, TZ);
     const key = `${etDate.getFullYear()}-${String(etDate.getMonth() + 1).padStart(2, "0")}-${String(etDate.getDate()).padStart(2, "0")}`;
     const row = map.get(key) ?? { revenue: 0, orders: 0 };
-    row.revenue += o.total;
+    row.revenue += o.status === "Cancelled" ? 0 : o.total;
     row.orders++;
     map.set(key, row);
   }
@@ -251,7 +251,7 @@ function buildChannelBreakdown(orders: NormalizedOrder[]) {
   const map = new Map<string, { revenue: number; orders: number }>();
   for (const o of orders) {
     const row = map.get(o.channel) ?? { revenue: 0, orders: 0 };
-    row.revenue += o.total;
+    row.revenue += o.status === "Cancelled" ? 0 : o.total;
     row.orders++;
     map.set(o.channel, row);
   }
@@ -276,7 +276,7 @@ function buildStoreBreakdown(orders: NormalizedOrder[]) {
     }
   >();
   for (const o of orders) {
-    const key = `${o.channel}-${o.storeIndex}`;
+    const key = `${o.channel}-${o.storeIndex}-${o.storeName}`;
     const row = map.get(key) ?? {
       storeIndex: o.storeIndex,
       storeName: o.storeName,
@@ -284,7 +284,7 @@ function buildStoreBreakdown(orders: NormalizedOrder[]) {
       revenue: 0,
       orders: 0,
     };
-    row.revenue += o.total;
+    row.revenue += o.status === "Cancelled" ? 0 : o.total;
     row.orders++;
     map.set(key, row);
   }
@@ -302,7 +302,7 @@ function buildStatusBreakdown(orders: NormalizedOrder[]) {
 }
 
 function summarize(orders: NormalizedOrder[]) {
-  const revenue = orders.reduce((s, o) => s + o.total, 0);
+  const revenue = orders.reduce((s, o) => s + (o.status === "Cancelled" ? 0 : o.total), 0);
   const units = orders.reduce((s, o) => s + (o.itemsCount || 0), 0);
   const n = orders.length;
   const status = (s: string) =>
@@ -329,7 +329,7 @@ function summarize(orders: NormalizedOrder[]) {
 async function buildTopSkus(
   from: Date,
   to: Date,
-  amazonStoreIndex: number | null,
+  amazonIndexes: number[] | null,
   limit = 10,
 ): Promise<Array<{ sku: string; productName: string | null; qty: number }>> {
   const shipments = await prisma.amazonOrderShipment.findMany({
@@ -339,7 +339,7 @@ async function buildTopSkus(
       // matching AmazonOrder was synced; createdAt is the closest field
       // we have for a date filter without joining the orders table.
       createdAt: { gte: from, lte: to },
-      ...(amazonStoreIndex ? { storeIndex: amazonStoreIndex } : {}),
+      ...(amazonIndexes ? { storeIndex: { in: amazonIndexes } } : {}),
     },
     select: { sku: true, productName: true },
   });
@@ -364,12 +364,12 @@ async function buildTopSkus(
 async function loadAmazonOrders(
   from: Date,
   to: Date,
-  storeIndex: number | null,
+  amazonIndexes: number[] | null,
 ): Promise<NormalizedOrder[]> {
   const rows = await prisma.amazonOrder.findMany({
     where: {
       purchaseDate: { gte: from, lte: to },
-      ...(storeIndex ? { storeIndex } : {}),
+      ...(amazonIndexes ? { storeIndex: { in: amazonIndexes } } : {}),
     },
     orderBy: { purchaseDate: "desc" },
   });
@@ -399,43 +399,18 @@ async function loadAmazonOrders(
  * Pull the non-cached channels (eBay / TikTok / Shopify / Merged / Etsy)
  * live from Veeqo for the range — Amazon + Walmart are skipped here
  * because we take those from our local cache (authoritative). Brings
- * line-item thumbnails for the channels that have no local mirror, and
- * drops fulfilment-only client stores (NAN health) inside the loader.
- *
- * Best-effort: a Veeqo failure logs a warning and returns [].
+ * line-item thumbnails for the channels that have no local mirror.
  */
 async function loadOtherChannelOrders(
   from: Date,
   to: Date,
+  allowed: (key: string) => boolean,
 ): Promise<NormalizedOrder[]> {
-  return loadVeeqoOrdersInternal(from, to, true);
-}
-
-async function loadVeeqoOrdersInternal(
-  from: Date,
-  to: Date,
-  skipAmazonWalmart: boolean,
-): Promise<NormalizedOrder[]> {
-  let raw: unknown[];
-  try {
-    raw = await fetchOrdersInRange({
-      createdAtMin: from.toISOString(),
-      createdAtMax: to.toISOString(),
-      batchSize: 2,
-      // Hard cap matches the orders-list display cap — fetching more
-      // would just be JSON we'd throw away (and 5000 orders × ~10
-      // line items each pushes the response to >5MB which crashes
-      // older browsers on the parse step).
-      maxOrders: 5000,
-    });
-  } catch (e) {
-    console.warn(
-      "[sales-overview] Veeqo fetch failed:",
-      e instanceof Error ? e.message : e,
-    );
-    return [];
-  }
-
+  const raw = await fetchOrdersInRange({
+    createdAtMin: from.toISOString(),
+    createdAtMax: to.toISOString(),
+    batchSize: 2,
+  });
   const out: NormalizedOrder[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
@@ -445,18 +420,16 @@ async function loadVeeqoOrdersInternal(
     const typeCode =
       typeof typeCodeRaw === "string" ? typeCodeRaw.toLowerCase() : "";
 
-    if (skipAmazonWalmart && (typeCode === "amazon" || typeCode === "walmart"))
-      continue;
+    const channel = salesChannelKey(channelInfo ?? {}, o.channel_id);
+    if (!allowed(channel)) continue;
 
     const channelName =
       typeof channelInfo?.name === "string"
         ? (channelInfo.name as string)
         : "";
 
-    // NAN health (and any other fulfilment-only client store) ships out of
-    // our warehouse but the revenue is the CLIENT's, not ours — keep it out
-    // of every Sales Overview number, exactly like Procurement does.
-    if (isFulfillmentOnlyStoreName(channelName)) continue;
+    // A known fulfilment client with conflicting identity must not enter company sales.
+    if (channel !== "nan-health" && isFulfillmentOnlyStoreName(channelName)) continue;
 
     // Best-effort field extraction. Veeqo returns slightly different
     // shapes per channel, so we try each common key in order.
@@ -466,6 +439,7 @@ async function loadVeeqoOrdersInternal(
     const createdAt = String(o.created_at ?? "");
     if (!createdAt) continue;
     const date = new Date(createdAt);
+    if (!(date >= from && date <= to)) continue;
     const totalRaw = o.total_price ?? o.subtotal_price ?? 0;
     const total = typeof totalRaw === "string"
       ? parseFloat(totalRaw) || 0
@@ -582,7 +556,7 @@ async function loadVeeqoOrdersInternal(
       storeName:
         channelName ||
         (typeCode ? typeCode.charAt(0).toUpperCase() + typeCode.slice(1) : "Other"),
-      channel: typeCode || "other",
+      channel,
       items,
     });
   }
@@ -628,24 +602,10 @@ export async function GET(request: NextRequest) {
     const presetParam = sp.get("preset") as Preset | null;
     const fromParam = parseDateParam(sp.get("from"));
     const toParam = parseDateParam(sp.get("to"), true);
-    // Channel filter is now MULTI-select. Accepts a comma list via
-    // `channels=amazon,walmart,ebay` (preferred) or the legacy single
-    // `channel=amazon`. The special value "all" (or an empty list) means
-    // every channel. Values are Veeqo type_codes (amazon / walmart / ebay
-    // / tiktok / shopify / direct / etc.).
-    const channelsRaw = sp.get("channels") ?? sp.get("channel") ?? "all";
-    const requested = channelsRaw
-      .split(",")
-      .map((c) => c.trim().toLowerCase())
-      .filter(Boolean);
-    // null channelSet ⇒ "all channels". Otherwise a concrete Set to keep.
-    const channelSet: Set<string> | null =
-      requested.length === 0 || requested.includes("all")
-        ? null
-        : new Set(requested);
-    const wantChannel = (c: string) => channelSet === null || channelSet.has(c);
-    const storeIndexRaw = sp.get("storeIndex");
-    const storeIndex = storeIndexRaw ? parseInt(storeIndexRaw, 10) : null;
+    if ((sp.has("from") || sp.has("to")) && (!fromParam || !toParam || fromParam > toParam)) {
+      return NextResponse.json({ error: "Invalid Eastern date range" }, { status: 400 });
+    }
+    const scope = await readOverviewScope(sp);
     // Default cap 500 — keeps the response under ~1MB so the browser
     // doesn't choke on JSON parse + render even with line items.
     // Can be overridden via ?limitOrders= up to a hard ceiling of 5000.
@@ -676,61 +636,24 @@ export async function GET(request: NextRequest) {
     const priorTo = new Date(from.getTime() - 1);
     const priorFrom = new Date(priorTo.getTime() - windowMs);
 
-    // HYBRID source — matches the period-tiles endpoint so the chart +
-    // breakdowns + orders list always reconcile with the tiles above:
-    //   • Amazon + Walmart come from OUR local cache (AmazonOrder /
-    //     WalmartOrder), kept fresh by the orders-* crons. These are the
-    //     authoritative revenue numbers (Veeqo under-reports them — its
-    //     created_at windowing and sync gaps drop most marketplace orders).
-    //   • Every other channel (eBay / Merged / etc., minus fulfilment-only
-    //     clients like NAN health) comes live from Veeqo, which is the only
-    //     place those orders exist — and brings line-item thumbnails too.
-    //
-    // Cached Amazon/Walmart rows carry no line items, so their order-list
-    // rows show the item count rather than thumbnails — an accepted
-    // trade-off for numbers that match the dashboard.
-    const wantAmazon = wantChannel("amazon");
-    const wantWalmart = wantChannel("walmart");
-    // "others" = any requested channel that isn't amazon/walmart (or all).
-    const wantOthers =
-      channelSet === null ||
-      [...channelSet].some((c) => c !== "amazon" && c !== "walmart");
-
-    const [amzCur, wmCur, othersCur, amzPrior, wmPrior] = await Promise.all([
-      wantAmazon
-        ? loadAmazonOrders(from, to, storeIndex)
-        : Promise.resolve([] as NormalizedOrder[]),
-      wantWalmart
-        ? loadWalmartOrders(from, to)
-        : Promise.resolve([] as NormalizedOrder[]),
-      wantOthers
-        ? loadOtherChannelOrders(from, to)
-        : Promise.resolve([] as NormalizedOrder[]),
-      // Prior window (delta arrows) — cache-only, Amazon + Walmart.
-      wantAmazon
-        ? loadAmazonOrders(priorFrom, priorTo, storeIndex)
-        : Promise.resolve([] as NormalizedOrder[]),
-      wantWalmart
-        ? loadWalmartOrders(priorFrom, priorTo)
-        : Promise.resolve([] as NormalizedOrder[]),
+    const [amzCur, wmCur, amzPrior, wmPrior, veeqo, shopify, topSkus] = await Promise.all([
+      scope.wantAmazon ? loadAmazonOrders(from, to, scope.amazonIndexes) : [],
+      scope.wantWalmart ? loadWalmartOrders(from, to) : [],
+      scope.wantAmazon ? loadAmazonOrders(priorFrom, priorTo, scope.amazonIndexes) : [],
+      scope.wantWalmart ? loadWalmartOrders(priorFrom, priorTo) : [],
+      scope.wantVeeqo ? loadOtherChannelOrders(priorFrom, to, scope.allowsVeeqo) : [],
+      scope.wantFrozen ? readStillFrozenSales(priorFrom, to) : [],
+      scope.wantAmazon ? buildTopSkus(from, to, scope.amazonIndexes, 10) : [],
     ]);
-
-    // Narrow "others" to the explicitly-requested channels (Veeqo returns
-    // every non-amazon/walmart channel; keep only the ones asked for).
-    const others =
-      channelSet === null
-        ? othersCur
-        : othersCur.filter((o) => channelSet.has(o.channel));
-
-    const all = [...amzCur, ...wmCur, ...others];
-    const prior = [...amzPrior, ...wmPrior];
-
-    // Top SKUs — Amazon comes from the AmazonOrderShipment cache (the
-    // panel is Amazon-only), so it survives the switch away from Veeqo
-    // line items. Skipped entirely when Amazon isn't in the channel set.
-    const topSkus = wantAmazon
-      ? await buildTopSkus(from, to, storeIndex, 10)
-      : [];
+    const frozen: NormalizedOrder[] = shopify.map(o => ({
+      source: "shopify", id: o.id, number: o.number, date: o.date, total: o.total,
+      status: normalizeStatus(o.status), rawStatus: o.status, itemsCount: o.units,
+      channel: "still-frozen", storeName: "Still Frozen", storeIndex: 0, currency: "USD",
+      customerPaidShipping: null, customer: null, city: null, state: null, zip: null, items: [],
+    }));
+    const otherOrders = [...veeqo, ...frozen];
+    const all = [...amzCur, ...wmCur, ...otherOrders.filter(o => o.date >= from && o.date <= to)];
+    const prior = [...amzPrior, ...wmPrior, ...otherOrders.filter(o => o.date >= priorFrom && o.date <= priorTo)];
 
     const dailyRevenue = buildDailyRevenue(all, from, to);
     const byChannel = buildChannelBreakdown(all);
@@ -770,6 +693,7 @@ export async function GET(request: NextRequest) {
     }));
 
     return NextResponse.json({
+      partialHistory: scope.wantFrozen && priorFrom < stillFrozenCompleteFrom(now),
       period: {
         from: from.toISOString(),
         to: to.toISOString(),
@@ -792,10 +716,10 @@ export async function GET(request: NextRequest) {
       totalOrdersInWindow: all.length,
     });
   } catch (err) {
-    console.error("[sales-overview]", err);
+    console.error("[sales-overview] Source unavailable", err instanceof Error ? err.name : "Error");
     return NextResponse.json(
       {
-        error: err instanceof Error ? err.message : "Failed to load overview",
+        error: "Failed to load sales overview",
       },
       { status: 500 },
     );

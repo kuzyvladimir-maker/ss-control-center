@@ -23,10 +23,20 @@ export type ChannelBrand = {
 
 export const CHANNEL_BRANDS: Record<string, ChannelBrand> = {
   amazon: {
-    label: "amazon",
+    label: "Amazon",
     active: "border-[#ff9900] bg-[#ff9900]/10 text-[#232f3e]",
     inactive:
       "border-rule bg-surface text-ink-2 hover:border-[#ff9900]/60 hover:text-ink-1",
+  },
+  "still-frozen": {
+    label: "Still Frozen",
+    active: "border-[#176591] bg-[#eaf7ff] text-[#114869]",
+    inactive: "border-rule bg-surface text-[#176591] hover:border-[#176591]",
+  },
+  "nan-health": {
+    label: "NAN Health",
+    active: "border-[#327443] bg-[#eef8ef] text-[#255d34]",
+    inactive: "border-rule bg-surface text-[#327443] hover:border-[#327443]",
   },
   walmart: {
     label: "Walmart",
@@ -69,6 +79,8 @@ export const CHANNEL_BRANDS: Record<string, ChannelBrand> = {
  */
 export const CHANNEL_HEX: Record<string, string> = {
   amazon: "#ff9900",
+  "still-frozen": "#176591",
+  "nan-health": "#327443",
   walmart: "#0071dc",
   ebay: "#e53238",
   tiktok: "#fe2c55",
@@ -94,6 +106,17 @@ export function channelLabel(channel: string, override?: string): string {
   return channel.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+function hasBrandMark(channel: string) {
+  return channel === "amazon" || channel === "still-frozen" || channel === "nan-health";
+}
+
+/** Decorative next to a human-readable channel label. */
+export function ChannelMark({ channel, className }: { channel: string; className?: string }) {
+  return hasBrandMark(channel)
+    ? <img src={`/channels/${channel}.png`} width={18} height={18} alt="" className={cn("inline-block size-[18px] shrink-0 object-contain", className)} />
+    : <span aria-hidden="true" className={cn("inline-block size-2 shrink-0 rounded-full", className)} style={{ backgroundColor: channelHex(channel) }} />;
+}
+
 /**
  * Clickable channel chip — known marketplaces use their brand colours;
  * unknown channels render with neutral fallback styling but still slot
@@ -115,35 +138,6 @@ export function ChannelToggle({
   active: boolean;
   onClick: () => void;
 }) {
-  // Amazon gets a special-cased wordmark with the smile underline — too
-  // distinctive to fold into the generic chip shape.
-  if (channel === "amazon") {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        aria-pressed={active}
-        title="Show only Amazon orders"
-        className={cn(
-          "group relative rounded-md border px-3.5 pb-2 pt-1.5 text-[13px] font-semibold leading-none transition",
-          active
-            ? "border-[#ff9900] bg-[#ff9900]/10 text-[#232f3e] shadow-sm"
-            : "border-rule bg-surface text-ink-2 hover:border-[#ff9900]/60 hover:text-ink-1",
-        )}
-      >
-        <span className="lowercase tracking-tight">amazon</span>
-        <span
-          className={cn(
-            "absolute bottom-1 left-3.5 right-3.5 h-[3px] rounded-full transition",
-            active
-              ? "bg-[#ff9900]"
-              : "bg-[#ff9900]/40 group-hover:bg-[#ff9900]/70",
-          )}
-        />
-      </button>
-    );
-  }
-
   // Generic brand chip — known marketplaces use their colours; unknown
   // channels render with neutral fallback styling but still slot into
   // the same chip shape.
@@ -157,7 +151,7 @@ export function ChannelToggle({
   // generic kind label when supplied — e.g. "NAN health" instead of
   // "Shopify". Walmart keeps its wordmark + spark; we don't override
   // the prefix glyph for known brands.
-  const label = overrideLabel ?? brand.label;
+  const label = hasBrandMark(channel) ? brand.label : overrideLabel ?? brand.label;
   return (
     <button
       type="button"
@@ -169,7 +163,7 @@ export function ChannelToggle({
         active ? `${brand.active} shadow-sm` : brand.inactive,
       )}
     >
-      {brand.prefix}
+      {hasBrandMark(channel) ? <ChannelMark channel={channel} /> : brand.prefix}
       <span>{label}</span>
     </button>
   );

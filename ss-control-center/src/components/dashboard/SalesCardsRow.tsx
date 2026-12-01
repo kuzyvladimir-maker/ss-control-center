@@ -4,6 +4,7 @@ import { useDashboardRead } from "@/lib/dashboard/use-dashboard-read";
 import Link from "next/link";
 import { TrendingUp, TrendingDown, Minus } from "lucide-react";
 import { useStoreFilter } from "@/lib/store-filter/StoreFilterContext";
+import { ChannelMark, channelLabel } from "@/lib/channel-brands";
 import { cn } from "@/lib/utils";
 
 interface Comparison {
@@ -46,10 +47,11 @@ interface SalesResponse {
    *  money coming from today" question). null when that source had
    *  no orders in the lookback window. */
   breakdown?: {
+    "still-frozen"?: BreakdownPeriods | null;
     amazon: BreakdownPeriods | null;
     walmart: BreakdownPeriods | null;
   };
-  meta: { tz: string; asOf: string; storeIdsApplied: string[] };
+  meta: { tz: string; asOf: string; storeIdsApplied: string[]; partialLastMonth?: boolean };
 }
 
 /**
@@ -70,6 +72,7 @@ export function SalesCardsRow({
 }) {
   const {
     selectedStoreIds,
+    selectedStores,
     isLoading: storeLoading,
     toQueryString,
     allStores,
@@ -107,25 +110,43 @@ export function SalesCardsRow({
   // analytics page reads `?period=` to scope its tables and charts to
   // the same window the dashboard card summarised — letting the operator
   // drill from a headline number into the underlying orders.
-  const amzToday = data.breakdown?.amazon?.today ?? null;
-  const wmtToday = data.breakdown?.walmart?.today ?? null;
-  const amzYest = data.breakdown?.amazon?.yesterday ?? null;
-  const wmtYest = data.breakdown?.walmart?.yesterday ?? null;
-  const amzMtd = data.breakdown?.amazon?.mtd ?? null;
-  const wmtMtd = data.breakdown?.walmart?.mtd ?? null;
-  const amzLast = data.breakdown?.amazon?.lastMonth ?? null;
-  const wmtLast = data.breakdown?.walmart?.lastMonth ?? null;
-
+  const channels = [...new Set(selectedStores.map(s => s.channel === "Shopify" ? s.id : s.channel.toLowerCase()))];
+  const ownChannels = channels.filter(key => key !== "nan-health");
+  function detail(period: string, keys = ownChannels) {
+    const params = new URLSearchParams({ period, channels: keys.join(","), storeIds: selectedStoreIds.join(",") });
+    return `/analytics?${params}`;
+  }
   return (
     <>
+      <section aria-label="Sales channels">
+        <h2 className="mb-2 text-sm font-semibold text-ink">Sales channels</h2>
+        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+          {channels.map(key => {
+            const period = data.breakdown?.[key as keyof NonNullable<SalesResponse["breakdown"]>]?.lastMonth;
+            const fulfilment = key === "nan-health";
+            return (
+              <Link key={key} href={detail("lastMonth", [key])}
+                className="flex min-w-0 items-center gap-3 rounded-lg border border-rule bg-surface px-4 py-3 hover:border-silver-line">
+                <ChannelMark channel={key} />
+                <span className="min-w-0">
+                  <span className="block font-semibold text-ink">{channelLabel(key)}</span>
+                  <span className="block text-xs text-ink-3">{fulfilment ? "Client fulfilment · view orders" :
+                    `${formatMoney(period?.value ?? 0)} · ${period?.count ?? 0} orders · last month${key === "still-frozen" && data.meta.partialLastMonth ? " (partial)" : ""}`}</span>
+                </span>
+              </Link>
+            );
+          })}
+        </div>
+      </section>
+      {ownChannels.length > 0 && <>
+      <p className="text-xs text-ink-3">Gross order totals in USD, including shipping, before refunds. Cancelled orders excluded. Dates in New York time.</p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <SalesCard
           title="Sales today"
-          href="/analytics?period=today"
+          href={detail("today")}
           value={data.today.value}
           count={data.today.count}
-          amazon={amzToday}
-          walmart={wmtToday}
+          breakdown={data.breakdown} period="today"
           comparison={data.today.comparison}
           comparisonLabel="vs yesterday same time"
           sparkline={sparks?.daily14}
@@ -133,40 +154,37 @@ export function SalesCardsRow({
         />
         <SalesCard
           title="Sales yesterday"
-          href="/analytics?period=yesterday"
+          href={detail("yesterday")}
           value={data.yesterday.value}
           count={data.yesterday.count}
-          amazon={amzYest}
-          walmart={wmtYest}
+          breakdown={data.breakdown} period="yesterday"
           comparison={data.yesterday.comparison}
           comparisonLabel="vs last week"
         />
         <SalesCard
           title="Month to date"
-          href="/analytics?period=mtd"
+          href={detail("mtd")}
           value={data.mtd.value}
           count={data.mtd.count}
-          amazon={amzMtd}
-          walmart={wmtMtd}
-          comparison={data.mtd.comparison}
+          breakdown={data.breakdown} period="mtd"
+          comparison={data.meta.partialLastMonth ? null : data.mtd.comparison}
           comparisonLabel="vs last mo. same period"
           sparkline={sparks?.mtd}
           sparklineTitle="Running total this month"
         />
         <SalesCard
-          title="Last month"
-          href="/analytics?period=lastMonth"
+          title={data.meta.partialLastMonth ? "Last month (partial)" : "Last month"}
+          href={detail("lastMonth")}
           value={data.lastMonth.value}
           count={data.lastMonth.count}
-          amazon={amzLast}
-          walmart={wmtLast}
+          breakdown={data.breakdown} period="lastMonth"
           comparison={null}
         />
         <SalesCard
           title="Forecast"
-          href="/analytics?period=forecast"
+          href={detail("forecast")}
           value={data.forecast.value}
-          comparison={data.forecast.comparison}
+          comparison={data.meta.partialLastMonth ? null : data.forecast.comparison}
           comparisonLabel="vs last month"
           forecastReason={data.forecast.meta?.reason}
           isForecast
@@ -175,6 +193,7 @@ export function SalesCardsRow({
           sparkBars
         />
       </div>
+      </>}
       {(error || now - Date.parse(data.meta.asOf) > 60_000) && (
         <p className="mt-1 text-[11px] text-ink-3">{error ? "Sales update unavailable · as of" : "Sales as of"} {new Date(data.meta.asOf).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/New_York" })} ET</p>
       )}
@@ -186,8 +205,8 @@ function SalesCard({
   title,
   value,
   count,
-  amazon,
-  walmart,
+  breakdown,
+  period,
   comparison,
   comparisonLabel,
   forecastReason,
@@ -205,10 +224,8 @@ function SalesCard({
   value: number | null;
   /** Total non-cancelled order count for this period (combined channels). */
   count?: number;
-  /** Per-channel breakdown of value+count for this period. null when that
-   *  channel had no orders in the lookback window. */
-  amazon?: { value: number; count?: number } | null;
-  walmart?: { value: number; count?: number } | null;
+  breakdown?: SalesResponse["breakdown"];
+  period?: "today" | "yesterday" | "mtd" | "lastMonth";
   comparison: Comparison | null;
   comparisonLabel?: string;
   forecastReason?: string;
@@ -256,26 +273,16 @@ function SalesCard({
           </div>
         )}
       </div>
-      {/* Per-channel split — only show when we actually have a breakdown
-          (single-channel selections skip this so the card stays tidy). */}
-      {(amazon || walmart) && (
-        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] tabular text-ink-3">
-          {amazon && (amazon.value > 0 || (amazon.count ?? 0) > 0) && (
-            <span title="Amazon orders">
-              <span className="text-[#ff9900]">●</span> {formatMoney(amazon.value)}
-              {typeof amazon.count === "number" && amazon.count > 0 && (
-                <span className="ml-1 text-ink-4">({amazon.count})</span>
-              )}
-            </span>
-          )}
-          {walmart && (walmart.value > 0 || (walmart.count ?? 0) > 0) && (
-            <span title="Walmart orders">
-              <span className="text-[#0071dc]">●</span> {formatMoney(walmart.value)}
-              {typeof walmart.count === "number" && walmart.count > 0 && (
-                <span className="ml-1 text-ink-4">({walmart.count})</span>
-              )}
-            </span>
-          )}
+      {period && breakdown && (
+        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] tabular text-ink-3">
+          {Object.entries(breakdown).map(([key, periods]) => {
+            const metric = periods?.[period];
+            return metric && (metric.count ?? 0) > 0 && (
+              <span key={key} title={channelLabel(key)} className="inline-flex items-center gap-1">
+                <ChannelMark channel={key} /> {formatMoney(metric.value)} ({metric.count})
+              </span>
+            );
+          })}
         </div>
       )}
       {comparison && percent !== null && (

@@ -10,7 +10,9 @@ import {
   useState,
 } from "react";
 
-export type StoreChannel = "Amazon" | "Walmart";
+import { shopifyStores } from "./shopify";
+
+export type StoreChannel = "Amazon" | "Walmart" | "Shopify";
 
 export interface StoreEntry {
   id: string;
@@ -55,7 +57,7 @@ export function StoreFilterProvider({ children }: { children: ReactNode }) {
       .then((r) => (r.ok ? r.json() : Promise.reject(`HTTP ${r.status}`)))
       .then((data) => {
         if (cancelled) return;
-        const stores: StoreEntry[] = data.stores || [];
+        const stores: StoreEntry[] = [...(data.stores || []), ...shopifyStores];
         setAllStores(stores);
         setSelectedStoreIds(stores.map((s) => s.id));
         setIsLoading(false);

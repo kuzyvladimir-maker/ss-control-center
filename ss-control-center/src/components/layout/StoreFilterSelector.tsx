@@ -11,6 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { useStoreFilter } from "@/lib/store-filter/StoreFilterContext";
+import { ChannelMark } from "@/lib/channel-brands";
 import { cn } from "@/lib/utils";
 
 /**
@@ -34,9 +35,6 @@ export function StoreFilterSelector() {
   } = useStoreFilter();
 
   const [open, setOpen] = useState(false);
-
-  const amazonStores = allStores.filter((s) => s.channel === "Amazon");
-  const walmartStores = allStores.filter((s) => s.channel === "Walmart");
 
   // Trigger label varies with selection size so the sidebar pill always
   // shows the most informative summary at a glance.
@@ -119,34 +117,20 @@ export function StoreFilterSelector() {
 
         <ScrollArea className="max-h-[320px]">
           <div className="py-1.5">
-            {amazonStores.length > 0 && (
-              <>
-                <SectionLabel>Amazon</SectionLabel>
-                {amazonStores.map((store) => (
-                  <StoreRow
-                    key={store.id}
-                    name={store.name}
-                    checked={selectedStoreIds.includes(store.id)}
-                    onToggle={() => toggleStore(store.id)}
-                  />
-                ))}
-              </>
-            )}
-            {walmartStores.length > 0 && (
-              <>
-                <SectionLabel className={amazonStores.length > 0 ? "mt-1.5" : ""}>
-                  Walmart
-                </SectionLabel>
-                {walmartStores.map((store) => (
-                  <StoreRow
-                    key={store.id}
-                    name={store.name}
-                    checked={selectedStoreIds.includes(store.id)}
-                    onToggle={() => toggleStore(store.id)}
-                  />
-                ))}
-              </>
-            )}
+            {(["Amazon", "Walmart", "Shopify"] as const).map(channel => {
+              const stores = allStores.filter(store => store.channel === channel);
+              return stores.length > 0 && (
+                <div key={channel}>
+                  <SectionLabel>{channel}</SectionLabel>
+                  {stores.map(store => (
+                    <StoreRow key={store.id} name={store.name}
+                      channel={channel === "Shopify" ? store.id : channel.toLowerCase()}
+                      checked={selectedStoreIds.includes(store.id)}
+                      onToggle={() => toggleStore(store.id)} />
+                  ))}
+                </div>
+              );
+            })}
             {allStores.length === 0 && !isLoading && (
               <div className="px-3 py-2 text-[12px] text-ink-3">
                 No stores configured.
@@ -179,18 +163,18 @@ function SectionLabel({
 }
 
 function StoreRow({
+  channel,
   name,
   checked,
   onToggle,
 }: {
   name: string;
+  channel: string;
   checked: boolean;
   onToggle: () => void;
 }) {
   return (
-    <button
-      type="button"
-      onClick={onToggle}
+    <label
       className={cn(
         "flex w-full items-center gap-2.5 px-3 py-1.5 text-left",
         "text-[12.5px] text-ink",
@@ -198,7 +182,8 @@ function StoreRow({
       )}
     >
       <Checkbox checked={checked} onCheckedChange={onToggle} />
+      <ChannelMark channel={channel} />
       <span className="truncate flex-1">{name}</span>
-    </button>
+    </label>
   );
 }

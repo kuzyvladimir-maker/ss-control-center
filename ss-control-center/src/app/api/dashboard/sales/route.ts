@@ -1,3 +1,5 @@
+import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
+import { includesStillFrozen, shopifyStores } from "@/lib/store-filter/shopify";
 import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 import { NextResponse } from "next/server";
 import { prismaReports as prisma } from "@/lib/prisma";
@@ -85,7 +87,7 @@ async function build(rawStoreIds: string | null) {
     }
 
     const stores = storeIds
-      ? await prisma.store.findMany({ where: { id: { in: storeIds } } })
+      ? await prisma.store.findMany({ where: { active: true, id: { in: storeIds } } })
       : await prisma.store.findMany({ where: { active: true } });
 
     const amazonStoreIndexes = stores
@@ -129,8 +131,9 @@ async function build(rawStoreIds: string | null) {
 
     // Single sweep covers the widest needed window (start of last month).
     const earliestDate = lastMonthStart;
+    const partialLastMonth = includesStillFrozen(storeIds) && lastMonthStart < stillFrozenCompleteFrom(realNow);
 
-    const [amazonOrders, walmartOrders] = await Promise.all([
+    const [amazonOrders, walmartOrders, stillFrozenOrders] = await Promise.all([
       amazonStoreIndexes.length > 0
         ? prisma.amazonOrder.findMany({
             where: {
@@ -150,6 +153,7 @@ async function build(rawStoreIds: string | null) {
             select: { orderDate: true, orderTotal: true },
           })
         : Promise.resolve([]),
+      includesStillFrozen(storeIds) ? readStillFrozenSales(earliestDate, realNow) : Promise.resolve([]),
     ]);
 
     const amzSeed: PeriodSeed[] = amazonOrders.map((o) => ({
@@ -160,7 +164,8 @@ async function build(rawStoreIds: string | null) {
       date: o.orderDate,
       total: o.orderTotal || 0,
     }));
-    const allSeed = [...amzSeed, ...wmtSeed];
+    const sfSeed = stillFrozenOrders.filter(order => !/^cancell?ed$/i.test(order.status));
+    const allSeed = [...amzSeed, ...wmtSeed, ...sfSeed];
 
     const windows = {
       todayStart,
@@ -189,12 +194,14 @@ async function build(rawStoreIds: string | null) {
       ...periods,
       breakdown: {
         amazon: amazonBreakdown,
+        "still-frozen": includesStillFrozen(storeIds) ? buildPeriods(sfSeed, windows) : null,
         walmart: walmartBreakdown,
       },
       meta: {
+        partialLastMonth,
         tz: TZ,
         asOf: new Date().toISOString(),
-        storeIdsApplied: stores.map((s) => s.id),
+        storeIdsApplied: [...stores.map(s => s.id), ...shopifyStores.filter(s => storeIds === null || storeIds.includes(s.id)).map(s => s.id)],
       },
     });
   } catch (err) {
@@ -353,7 +360,7 @@ function emptyResponse(storeIdsApplied: string[]) {
         reason: "No stores selected",
       },
     },
-    breakdown: { amazon: null, walmart: null },
+    breakdown: { amazon: null, walmart: null, "still-frozen": null },
     meta: {
       tz: TZ,
       asOf: new Date().toISOString(),

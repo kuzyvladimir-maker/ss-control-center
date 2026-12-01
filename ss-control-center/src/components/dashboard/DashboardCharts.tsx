@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 export interface ChartsData {
   today: string;
   nowHour: number;
+  completeSince?: string | null;
   daily: Array<{ date: string; sales: number; orders: number }>;
   hourly: {
     today: Array<{ orders: number; sales: number }>;
@@ -129,11 +130,11 @@ export function SalesByDayChart({ data, error }: { data: ChartsData | null; erro
   const series = useMemo(() => {
     if (!data) return null;
     const d = data.daily;
-    const cur = d.slice(-range);
+    const cur = d.slice(-range).filter(r => !data.completeSince || r.date >= data.completeSince);
     const prev = d.slice(-range * 2, -range);
     return {
       cur,
-      prev: prev.length === cur.length ? prev : null,
+      prev: prev.length === range && cur.length === range && (!data.completeSince || prev[0].date >= data.completeSince) ? prev : null,
       curTotal: cur.reduce((n, r) => n + r.sales, 0),
       prevTotal: prev.reduce((n, r) => n + r.sales, 0),
       curOrders: cur.reduce((n, r) => n + r.orders, 0),
@@ -180,12 +181,12 @@ export function SalesByDayChart({ data, error }: { data: ChartsData | null; erro
       </Panel>
     );
   }
-  if (data.feed.orderRows === 0) {
+  if (data.feed.orderRows === 0 || series.cur.length === 0) {
     return (
       <Panel>
         {header}
         <PanelBody>
-          <EmptyState reason="No orders in the database for the selected stores in the last 6 months — check the Amazon orders sync." />
+          <EmptyState reason="No sales orders in the available history for the selected stores." />
         </PanelBody>
       </Panel>
     );
@@ -201,17 +202,18 @@ export function SalesByDayChart({ data, error }: { data: ChartsData | null; erro
   const xc = (i: number) => pad.l + slot * i + slot / 2;
   const prevPath = prev?.map((r, i) => `${i ? "L" : "M"}${xc(i)},${y(r.sales)}`).join(" ");
   const labelEvery = Math.ceil(cur.length / Math.max(1, Math.floor(innerW / 64)));
-  const delta = series.prevTotal > 0 ? ((series.curTotal - series.prevTotal) / series.prevTotal) * 100 : null;
+  const delta = prev && series.prevTotal > 0 ? ((series.curTotal - series.prevTotal) / series.prevTotal) * 100 : null;
 
   return (
     <Panel>
       {header}
       <PanelBody>
+        {data.completeSince && series.prev === null && <p className="mb-2 text-[11px] text-ink-3">Complete daily totals including Still Frozen begin {data.completeSince} (ET).</p>}
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
           <div className="flex items-baseline gap-2">
             <span className="text-[20px] font-semibold leading-none tabular text-ink">{money(series.curTotal)}</span>
             <span className="text-[11.5px] tabular text-ink-3">
-              {series.curOrders} orders · last {range} days
+              {series.curOrders} orders · last {cur.length} days
               {delta !== null && (
                 <>
                   {" · "}
@@ -427,7 +429,7 @@ export function salesSparks(data: ChartsData | null) {
   // Monthly totals for the last 5 full months, oldest first.
   const byMonth = new Map<string, number>();
   for (const r of d) byMonth.set(r.date.slice(0, 7), (byMonth.get(r.date.slice(0, 7)) ?? 0) + r.sales);
-  const months = [...byMonth.entries()].filter(([m]) => m < month).slice(-5).map(([, v]) => v);
+  const months = [...byMonth.entries()].filter(([m]) => m < month && (!data.completeSince || m + "-01" >= data.completeSince)).slice(-5).map(([, v]) => v);
   return {
     // Last 14 full days (yesterday back) — today is partial.
     daily14: d.slice(-15, -1).map((r) => r.sales),

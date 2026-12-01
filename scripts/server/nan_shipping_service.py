@@ -888,13 +888,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
             return
 
-        if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order"):
+        if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order",
+                    "/still-frozen-sales", "/nan-shipping/still-frozen-sales"):
             # NAN session and rate-ingest credentials do not authorize reading gift notes.
             auth = self.headers.get("Authorization", "")
             keys = load_env_file(API_KEYS_ENV_PATH)
             if not any(value and hmac.compare_digest(auth.encode(), ("Bearer " + value).encode())
                        for value in (keys.get("JACKIE_API_TOKEN_SSCC"), keys.get("JACKIE_API_TOKEN"))):
                 self.send_json(403, {"error": "Command Center authorization required"})
+                return
+            if path.endswith("/still-frozen-sales"):
+                from still_frozen_sales import instant, read_sales
+                try:
+                    start = instant(body.get("from") if isinstance(body, dict) else None)
+                    end = instant(body.get("to") if isinstance(body, dict) else None)
+                    if end < start:
+                        raise ValueError("Invalid interval")
+                except (ValueError, OverflowError):
+                    self.send_json(400, {"error": "Invalid sales date range"})
+                    return
+                try:
+                    orders = read_sales(start, end, load_env_file(f"{WS}/.secrets/shopify_stillfrozen.env"))
+                except Exception:
+                    self.send_json(502, {"error": "Still Frozen sales unavailable"})
+                else:
+                    self.send_json(200, {"orders": orders})
                 return
             number = body.get("orderNumber") if isinstance(body, dict) else None
             if not isinstance(number, str) or not re.fullmatch(r"#\d{1,20}", number):

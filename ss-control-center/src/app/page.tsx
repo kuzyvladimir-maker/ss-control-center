@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useStoreFilter } from "@/lib/store-filter/StoreFilterContext";
 import { useDashboardRead, useDashboardReader } from "@/lib/dashboard/use-dashboard-read";
+import { ChannelMark } from "@/lib/channel-brands";
 import { selectFulfilment, type FulfilmentOverview } from "@/lib/dashboard/fulfilment";
 import { SalesCardsRow } from "@/components/dashboard/SalesCardsRow";
 import {
@@ -378,10 +379,10 @@ export default function DashboardPage() {
       <SalesCardsRow now={now.getTime()} refreshKey={salesRefresh} sparks={salesSparks(charts)} />
 
       {/* Charts — real store data from /api/dashboard/charts. */}
-      <div className="grid gap-4 lg:grid-cols-[3fr_2fr]">
+      {(filterLoading || selectedStoreIds.some(id => id !== "nan-health")) && <div className="grid gap-4 lg:grid-cols-[3fr_2fr]">
         <SalesByDayChart data={charts} error={chartsError} />
         <OrdersByHourChart data={charts} error={chartsError} />
-      </div>
+      </div>}
 
       {/* Operations KPI row — one tile per module, every tile clickable
           → opens the corresponding section so the operator can drill in
@@ -631,14 +632,9 @@ export default function DashboardPage() {
                           </td>
                           <td className="px-4 py-2.5">
                             <div className="flex items-center gap-2">
-                              <StoreAvatar
-                                store={storeKeyFor({
-                                  marketplace: o.marketplace,
-                                  storeIndex: o.storeIndex,
-                                  storeName: o.storeName,
-                                })}
-                                size="sm"
-                              />
+                              {["still-frozen", "nan-health"].includes(o.storeId) || o.marketplace === "Amazon"
+                            ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId} />
+                            : <StoreAvatar store={storeKeyFor(o)} size="sm" />}
                               <div className="leading-tight">
                                 <div className="text-ink">{o.storeName ?? "—"}</div>
                                 <div className="text-[10px] font-mono uppercase tracking-wider text-ink-3">
@@ -693,14 +689,9 @@ export default function DashboardPage() {
 
                       {/* SUB: store with avatar */}
                       <div className="flex items-center gap-2 mb-1.5">
-                        <StoreAvatar
-                          store={storeKeyFor({
-                            marketplace: o.marketplace,
-                            storeIndex: o.storeIndex,
-                            storeName: o.storeName,
-                          })}
-                          size="sm"
-                        />
+                        {["still-frozen", "nan-health"].includes(o.storeId) || o.marketplace === "Amazon"
+                            ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId} />
+                            : <StoreAvatar store={storeKeyFor(o)} size="sm" />}
                         <div className="min-w-0 flex-1 leading-tight">
                           <div className="text-[12px] text-ink truncate">
                             {o.storeName ?? "—"}

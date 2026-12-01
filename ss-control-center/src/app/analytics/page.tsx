@@ -1,16 +1,16 @@
 "use client";
+/* eslint-disable react-hooks/set-state-in-effect -- loaders reset state on filter change and hydrate once from the deep link */
 
 /**
- * Sales Overview — unified analytics across Amazon + Walmart with custom
+ * Sales Overview — unified channel analytics with custom
  * date range, period-over-period comparison, channel/store breakdowns,
- * top SKUs, and the full orders list under the chart. Reads our local
- * cache (AmazonOrder / WalmartOrder), no Veeqo live calls.
+ * top SKUs, and a browsable list of orders for the selected stores.
  *
  * Cost of goods (COGS) / net profit is out of scope for v1 — we don't
  * have a SKU→cost source wired up yet. Slated for Phase 2.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Loader2,
   RefreshCw,
@@ -19,15 +19,14 @@ import {
   TrendingUp,
   TrendingDown,
   Package,
-  ShoppingCart,
-  DollarSign,
   AlertCircle,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { ChannelToggle, channelHex, channelLabel } from "@/lib/channel-brands";
+import { useStoreFilter } from "@/lib/store-filter/StoreFilterContext";
+import { ChannelMark, ChannelToggle, channelHex, channelLabel } from "@/lib/channel-brands";
 
 // ─────────────────────────────────────────────────────────────────────
 // Types — mirror /api/sales-overview response
@@ -52,6 +51,7 @@ interface SummaryBlock {
 }
 
 interface PeriodTile {
+  partialHistory?: boolean;
   label: string;
   summary: {
     revenue: number;
@@ -86,6 +86,7 @@ interface PeriodsResponse {
 }
 
 interface OverviewResponse {
+  partialHistory?: boolean;
   period: { from: string; to: string; days: number; label: string };
   comparison: { from: string; to: string; days: number; label: string };
   summary: SummaryBlock & { prior: SummaryBlock };
@@ -101,7 +102,7 @@ interface OverviewResponse {
   byStatus: Array<{ status: string; count: number }>;
   topSkus: Array<{ sku: string; productName: string | null; qty: number }>;
   orders: Array<{
-    source: "amazon" | "walmart" | "veeqo";
+    source: "amazon" | "walmart" | "veeqo" | "shopify";
     id: string;
     number: string;
     date: string;
@@ -132,13 +133,6 @@ interface OverviewResponse {
 // ─────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────
-const fmtMoney = (n: number) =>
-  n.toLocaleString("en-US", {
-    style: "currency",
-    currency: "USD",
-    maximumFractionDigits: 0,
-  });
-
 const fmtMoneyExact = (n: number) =>
   n.toLocaleString("en-US", { style: "currency", currency: "USD" });
 
@@ -149,6 +143,7 @@ const fmtDateShort = (iso: string) => {
 
 const fmtDateTime = (iso: string) =>
   new Date(iso).toLocaleString("en-US", {
+    timeZone: "America/New_York",
     month: "short",
     day: "numeric",
     hour: "numeric",
@@ -203,12 +198,26 @@ export default function SalesOverviewPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
+  const [orderChannel, setOrderChannel] = useState<string>("all");
   const [preset, setPreset] = useState<Preset | "custom">("last30");
+  const { selectedStoreIds, allStores, setSelected, isAllSelected, isLoading: storesLoading, error: storesError } = useStoreFilter();
+  const [ready, setReady] = useState(false);
+  const initialized = useRef(false);
+  const storeQuery = isAllSelected ? null : [...selectedStoreIds].sort().join(",");
   // Deep link from the Dashboard sales cards: /analytics?period=today etc.
   // Read once on mount (useSearchParams would force a Suspense boundary).
   // "forecast" has no own preset — month-to-date is the data behind it.
   useEffect(() => {
-    const p = new URLSearchParams(window.location.search).get("period");
+    if (storesLoading || initialized.current) return;
+    initialized.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const p = params.get("period");
+    const channels = (params.get("channels") ?? "").split(",").map(c => c.trim().toLowerCase()).filter(Boolean);
+    if (channels.length && !channels.includes("all")) setSelectedChannels(channels.includes("nan-health") ? ["nan-health"] : channels);
+    const linkedIds = params.get("storeIds")?.split(",");
+    if (linkedIds) setSelected(allStores.filter(s => linkedIds.includes(s.id)).map(s => s.id));
+    setReady(true);
     const map: Record<string, Preset> = {
       today: "today",
       yesterday: "yesterday",
@@ -220,13 +229,12 @@ export default function SalesOverviewPage() {
       last90: "last90",
     };
     if (p && map[p]) setPreset(map[p]);
-  }, []);
+  }, [allStores, storesLoading, setSelected]);
   const [customFrom, setCustomFrom] = useState<string>(addDays(todayET(), -29));
   const [customTo, setCustomTo] = useState<string>(todayET());
   // Channel filter — MULTI-select. Empty array = "All channels". Otherwise
   // a list of Veeqo type_codes (amazon / walmart / ebay / direct / etc.).
   // Clicking a chip toggles it; the "All" chip clears the selection.
-  const [selectedChannels, setSelectedChannels] = useState<string[]>([]);
   // Stable, growing list of every channel ever seen in the data — so a
   // channel's chip doesn't vanish once it's filtered out of the response.
   const [knownChannels, setKnownChannels] = useState<string[]>([]);
@@ -235,9 +243,12 @@ export default function SalesOverviewPage() {
   const channelsParam = selectedChannels.length > 0 ? channelsKey : "all";
 
   const toggleChannel = useCallback((c: string) => {
-    setSelectedChannels((prev) =>
-      prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c],
-    );
+    setOrderChannel("all");
+    setSelectedChannels(prev => {
+      if (prev.includes(c)) return prev.filter(x => x !== c);
+      if (c === "nan-health") return [c];
+      return [...prev.filter(x => x !== "nan-health"), c];
+    });
   }, []);
 
   // Orders-list local controls (sort + filter + search). The list is
@@ -246,7 +257,6 @@ export default function SalesOverviewPage() {
   const [orderSort, setOrderSort] = useState<"date" | "total">("date");
   const [orderSortDir, setOrderSortDir] = useState<"asc" | "desc">("desc");
   const [orderStatus, setOrderStatus] = useState<string>("all");
-  const [orderChannel, setOrderChannel] = useState<string>("all");
   const [orderSearch, setOrderSearch] = useState<string>("");
   const [ordersPage, setOrdersPage] = useState<number>(1);
   const ORDERS_PER_PAGE = 50;
@@ -258,54 +268,54 @@ export default function SalesOverviewPage() {
   const [periods, setPeriods] = useState<PeriodsResponse | null>(null);
   const [periodsLoading, setPeriodsLoading] = useState(true);
 
-  const fetchPeriods = useCallback(async () => {
-    setPeriodsLoading(true);
-    try {
-      const sp = new URLSearchParams();
-      if (channelsParam !== "all") sp.set("channels", channelsParam);
-      const res = await fetch(`/api/sales-overview/periods?${sp.toString()}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as PeriodsResponse;
-      setPeriods(json);
-    } catch {
-      /* tile row is best-effort; the rest of the page still works */
-    } finally {
-      setPeriodsLoading(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [channelsKey]);
+  const [refresh, setRefresh] = useState(0);
+  const [periodsError, setPeriodsError] = useState(false);
+  const filters = new URLSearchParams();
+  if (storeQuery !== null) filters.set("storeIds", storeQuery);
+  if (channelsParam !== "all") filters.set("channels", channelsParam);
+  const query = filters.toString();
+  const canRead = ready && !storesError && selectedStoreIds.length > 0;
 
   useEffect(() => {
-    void fetchPeriods();
-  }, [fetchPeriods]);
+    const controller = new AbortController();
+    setPeriods(null);
+    setPeriodsError(false);
+    setPeriodsLoading(canRead);
+    if (!canRead) return;
+    fetch(`/api/sales-overview/periods?${query}`, { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error("Period totals unavailable");
+        const result = await response.json();
+        if (!controller.signal.aborted) setPeriods(result);
+      })
+      .catch(() => { if (!controller.signal.aborted) setPeriodsError(true); })
+      .finally(() => { if (!controller.signal.aborted) setPeriodsLoading(false); });
+    return () => controller.abort();
+  }, [query, canRead, refresh]);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    setData(null);
     setError(null);
-    try {
-      const sp = new URLSearchParams();
-      if (preset === "custom") {
-        sp.set("from", customFrom);
-        sp.set("to", customTo);
-      } else {
-        sp.set("preset", preset);
-      }
-      if (channelsParam !== "all") sp.set("channels", channelsParam);
-      const res = await fetch(`/api/sales-overview?${sp.toString()}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as OverviewResponse;
-      setData(json);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load");
-    } finally {
-      setLoading(false);
+    setLoading(canRead);
+    if (!canRead) return;
+    const params = new URLSearchParams(query);
+    if (preset === "custom") {
+      params.set("from", customFrom);
+      params.set("to", customTo);
+    } else {
+      params.set("preset", preset);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preset, customFrom, customTo, channelsKey]);
-
-  useEffect(() => {
-    void fetchData();
-  }, [fetchData]);
+    fetch(`/api/sales-overview?${params}`, { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error("Order details unavailable");
+        const result = await response.json();
+        if (!controller.signal.aborted) setData(result);
+      })
+      .catch(e => { if (!controller.signal.aborted) setError(e.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [query, preset, customFrom, customTo, canRead, refresh]);
 
   // Grow the stable channel-chip list (union, never shrink) so a channel's
   // filter chip stays put even after it's been filtered out of the data.
@@ -396,14 +406,16 @@ export default function SalesOverviewPage() {
         <div>
           <h1 className="text-lg font-semibold text-ink">Sales Overview</h1>
           <p className="text-[11px] text-ink-3">
-            Amazon + Walmart from our DB (matches the dashboard); other channels
-            live from Veeqo. NAN health (client fulfilment) is excluded.
+            {selectedChannels.includes("nan-health") || (!selectedChannels.length && storeQuery === "nan-health")
+              ? "NAN Health client order totals. We fulfill these orders for the client."
+              : "Company sales exclude NAN Health client orders."}
+            {" "}Gross order totals include shipping and tax and exclude cancellations. Dates are Eastern.
           </p>
         </div>
         <Button
           variant="outline"
           size="sm"
-          onClick={fetchData}
+          onClick={() => setRefresh(n => n + 1)}
           disabled={loading}
         >
           {loading ? (
@@ -444,7 +456,7 @@ export default function SalesOverviewPage() {
                 they've been seen in the data (knownChannels grows, never
                 shrinks, so chips stay put while filtering). */}
             {Array.from(
-              new Set(["amazon", "walmart", ...knownChannels]),
+              new Set(["amazon", "walmart", "still-frozen", "nan-health", ...knownChannels]),
             ).map((c) => (
               <ChannelToggle
                 key={c}
@@ -492,6 +504,12 @@ export default function SalesOverviewPage() {
         </CardContent>
       </Card>
 
+      {(storesError || (ready && !selectedStoreIds.length) || periodsError || data?.partialHistory) && (
+        <p role="status" className="text-xs text-ink-3">
+          {storesError ? "Store list unavailable." : ready && !selectedStoreIds.length ? "Select a store to see its sales." :
+            periodsError ? "Period totals unavailable. Refresh to retry." : "Older Still Frozen orders may be missing from this period or its comparison. Shopify provides the most recent 60 days."}
+        </p>
+      )}
       {error && (
         <Card className="border-danger">
           <CardContent className="flex items-center gap-2 py-3 text-[12.5px] text-danger">
@@ -604,10 +622,7 @@ export default function SalesOverviewPage() {
                     <div key={c.channel}>
                       <div className="mb-0.5 flex items-baseline justify-between gap-2 text-[12px]">
                         <span className="flex items-center gap-1.5 font-medium text-ink">
-                          <span
-                            className="inline-block h-2 w-2 rounded-full"
-                            style={{ background: channelHex(c.channel) }}
-                          />
+                          <ChannelMark channel={c.channel} />
                           {channelLabel(c.channel)}
                         </span>
                         <span className="tabular text-ink-3">
@@ -678,7 +693,7 @@ export default function SalesOverviewPage() {
                   </thead>
                   <tbody>
                     {data.byStore.map((s) => (
-                      <tr key={`${s.channel}-${s.storeIndex}`} className="border-t border-rule/60">
+                      <tr key={`${s.channel}-${s.storeIndex}-${s.storeName}`} className="border-t border-rule/60">
                         <td className="py-1.5 pr-2">
                           <span className="text-ink">{s.storeName}</span>
                           <span className="ml-1.5 text-[10.5px] text-ink-3">
@@ -867,7 +882,7 @@ export default function SalesOverviewPage() {
                           color: channelHex(o.channel),
                         }}
                       >
-                        {channelLabel(o.channel)}
+                        <ChannelMark channel={o.channel} /> {channelLabel(o.channel)}
                       </span>
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-ink-2">{o.storeName}</td>
@@ -1027,7 +1042,7 @@ export default function SalesOverviewPage() {
               No orders in this window
             </p>
             <p className="mt-1 text-xs text-ink-3">
-              Try a wider date range or check that the orders-amazon / orders-walmart crons are running.
+              Try a wider date range or select another channel.
             </p>
           </CardContent>
         </Card>
@@ -1090,6 +1105,7 @@ function PeriodTileCard({
         )}
       >
         {tile?.label ?? "—"}
+        {tile?.partialHistory && <span className="block text-[10px] font-normal">Partial Shopify history in period or comparison</span>}
         {tile?.isForecast && (
           <span className="ml-1 rounded bg-surface px-1 py-px text-[9px] font-medium uppercase tracking-wider text-ink-3">
             forecast

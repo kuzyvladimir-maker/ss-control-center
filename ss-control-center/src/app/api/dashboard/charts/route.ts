@@ -1,3 +1,5 @@
+import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
+import { includesStillFrozen } from "@/lib/store-filter/shopify";
 import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 /**
  * GET /api/dashboard/charts?storeIds=…
@@ -54,7 +56,7 @@ async function build(rawStoreIds: string | null) {
   try {
     const storeIds = rawStoreIds !== null ? rawStoreIds.split(",").map((s) => s.trim()).filter(Boolean) : null;
     const stores = storeIds
-      ? await prisma.store.findMany({ where: { id: { in: storeIds } } })
+      ? await prisma.store.findMany({ where: { active: true, id: { in: storeIds } } })
       : await prisma.store.findMany({ where: { active: true } });
     const amazonIdx = stores
       .filter((s) => s.channel === "Amazon" && s.storeIndex != null)
@@ -76,7 +78,7 @@ async function build(rawStoreIds: string | null) {
     const since = new Date(Date.parse(`${firstDay}T00:00:00Z`) - DAY_MS);
     const firstWeek = addDays(mondayOf(today), -7 * 11);
 
-    const [amazon, walmart, frozen, adjustments] = await Promise.all([
+    const [amazon, walmart, frozen, adjustments, stillFrozen] = await Promise.all([
       amazonIdx.length
         ? prisma.amazonOrder.findMany({
             where: {
@@ -93,25 +95,27 @@ async function build(rawStoreIds: string | null) {
             select: { orderDate: true, orderTotal: true },
           })
         : Promise.resolve([]),
-      prisma.frozenRiskAlert.findMany({
+      amazonIdx.length ? prisma.frozenRiskAlert.findMany({
         where: {
           shipDate: { gte: firstWeek, lte: today },
           ...(amazonIdx.length ? { OR: [{ storeIndex: { in: amazonIdx } }, { storeIndex: null }] } : {}),
         },
         select: { shipDate: true, riskLevel: true },
-      }),
+      }) : Promise.resolve([]),
       prisma.shippingAdjustment.findMany({
         where: {
           channel: "Amazon",
-          storeId: { in: BOARD_STORE_IDS },
+          storeId: { in: BOARD_STORE_IDS.filter(id => amazonIdx.some(index => id === `store${index}`)) },
           adjustmentAmount: { lt: 0 },
           adjustmentDate: { gte: firstWeek },
         },
         select: { adjustmentDate: true, adjustmentAmount: true },
       }),
+      includesStillFrozen(storeIds) ? readStillFrozenSales(since, now) : Promise.resolve([]),
     ]);
 
     const orders = [
+      ...stillFrozen.filter(order => !/^cancell?ed$/i.test(order.status)).map(o => ({ at: o.date, total: o.total })),
       ...amazon.map((o) => ({ at: o.purchaseDate, total: o.orderTotal || 0 })),
       ...walmart.map((o) => ({ at: o.orderDate, total: o.orderTotal || 0 })),
     ];
@@ -163,6 +167,8 @@ async function build(rawStoreIds: string | null) {
 
     return NextResponse.json({
       today,
+      // Exclude the boundary day when only a part of it is guaranteed.
+      completeSince: includesStillFrozen(storeIds) ? addDays(ymdET(stillFrozenCompleteFrom(now)), 1) : null,
       nowHour: hourET(now),
       daily: [...daily.entries()].map(([date, v]) => ({
         date,

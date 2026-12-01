@@ -1,3 +1,5 @@
+import { salesChannelKey } from "../sales/channel-identity";
+import { shopifyStores } from "../store-filter/shopify";
 import { utcToPacificYMD } from "../shipping/dates";
 import { buildVeeqoItemTitle } from "../veeqo/item-title";
 import { ownShipBy } from "../shipping/own-deadline";
@@ -11,7 +13,8 @@ type Store = { id: string; name: string; storeIndex: number | null };
 export type OverviewOrder = {
   id: string | number;
   number?: string | number;
-  channel?: { name?: string; type_code?: string };
+  channel_id?: number | string;
+  channel?: { id?: number | string; name?: string; type_code?: string };
   channel_name?: string;
   dispatch_date?: string | null;
   due_date?: string | null;
@@ -47,21 +50,23 @@ export function fulfilmentOverview(
   const rows: FulfilmentRow[] = [];
   for (const order of orders) {
     const id = String(order.number ?? order.id);
-    if (shipped.has(id)) continue;
+    const kind = salesChannelKey(order.channel, order.channel_id);
+    if (shipped.has(id) && kind !== "still-frozen" && kind !== "nan-health") continue;
     const channel = order.channel?.name ?? order.channel_name ?? "";
-    const store = channelToStore(channel);
+    const shop = shopifyStores.find(s => s.id === kind);
+    const store = shop ?? (order.channel?.type_code?.toLowerCase() === "shopify" ? null : channelToStore(channel));
     const storeId = store?.id ?? "unknown";
     counts[storeId] = (counts[storeId] ?? 0) + 1;
     const item = order.line_items?.[0]?.sellable;
     const tags = item?.tags ?? [];
-    const kind = order.channel?.type_code?.toLowerCase();
+
 
     const rawDeadline = order.dispatch_date ?? order.due_date;
     const shipBy = rawDeadline && Number.isFinite(Date.parse(rawDeadline)) ? utcToPacificYMD(rawDeadline) : ownShipBy(order.created_at);
     rows.push({
       id, veeqoId: String(order.id), storeId, storeIndex: store?.storeIndex ?? null,
       storeName: store?.name ?? (channel || "Unknown"),
-      marketplace: kind ? marketplaces[kind] ?? kind : /walmart/i.test(channel) ? "Walmart" : /amazon/i.test(channel) ? "Amazon" : channel || "Unknown",
+      marketplace: shop ? "Shopify" : kind && kind !== "other" ? marketplaces[kind] ?? kind : /walmart/i.test(channel) ? "Walmart" : /amazon/i.test(channel) ? "Amazon" : channel || "Unknown",
       productName: buildVeeqoItemTitle(item) || undefined,
       productType: tags.some(t => /frozen/i.test(t.name ?? "")) ? "Frozen" : tags.some(t => /dry/i.test(t.name ?? "")) ? "Dry" : null,
       shipBy,
