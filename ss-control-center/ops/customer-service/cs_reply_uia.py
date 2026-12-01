@@ -140,6 +140,7 @@ class Desktop:
         self.tab_closed = False
         self.cleanup_errors = []
         self.session_name = None
+        self.zoom_steps = 0
 
     def lease_cmd(self, action, *args):
         return worker.run(['python3', worker.SCRIPTS / 'ss_screen_lease.py',
@@ -262,9 +263,13 @@ class Desktop:
         time.sleep(0.5)
 
     def zoom_out(self):
+        if self.zoom_steps >= worker.UIA_ZOOM_OUT_MAX:
+            return False
         self.hands('key', 'ctrl+minus')
+        self.zoom_steps += 1
         worker.ZOOM_CHANGED = True
         time.sleep(1)
+        return True
 
     def scroll_item(self, mode, snap, name):
         scope = {key: snap[key] for key in ('buyer', 'order', 'tabKey', 'documentKey')}
@@ -394,7 +399,8 @@ class Reply:
                 self.desktop.click(row)
                 return
             if step < worker.UIA_ZOOM_OUT_MAX:
-                self.desktop.zoom_out()
+                if not self.desktop.zoom_out():
+                    break
                 inbox = self.desktop.read('reply-inbox')
         raise Refused('buyer_row_not_visible')
 
@@ -419,7 +425,8 @@ class Reply:
                 worker.verify_uia_inbox(inbox)
                 active = [row['buyer'] for row in inbox['rows'] if row['active']]
                 require(active == [self.buyer], 'thread_identity_mismatch')
-                self.desktop.zoom_out()
+                if not self.desktop.zoom_out():
+                    raise
 
     def fit_control(self, mode, snap, name):
         def visible():
@@ -437,7 +444,10 @@ class Reply:
         original = snap['reply'][name]
         trace = self.result.setdefault('fit', {}).setdefault(name, [])
         method = 'ScrollItemPattern' if self.desktop.scroll_item(mode, snap, name) else 'ScrollItemPattern unavailable'
-        for step in range(5):
+        # A fixed overlay can still cover Send after the conversation pane has
+        # finished scrolling. Reflow our tab and hit-test the same button again.
+        attempts = 5 + (worker.UIA_ZOOM_OUT_MAX if name == 'send' else 0)
+        for step in range(attempts):
             snap = self.scoped(mode, foreground=True)
             after = snap['reply'][name]
             trace.append(dict(method=method, before=original['rect'], after=after['rect'] if after else None))
@@ -445,12 +455,16 @@ class Reply:
             control = visible()
             if control is not None:
                 return snap, control
+            original = after
             if step < 4:
                 coordinates = snap['reply']['wheelPoint']
                 require(coordinates is not None, 'thread_pane_not_hit_tested')
-                original = after
                 self.desktop.wheel((coordinates['x'], coordinates['y']))
                 method = 'mouse wheel'
+            elif step + 1 < attempts:
+                if not self.desktop.zoom_out():
+                    break
+                method = 'zoom out'
         raise Refused(name + '_center_not_hit_tested')
 
     def clear_draft(self):

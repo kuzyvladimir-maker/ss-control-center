@@ -20,6 +20,8 @@ VPS = 'salutem-vps'
 DEFAULT_STATE = sender.STATE
 DEFAULT_WAKE_MARKER = Path('/run/sscc-customer-hub-send.pending')
 WAKE_MARKER = DEFAULT_WAKE_MARKER
+SCREEN_WAIT_NAME = 'sscc-customer-hub-screen-wait.pending'
+MAIL_CHECK_NAME = 'sscc-customer-hub-mail-check.pending'
 LIST_PAGE_LIMIT = 20
 # Safe backoff after consecutive NEVER-TYPED (`NOT_ATTEMPTED`) attempts so a
 # broken earlier task cannot monopolize the sender or starve later replies.
@@ -216,6 +218,21 @@ def screen_free():
     return held is None and worker.transport_owner() is None
 
 
+def wake_after_screen_release():
+    wake = wake_marker_path()
+    waiting = wake.with_name(SCREEN_WAIT_NAME)
+    # Multiple observers may see the release. Move the one pending request to
+    # the normal systemd wake without creating work on unrelated releases.
+    try:
+        if not waiting.is_file() or not screen_free():
+            return False
+        waiting.replace(wake)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A failed screen check leaves the signal available for the next pass.
+        return False
+    return True
+
+
 def run(mode, task_id=None, *, required_mode=None):
     tasks = list_tasks(executor_mode=mode)
     sender.require(required_mode is None or required_mode == mode, 'mode_switch_mismatch')
@@ -277,9 +294,11 @@ def run_live_task(task):
         if in_retry_delay(task, state=state):
             return 'task_retry_delayed'
         sender.require(sender.mode_switch() == 'live', 'mode_changed')
-        # The half-hourly screen check shares this screen; wait for the next run instead of
-        # claiming a task that would only come back as "not attempted".
+        # Record the wait without claiming. Recheck after writing so that a
+        # release racing the write cannot strand the reply until a timer tick.
         if not screen_free():
+            if rearm_wake_marker(wake_marker_path().with_name(SCREEN_WAIT_NAME)):
+                wake_after_screen_release()
             return 'screen_busy'
         prior_count = (state.get('notAttemptedCount', 0)
                        if state.get('notAttemptedApprovedAt') == task.get('approvedAt')
@@ -318,9 +337,10 @@ MAIL_LOCK = '/tmp/cs-mail-inbox.lock'  # the same lock the every-minute mail cro
 
 
 def confirm_by_mail(wait=45):
-    """After a Send click: give Amazon's confirmation email time to arrive, then run the
-    mail check now, so the hub closes the case in about a minute instead of waiting for
-    the ten-minute schedule. Read-only towards Amazon; best effort, never an error."""
+    """Check Amazon's receipt separately so the sender can take its next reply."""
+    if rearm_wake_marker(wake_marker_path().with_name(MAIL_CHECK_NAME)):
+        return
+    # If the signal could not be recorded, run the same read-only check here.
     try:
         time.sleep(wait)
         subprocess.run(['/usr/bin/flock', '-w', '90', MAIL_LOCK, sys.executable, str(worker.SCRIPTS / MAIL_CHECK)],

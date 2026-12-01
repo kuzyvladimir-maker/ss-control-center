@@ -20,6 +20,21 @@ def fake(task):
 
 
 class DispatchPromptTest(unittest.TestCase):
+    def test_release_wakes_waiting_customer_even_with_no_general_tasks(self):
+        import cs_reply_uia_runner as runner
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            queue_dir = base / 'tasks'
+            queue_dir.mkdir()
+            marker = base / 'sender.pending'
+            marker.with_name(runner.SCREEN_WAIT_NAME).touch()
+            with patch.object(dq, 'QUEUE_DIR', queue_dir), patch.object(dq, 'PENDING', base / 'dispatcher.pending'), \
+                    patch.object(dq, 'DISPATCH_LOCK', str(base / 'lock')), patch.object(dq, 'dispatch_one'), \
+                    patch.object(runner, 'WAKE_MARKER', marker), patch.object(runner, 'screen_free', return_value=True):
+                dq.main()
+            self.assertTrue(marker.exists())
+            self.assertFalse(marker.with_name(runner.SCREEN_WAIT_NAME).exists())
+
     def test_release_while_dispatch_is_selecting_runs_next_file_in_same_wake(self):
         with tempfile.TemporaryDirectory() as d:
             e = Env(d)

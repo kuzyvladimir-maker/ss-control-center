@@ -80,6 +80,9 @@ def main():
         for _ in range(4):
             pending.unlink(missing_ok=True)
             before = queue_revision(tasks, owner)
+            if tasks == QUEUE_DIR:
+                from cs_reply_uia_runner import wake_after_screen_release
+                wake_after_screen_release()
             dispatch_one()
             if not pending.exists() and queue_revision(tasks, owner) == before:
                 break

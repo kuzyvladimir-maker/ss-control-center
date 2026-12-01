@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Amazon mail when an approved reply has been sent
+
+[Path]
+PathExists=/run/sscc-customer-hub-mail-check.pending
+Unit=cs-reply-mail-confirm.service
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=paths.target

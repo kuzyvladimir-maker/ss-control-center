@@ -171,6 +171,7 @@ class RunnerSchedulingTest(unittest.TestCase):
              patch.object(runner, 'screen_free', return_value=False):
             self.assertEqual(runner.run('live'), 'screen_busy')
         self.assertFalse(self.marker.exists())
+        self.assertTrue(self.marker.with_name(runner.SCREEN_WAIT_NAME).exists())
 
         # 2. Manual runner already holding runner.lock: second main() prints sender_busy, exits 0,
         #    does not call hub, and does NOT rearm marker (relies on 1-minute timer fallback).
@@ -184,6 +185,33 @@ class RunnerSchedulingTest(unittest.TestCase):
                 self.assertEqual(runner.main(), 0)
             self.assertEqual(out.getvalue().strip(), 'sender_busy')
             self.assertFalse(self.marker.exists(), 'sender_busy must not rearm PathExists marker into a loop')
+
+    def test_release_during_wait_registration_rearms_exactly_once(self):
+        task = make_task('waiting-for-screen')
+        with patch.object(runner, 'hub', return_value=[task]) as hub, \
+             patch.object(runner, 'screen_free', side_effect=[False, True]):
+            self.assertEqual(runner.run('live'), 'screen_busy')
+            hub.assert_called_once()
+        self.assertTrue(self.marker.is_file())
+        self.assertFalse(self.marker.with_name(runner.SCREEN_WAIT_NAME).exists())
+        self.marker.unlink()
+        with patch.object(runner, 'screen_free', side_effect=AssertionError('no outstanding wait')):
+            self.assertFalse(runner.wake_after_screen_release())
+        self.assertFalse(self.marker.exists())
+
+    def test_receipt_check_has_its_own_signal_and_does_not_delay_next_send(self):
+        with patch.object(runner.time, 'sleep', side_effect=AssertionError('unexpected wait')):
+            runner.confirm_by_mail()
+        self.assertTrue(self.marker.with_name(runner.MAIL_CHECK_NAME).exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_unavailable_screen_status_keeps_wait_registered(self):
+        waiting = self.marker.with_name(runner.SCREEN_WAIT_NAME)
+        waiting.touch()
+        with patch.object(runner, 'screen_free', side_effect=OSError('screen status unavailable')):
+            self.assertFalse(runner.wake_after_screen_release())
+        self.assertTrue(waiting.exists())
+        self.assertFalse(self.marker.exists())
 
 
 if __name__ == '__main__':

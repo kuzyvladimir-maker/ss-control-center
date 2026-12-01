@@ -1,0 +1,15 @@
+[Unit]
+Description=Collect Amazon's confirmation without occupying the reply sender
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+SetLoginEnvironment=yes
+WorkingDirectory=/root/.openclaw/workspace/scripts
+ExecStartPre=/bin/rm -f /run/sscc-customer-hub-mail-check.pending
+ExecStartPre=/bin/sleep 45
+ExecStart=/usr/bin/flock -w 90 /tmp/cs-mail-inbox.lock /usr/bin/python3 /root/.openclaw/workspace/scripts/cs_mail_publish.py
+TimeoutStartSec=7min
+UMask=0077

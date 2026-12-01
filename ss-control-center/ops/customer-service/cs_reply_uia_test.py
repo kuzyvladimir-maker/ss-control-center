@@ -50,6 +50,7 @@ class FakeDesktop:
         self.focus = False
         self.processing = False
         self.send_enabled = True
+        self.send_covered = False
         self.sent = None
         self.document = '0,4'
         self.corrupt_paste = False
@@ -95,6 +96,8 @@ class FakeDesktop:
                          scope={'type': 'Group', 'class': 'case-panel case-message-panel', 'historyClass': 'case-messages',
                                 'composerClass': 'case-message-view-composer', 'editorClass': 'editor',
                                 'sendWrapperClass': 'send-message-button', 'dismissWrapperClass': ''})
+            if self.send_covered:
+                reply['send']['rect'] = dict(RECT, centerHitsRow=False)
         else:
             reply['write'] = element('Write Message')
             if self.write_offscreen:
@@ -123,6 +126,7 @@ class FakeDesktop:
     def zoom_out(self):
         self.events.append('zoom_out')
         self.write_offscreen = False
+        return True
 
     def scroll_item(self, mode, snap, name):
         self.events.append('scroll-item:' + name)
@@ -492,6 +496,39 @@ class ReplyTest(unittest.TestCase):
         self.assert_stopped('control_missing_or_disabled', 'FAILED')
         self.permit.assert_not_called()
 
+    def test_send_under_overlay_requires_a_fresh_hit_test_after_zoom(self):
+        self.desktop.send_covered = True
+        self.desktop.sent = SELLER
+        zoom = self.desktop.zoom_out
+
+        def reveal():
+            self.desktop.send_covered = False
+            return zoom()
+
+        with patch.object(self.desktop, 'zoom_out', side_effect=reveal):
+            result = self.execute()
+        self.assertEqual(result['outcome'], 'DONE')
+        self.assertEqual(result['result']['fit']['send'][-1]['method'], 'zoom out')
+        self.assertTrue(result['result']['fit']['send'][-1]['after']['centerHitsRow'])
+        self.assertEqual(self.desktop.events.count('Send'), 1)
+
+    def test_send_still_covered_or_text_changed_after_zoom_never_gets_a_permit(self):
+        for changed, reason in [(False, 'send_center_not_hit_tested'), (True, 'pre_send_hash_mismatch')]:
+            with self.subTest(changed=changed):
+                self.desktop = FakeDesktop()
+                self.desktop.send_covered = True
+
+                def zoom():
+                    if changed:
+                        self.desktop.send_covered = False
+                        self.desktop.value = 'different draft'
+                    return True
+
+                with patch.object(self.desktop, 'zoom_out', side_effect=zoom):
+                    self.assert_stopped(reason, 'FAILED')
+                self.assertNotIn('Send', self.desktop.events)
+                self.permit.assert_not_called()
+
     def test_hit_test_failure_never_clicks_row_or_field(self):
         with patch.dict(RECT, centerHitsRow=False):
             with patch.object(sender.worker, 'UIA_ZOOM_OUT_MAX', 0):
@@ -578,7 +615,8 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(mail.call_count, expected, outcome)
 
     def test_mail_check_takes_the_cron_lock_and_never_raises(self):
-        with patch.object(runner.time, 'sleep') as sleep, patch.object(runner.subprocess, 'run', side_effect=OSError('x')) as proc:
+        with patch.object(runner, 'rearm_wake_marker', return_value=False), \
+             patch.object(runner.time, 'sleep') as sleep, patch.object(runner.subprocess, 'run', side_effect=OSError('x')) as proc:
             runner.confirm_by_mail()
         sleep.assert_called_once_with(45)
         command = proc.call_args.args[0]
