@@ -42,3 +42,9 @@ updated: 2026-12-01
 - **Correction (2026-12-01 10:55 ET):** Still Frozen is on the Shopify **Basic** plan (Admin API `shop.plan.displayName`), so the $200 included Shopify insurance does NOT apply. Veeqo and Shopify Shipping then give the same base carrier coverage; the earlier recommendation "buy via Shopify" was withdrawn.
 - Owner's words (2026-12-01, given before the correction): «Мы делаем тогда синхронизацию и интеграцию нашего Шупифай в наш командный центр». Shown the corrected fact and asked to confirm: keep Veeqo (live today) vs build Shopify-admin buying like NAN (browser automation, needs a Still Frozen admin session, no extra insurance on Basic).
 - #1005 Veeqo import: Jackie asked (group ss-control-center, 2026-12-01 10:54 ET) to find the cause and re-import via Veeqo's own import — never create it manually (duplicate risk).
+
+## Cancelled orders share no base with sales (2026-12-01, commit 1bf76e70f)
+- Sales Overview counted cancelled orders in Orders / Units / Avg order (not in revenue); the Dashboard excludes them. CMO found Still Frozen Last month 3/3, $76.30 vs Dashboard 2 orders.
+- Now both `summarize` functions (`/api/sales-overview`, `/periods`) and the channel/store/daily counters use non-cancelled orders only; cancelled orders stay in the orders list and in `cancelled`.
+- Live check: Still Frozen Nov = $228.91 · 2 orders · 2 units · AOV $114.46 · 1 cancelled (#1003), equal to Dashboard.
+- Known remaining difference (owner decision, not changed): Sales Overview also includes Veeqo-only channels (eBay, Amazon FBA, Direct) that the Dashboard does not show — Nov all channels $53,526.76/611 vs $53,386.23/605.
