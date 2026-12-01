@@ -29,6 +29,7 @@
  * unambiguous and is gentle on subscription rate limits. Image gen is operator
  * driven (low volume), so a queue is fine.
  */
+const crypto = require("crypto");
 const http = require("http");
 const { execFileSync, spawn } = require("child_process");
 const fs = require("fs");
@@ -852,6 +853,45 @@ async function handleAnalyzeClaude(body) {
   };
 }
 
+const CUSTOMER_HUB_SEND_WAKE_PATH = "/customer-hub-send-wake";
+const CUSTOMER_HUB_SEND_WAKE_MARKER = "/run/sscc-customer-hub-send.pending";
+const CUSTOMER_HUB_SEND_WAKE_MAX_BYTES = 256;
+
+function resolveCustomerHubSendWakeMarker() {
+  if (process.env.NODE_ENV === "test" && process.env.SSCC_TEST_WAKE_MARKER_PATH) {
+    const candidate = path.resolve(process.env.SSCC_TEST_WAKE_MARKER_PATH);
+    const tmpBases = [path.resolve(os.tmpdir())];
+    try {
+      tmpBases.push(fs.realpathSync(os.tmpdir()));
+    } catch {
+      /* ignore */
+    }
+    if (
+      path.basename(candidate) === "sscc-customer-hub-send.pending"
+      && tmpBases.some((base) => candidate.startsWith(base + path.sep))
+    ) {
+      return candidate;
+    }
+  }
+  return CUSTOMER_HUB_SEND_WAKE_MARKER;
+}
+
+async function writeCustomerHubSendWakeMarker() {
+  const markerPath = resolveCustomerHubSendWakeMarker();
+  const dir = path.dirname(markerPath);
+  const tmpPath = path.join(
+    dir,
+    `.sscc-customer-hub-send.pending.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    await fsp.writeFile(tmpPath, "1\n", { mode: 0o600 });
+    await fsp.rename(tmpPath, markerPath);
+  } catch (error) {
+    try { await fsp.unlink(tmpPath); } catch {}
+    throw error;
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
 
@@ -870,6 +910,73 @@ const server = http.createServer((req, res) => {
       return;
     }
     void respondHealth(res, healthAuthorization);
+    return;
+  }
+
+  if (url.pathname === CUSTOMER_HUB_SEND_WAKE_PATH) {
+    if (req.method !== "POST") {
+      res.writeHead(405, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "method not allowed" }));
+      return;
+    }
+    const expectedAuth = Buffer.from(`Bearer ${TOKEN}`, "utf8");
+    const actualAuth = Buffer.from(String(req.headers["authorization"] || ""), "utf8");
+    if (
+      actualAuth.length !== expectedAuth.length
+      || !crypto.timingSafeEqual(actualAuth, expectedAuth)
+    ) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (url.search) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "wake accepts no query parameters" }));
+      return;
+    }
+    let wakeData = "";
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      if (tooLarge) return;
+      wakeData += chunk.toString("utf8");
+      if (Buffer.byteLength(wakeData, "utf8") > CUSTOMER_HUB_SEND_WAKE_MAX_BYTES) {
+        tooLarge = true;
+      }
+    });
+    req.on("end", () => {
+      if (tooLarge) {
+        res.writeHead(413, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "wake payload too large" }));
+        return;
+      }
+      let parsed;
+      try {
+        parsed = wakeData.trim() ? JSON.parse(wakeData) : {};
+      } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "bad json" }));
+        return;
+      }
+      if (
+        !parsed
+        || typeof parsed !== "object"
+        || Array.isArray(parsed)
+        || Object.keys(parsed).length > 0
+      ) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "wake accepts no parameters" }));
+        return;
+      }
+      writeCustomerHubSendWakeMarker()
+        .then(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, woken: true }));
+        })
+        .catch(() => {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "wake_failed" }));
+        });
+    });
     return;
   }
 

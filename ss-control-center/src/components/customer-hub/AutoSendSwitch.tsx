@@ -15,8 +15,6 @@ export interface AutoSendState {
   enabled: boolean;
   /** The sender on the VPS side checked in recently and is set to really send. */
   executorLive: boolean;
-  /** Outside the sender's working hours (8 AM–10 PM Eastern): approved replies wait for the morning. */
-  nightPause?: boolean;
   executorSeenAt: string | null;
   executorMode: string | null;
   changedAt: string | null;
@@ -80,8 +78,7 @@ export function useAutoSend(initial?: AutoSendState | null) {
 export function autoSendLine(state: AutoSendState | null): string {
   if (!state) return "";
   if (!state.enabled) return "Off — nothing is sent from here; you paste approved replies into Seller Central.";
-  if (state.nightPause) return "On — the sender works 8 AM to 10 PM Eastern; replies approved now go out after 8 AM.";
-  if (state.executorLive) return "On — the VPS agent sends replies you approve with “Approve and send”.";
+  if (state.executorLive) return "Available 24/7. Choose “Approve and send” to queue a reply.";
   return "On, but the sender on the VPS is not on duty yet — replies approved for sending wait in the queue.";
 }
 
@@ -101,8 +98,7 @@ export default function AutoSendSwitch({
 }) {
   if (!state) return null;
   const on = state.enabled;
-  const night = on && Boolean(state.nightPause);
-  const waiting = on && !night && !state.executorLive;
+  const waiting = on && !state.executorLive;
   return (
     <div className="flex min-w-0 items-center gap-2.5">
       <button
@@ -124,7 +120,7 @@ export default function AutoSendSwitch({
         <div className="whitespace-nowrap text-[13px] font-semibold text-ink">
           Auto-send <span className={cn("font-medium", on ? (waiting ? "text-warn-strong" : "text-green") : "text-ink-3")}>{on ? "on" : "off"}</span>
         </div>
-        {!compact && <div className={cn("mt-0.5 whitespace-nowrap text-[12px]", waiting ? "text-warn-strong" : "text-ink-3")}>{on ? (night ? "Night pause · sends from 8 AM ET" : waiting ? "Sender not on duty yet" : "VPS agent on duty") : "You send replies yourself"}</div>}
+        {!compact && <div className={cn("mt-0.5 whitespace-nowrap text-[12px]", waiting ? "text-warn-strong" : "text-ink-3")}>{on ? (waiting ? "Sender not on duty yet" : "VPS agent on duty") : "You send replies yourself"}</div>}
       </div>
     </div>
   );

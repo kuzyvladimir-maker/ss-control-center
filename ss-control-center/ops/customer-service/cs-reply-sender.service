@@ -4,9 +4,13 @@
 [Unit]
 Description=Send owner-approved Seller Central replies (one per run, Salutem VPS)
 After=network-online.target tailscaled.service
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 WorkingDirectory=/root/.openclaw/workspace/scripts
+# Clear the wake marker at start so any wake arriving while a send is in flight
+# recreates the marker and survives to trigger the next run once this one exits.
+ExecStartPre=-/bin/rm -f /run/sscc-customer-hub-send.pending
 ExecStart=/usr/bin/python3 /root/.openclaw/workspace/scripts/cs_reply_uia_runner.py
 # One reply takes 3-6 minutes; a stop signal makes the sender clean up and report.
 TimeoutStartSec=15min

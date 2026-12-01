@@ -1,0 +1,14 @@
+# Wakes cs-reply-sender.service immediately when an owner-confirmed automatic
+# reply writes /run/sscc-customer-hub-send.pending (or when the runner re-arms
+# the marker to drain coalesced tasks). ExecStartPre on cs-reply-sender.service
+# removes the marker at start so a wake arriving during a busy send survives.
+[Unit]
+Description=Wake Seller Central reply sender on approved Customer Hub send
+
+[Path]
+PathExists=/run/sscc-customer-hub-send.pending
+Unit=cs-reply-sender.service
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=paths.target

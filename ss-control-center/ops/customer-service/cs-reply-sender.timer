@@ -1,12 +1,11 @@
-# Every 3 minutes inside the live hours, keeping clear of the read-only screen check
-# that owns the same screen at :00 and :30 (cs-screen-worker.timer). A run that is still
-# going when the next tick comes is not started twice.
 [Unit]
-Description=Send approved Seller Central replies every 3 minutes (08:00-22:00 ET)
+Description=Check for approved Seller Central replies every minute
+
 [Timer]
-OnCalendar=*-*-* 08..21:05,08,11,14,17,20,23,35,38,41,44,47,50,53:00 America/New_York
-Persistent=false
+OnCalendar=*-*-* *:*:00
 AccuracySec=1s
+Persistent=false
 Unit=cs-reply-sender.service
+
 [Install]
 WantedBy=timers.target

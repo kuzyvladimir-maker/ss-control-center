@@ -15,6 +15,7 @@ import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth-server";
 import { autoSendState, setSendTransport } from "@/lib/customer-hub/send-verification";
 import { ownerSession } from "@/lib/customer-hub/owner-session";
+import { wakeSenderIfQueuedAutoSend } from "@/lib/customer-hub/send-wake";
 
 const noStore = { headers: { "Cache-Control": "no-store" } };
 
@@ -31,5 +32,6 @@ export async function POST(request: NextRequest) {
   const body = (await request.json().catch(() => ({}))) as { enabled?: unknown };
   if (typeof body.enabled !== "boolean") return NextResponse.json({ error: "enabled must be true or false" }, { status: 400 });
   await setSendTransport(prisma, body.enabled, `hub:${owner.user.username}`);
+  if (body.enabled) await wakeSenderIfQueuedAutoSend(prisma);
   return NextResponse.json({ ...(await autoSendState(prisma)), canChange: true }, noStore);
 }

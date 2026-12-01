@@ -21,7 +21,6 @@ import {
   claimTokenOf,
   noteExecutorSeen,
   readPermit,
-  sendNightPause,
   setSendTransport,
   verifySentEvidence,
 } from "../send-verification";
@@ -78,7 +77,7 @@ function fakeDb(task: Row | null, settings: Record<string, string> = {}, opts: {
       },
     },
     csCard: { findFirst: async () => card, update: async () => ({}) },
-    buyerMessage: { findUnique: async () => message, updateMany: async () => ({ count: 1 }), update: async () => ({}), upsert: async () => ({}) },
+    buyerMessage: { findUnique: async () => message, findMany: async () => [message], updateMany: async () => ({ count: 1 }), update: async () => ({}), upsert: async () => ({}) },
     $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
   };
   return { db: db as unknown as typeof prisma, settings };
@@ -124,21 +123,15 @@ test("the switch: on only with the sender's exact name; every change is logged w
   assert.equal(JSON.parse(settings[SEND_TRANSPORT_LOG_KEY]).length, 2);
 });
 
-test("the sender works 8 AM to 10 PM Eastern; outside it the screen says night pause, never on duty", async () => {
-  // Eastern standard time in late November: UTC−5.
-  assert.equal(sendNightPause(new Date("2026-11-30T12:59:00Z")), true, "7:59 AM");
-  assert.equal(sendNightPause(new Date("2026-11-30T13:00:00Z")), false, "8:00 AM");
-  assert.equal(sendNightPause(new Date("2026-11-30T02:59:00Z")), false, "9:59 PM");
-  assert.equal(sendNightPause(new Date("2026-11-30T03:00:00Z")), true, "10:00 PM");
-  // Daylight time in July: UTC−4.
-  assert.equal(sendNightPause(new Date("2026-07-10T12:00:00Z")), false, "8:00 AM EDT");
-  const late = new Date("2026-11-30T03:05:00Z");
-  const { db } = fakeDb(null, { ...ON });
-  // Its last check-in was five minutes before the working day ended.
-  await noteExecutorSeen(db, "live", new Date("2026-11-30T02:55:00Z"));
-  const state = await autoSendState(db, late);
-  assert.equal(state.nightPause, true);
-  assert.equal(state.executorLive, false, "a recent check-in does not make a night sender on duty");
+test("the sender is available overnight in both Eastern standard and daylight time", async () => {
+  for (const at of ["2026-11-30T03:05:00Z", "2026-07-10T07:30:00Z"]) {
+    const now = new Date(at);
+    const { db } = fakeDb(null, { ...ON });
+    await noteExecutorSeen(db, "live", new Date(now.getTime() - 60_000));
+    const state = await autoSendState(db, now);
+    assert.equal(state.nightPause, false);
+    assert.equal(state.executorLive, true);
+  }
 });
 
 test("the sender is shown on duty only when it checked in recently and is set to really send", async () => {

@@ -81,24 +81,12 @@ export async function noteExecutorSeen(db: SettingWriter, mode: string, now = ne
   await put(db, SEND_EXECUTOR_SEEN_KEY, JSON.stringify({ at: now.toISOString(), mode } satisfies ExecutorSeen));
 }
 
-/**
- * The sender's working hours, Eastern Time: it runs from 08:00 and stops at 22:00
- * (the VPS side enforces the same rule — cs_uia_reader.require_live_hours). A reply
- * approved at night goes out in the morning; the screen says so instead of "not on duty".
- */
-export const SEND_LIVE_HOURS_ET: readonly [number, number] = [8, 22];
-const ET_HOUR = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", hourCycle: "h23" });
-export function sendNightPause(now = new Date()): boolean {
-  const hour = Number(ET_HOUR.format(now));
-  return hour < SEND_LIVE_HOURS_ET[0] || hour >= SEND_LIVE_HOURS_ET[1];
-}
-
 export interface AutoSendState {
   /** The owner's switch. */
   enabled: boolean;
   /** The sender on the VPS side checked in recently and is set to really send. */
   executorLive: boolean;
-  /** Outside the sender's working hours (08:00–22:00 Eastern): approved replies wait for the morning. */
+  /** Kept for older Hub clients. The sender runs around the clock. */
   nightPause: boolean;
   executorSeenAt: string | null;
   executorMode: string | null;
@@ -115,11 +103,10 @@ export async function autoSendState(db: SettingReader, now = new Date()): Promis
   const seen = parse<ExecutorSeen | null>(seenRow?.value, null);
   const last = parse<{ at: string; by: string }[]>(logRow?.value, [])[0] ?? null;
   const age = seen ? now.getTime() - Date.parse(seen.at) : Infinity;
-  const nightPause = sendNightPause(now);
   return {
     enabled,
-    executorLive: Boolean(!nightPause && seen && seen.mode === "live" && age >= 0 && age < SEND_EXECUTOR_LIVE_MIN * 60_000),
-    nightPause,
+    executorLive: Boolean(seen && seen.mode === "live" && age >= 0 && age < SEND_EXECUTOR_LIVE_MIN * 60_000),
+    nightPause: false,
     executorSeenAt: seen?.at ?? null,
     executorMode: seen?.mode ?? null,
     changedAt: last?.at ?? null,

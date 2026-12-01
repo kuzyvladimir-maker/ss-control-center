@@ -131,9 +131,10 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
     const head = "Approved — NOT sent yet";
     if (send.approvalExpired) return { tone: "wait", head: "Approval expired — approve again", title: "This approval is older than 24 hours", detail: "Nothing is sent on an approval that old. Read the reply once more and approve it again, or send it yourself." };
     if (!auto?.enabled) return { tone: "wait", head, title: "Approved, NOT sent — auto-send is off", detail: "Nothing has gone to the buyer. Turn auto-send on and the VPS agent sends it, or take it back and send it yourself." };
-    if (auto.nightPause) return { tone: "wait", head, title: "Approved, NOT sent yet — it goes out after 8:00 AM Eastern", detail: "The sender works 8 AM to 10 PM Eastern. Nothing has gone to the buyer; to send it now, take it back and send it yourself." };
+    if (send.error === "UIA refused: reply_field") return { tone: "bad", head, title: "Waiting for the Seller Central reply field", detail: "The sender could not identify where to type. Your approved reply is queued for another attempt." };
+    if (send.error === "UIA refused: message_text") return { tone: "wait", head, title: "Checking the conversation again", detail: "The sender could not verify the buyer’s message in Seller Central. Your approved reply is still queued." };
     if (!auto.executorLive) return { tone: "wait", head, title: "Approved, NOT sent yet — the sender is not on duty", detail: "Nothing has gone to the buyer. The reply goes out as soon as the sender on the VPS is running; to send it yourself, take it back first." };
-    return { tone: "wait", head, title: "Approved, NOT sent yet — the VPS agent takes it within a few minutes", detail: "It types the reply in Seller Central, presses Send once, and this line changes to “Sent”." };
+    return { tone: "wait", head, title: "Queued for sending", detail: "The sender picks the reply with the earliest deadline as soon as the screen is free. You can follow its progress here." };
   }
   // Send was pressed and the thread left Amazon's "Response needed" list: answered. The
   // exact text is confirmed by Amazon's own email, which closes the case.
@@ -151,6 +152,8 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
       title: "Auto-send: result unknown",
       detail: `The agent could not confirm what happened in the thread${send.error ? ` (${send.error})` : ""}. Check the thread in Seller Central first — the reply may already be there, or a draft may be left in the reply field. Do not send it again if it is there.`,
     };
+  if (send.status === "BLOCKED" && send.nothingSent && ["UIA refused: message_text", "UIA refused: reply_field"].includes(send.error ?? ""))
+    return { tone: "bad", head: "Needs your attention", title: "The sender stopped before typing", detail: "Seller Central’s conversation or reply field could not be verified. Choose “Try auto-send again” to send your saved reply." };
   if (send.status === "FAILED" || send.status === "BLOCKED")
     return { tone: "bad", head: "Approved — auto-send failed", title: "Auto-send did not go through — nothing was sent", detail: send.error ? `Reason: ${send.error}` : "Try again, or send it yourself." };
   return { tone: "plain", head: "Approved", title: "Approved", detail: "" };

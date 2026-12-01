@@ -208,20 +208,69 @@ export function nothingSent(t: { status: string; resultJson: string | null }): b
   return NOTHING_SENT_PHASES.includes(r.phase || "") && !r.sendClickedAt && !r.permitIssued && !r.permit;
 }
 
-export async function listTasks(storeIndex: number, kind?: string, db = prisma) {
+const LIST_TASKS_LIMIT = 20;
+const REPLY_DEADLINE_WINDOW_MS = 24 * 3600_000;
+/** Safe retry delays (seconds) after consecutive NEVER-TYPED (`NOT_ATTEMPTED`) attempts. */
+export const NOT_ATTEMPTED_RETRY_DELAYS_S = [120, 300, 600, 900] as const;
+
+export function notAttemptedDelayedUntilMs(resultJson: string | null | undefined): number | null {
+  const r = parseResult(resultJson ?? null) as { notAttempted?: unknown; at?: unknown };
+  const count = typeof r.notAttempted === "number" && Number.isInteger(r.notAttempted) ? r.notAttempted : 0;
+  const atMs = typeof r.at === "string" ? Date.parse(r.at) : NaN;
+  if (count < 1 || !Number.isFinite(atMs)) return null;
+  const delaySec = NOT_ATTEMPTED_RETRY_DELAYS_S[Math.min(count - 1, NOT_ATTEMPTED_RETRY_DELAYS_S.length - 1)];
+  return atMs + delaySec * 1000;
+}
+
+export async function listTasks(storeIndex: number, kind?: string, db = prisma, now = Date.now()) {
   if (kind === "INBOX_SCAN" || !(await sendTransportEnabled(db))) return [];
   assertActiveCsStore(storeIndex);
   // A stale approval is never executed: the owner approves again. Filtered
   // in the query, so expired tasks cannot crowd fresh ones out of the page.
-  const cutoff = new Date(Date.now() - SEND_APPROVAL_TTL_H * 3600_000);
+  const cutoff = new Date(now - SEND_APPROVAL_TTL_H * 3600_000);
   const send = { kind: "SEND", approvedAt: { gte: cutoff } };
   const rows = await db.csTask.findMany({
     where: { storeIndex, status: "QUEUED", ...(kind === "SEND" ? send : kind ? { kind } : { OR: [send, { kind: "LOOKUP" }] }) },
     orderBy: { createdAt: "asc" },
-    take: 20,
   });
   // Only replies the owner himself marked "send automatically".
-  return rows.filter((t) => t.kind !== "SEND" || isAutoSend(t));
+  const eligible = rows.filter((t) => t.kind !== "SEND" || isAutoSend(t));
+  if (eligible.length <= 1) return eligible;
+
+  const messageIds = [...new Set(eligible.map((t) => t.buyerMessageId))];
+  const messages = await db.buyerMessage.findMany({
+    where: { id: { in: messageIds } },
+    select: { id: true, receivedAt: true, createdAt: true },
+  });
+  const deadlineByMessageId = new Map<string, number>();
+  for (const m of messages) {
+    const base = m.receivedAt ?? m.createdAt;
+    if (base instanceof Date && Number.isFinite(base.getTime())) {
+      deadlineByMessageId.set(m.id, base.getTime() + REPLY_DEADLINE_WINDOW_MS);
+    }
+  }
+  const coolingDown = (t: (typeof eligible)[number]) =>
+    t.kind === "SEND" && (notAttemptedDelayedUntilMs(t.resultJson) ?? 0) > now ? 1 : 0;
+  const deadlineOf = (t: (typeof eligible)[number]) =>
+    deadlineByMessageId.get(t.buyerMessageId) ?? Number.POSITIVE_INFINITY;
+
+  eligible.sort((a, b) => {
+    const coolDiff = coolingDown(a) - coolingDown(b);
+    if (coolDiff !== 0) return coolDiff;
+    const deadlineDiff = deadlineOf(a) - deadlineOf(b);
+    if (deadlineDiff !== 0) return deadlineDiff;
+    const createdDiff = a.createdAt.getTime() - b.createdAt.getTime();
+    if (createdDiff !== 0) return createdDiff;
+    return a.id.localeCompare(b.id);
+  });
+  return eligible.slice(0, LIST_TASKS_LIMIT);
+}
+
+export async function hasQueuedAutoSendTasks(db = prisma): Promise<boolean> {
+  for (const storeIndex of ACTIVE_CS_STORES) {
+    if ((await listTasks(storeIndex, "SEND", db)).length > 0) return true;
+  }
+  return false;
 }
 
 /**

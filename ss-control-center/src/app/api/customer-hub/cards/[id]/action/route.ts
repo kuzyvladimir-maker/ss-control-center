@@ -20,6 +20,7 @@ import { after, NextRequest, NextResponse } from "next/server";
 import { CardOutdated, cardAction, cardSendMode } from "@/lib/customer-hub/cs-cards";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
 import { ownerSession } from "@/lib/customer-hub/owner-session";
+import { wakeCustomerHubSender } from "@/lib/customer-hub/send-wake";
 
 export const maxDuration = 300;
 
@@ -36,7 +37,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   try {
     if (body.action === "send_mode") {
       if (!sendMode) return NextResponse.json({ error: "sendMode is required" }, { status: 400 });
-      return NextResponse.json(await cardSendMode(id, sendMode, actor));
+      const result = await cardSendMode(id, sendMode, actor);
+      if (result.ok && result.sendMode === "auto") await wakeCustomerHubSender();
+      return NextResponse.json(result);
     }
     const shownText = typeof body.text === "string" && body.text.trim() ? body.text : typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null;
     if (body.action === "approve" && !shownText) return NextResponse.json({ error: "This page is out of date — reload it, then approve again" }, { status: 400 });
@@ -63,6 +66,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         }
       });
     }
+    if (result.ok && result.sendMode === "auto") await wakeCustomerHubSender();
     return NextResponse.json(result);
   } catch (e) {
     if (e instanceof CardOutdated) {
