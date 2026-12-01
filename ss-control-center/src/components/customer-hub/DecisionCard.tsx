@@ -21,12 +21,13 @@ import type { CardSummary } from "@/lib/customer-hub/card-summary";
 import AutoSendSwitch, { useAutoSend, type AutoSendState } from "./AutoSendSwitch";
 import { BlockLabel, BuyerBlock, FactsRail, TypeTag } from "./DecisionCardFacts";
 import { openCaseInUrl } from "./case-navigation";
-import { MONEY_OFFER_RE } from "@/lib/customer-hub/two-options";
+import { offersMoney } from "@/lib/customer-hub/two-options";
 import DecisionCardReply from "./DecisionCardReply";
 import { actionLabel, countdown, formatEt, formatScan, money, payerLabel } from "./decision-card-format";
 
 interface CardPayload {
   kind?: "info" | "alert";
+  revision?: { fromVersion: number; comment: string };
   alertRu?: string | null;
   orderId?: string | null;
   store?: string;
@@ -85,6 +86,7 @@ interface CardResponse {
   message: { id: string; amazonOrderId: string | null; customerName: string | null; status: string; responseSentAt: string | null; responseSentVia: string | null; deadline: string };
   card: { id: string; version: number; status: string; createdAt: string; decision: string | null; decidedAt: string | null; ownerComment: string | null; payload: CardPayload | null } | null;
   finalReply: string | null;
+  finalReplyRu?: string | null;
   /** The case as structured data (card-summary.ts). Absent only on an older server. */
   summary?: CardSummary | null;
   /** False = the facts were collected again after this card was written. */
@@ -203,6 +205,10 @@ export default function DecisionCard({
 
   /** Only the newest request may write to the screen: a slow earlier answer must not bring an old card back. */
   const requestRef = useRef(0);
+  const displayedCardRef = useRef<string | null>(null);
+  const replyHeading = useRef<HTMLHeadingElement>(null);
+  const changeButton = useRef<HTMLButtonElement>(null);
+  const focusRevisedReply = useRef(false);
   const load = useCallback(
     async (keepText = false) => {
       const request = ++requestRef.current;
@@ -217,15 +223,18 @@ export default function DecisionCard({
         setError(null);
         if (arrived) {
           setRebuild(null);
-          setNotice(`Card v${body.card!.version} is ready — rebuilt just now.`);
+          focusRevisedReply.current = Boolean(body.card?.payload?.draftEn);
+          setNotice(body.card?.payload?.missingRu ? "Your feedback was saved. Review the reason shown on this card." : null);
         }
-        if (!keepText || arrived) {
+        const displayedCard = body.card?.payload?.draftEn ? body.card.id : null;
+        if (!keepText || arrived || displayedCardRef.current !== displayedCard || body.card?.status === "APPROVED") {
           const reply = body.finalReply || body.card?.payload?.draftEn || "";
           setText(reply);
           // The reply on the case may be one of the ready variants: show that decision, not the card's own.
           const picked = (body.card?.payload?.variants || []).find((v) => v.draftEn.trim() === reply.trim());
           setVariantKey(picked ? picked.key : null);
           setRefundOk(false);
+          displayedCardRef.current = displayedCard;
         }
       } catch (e) {
         if (request !== requestRef.current) return;
@@ -246,6 +255,14 @@ export default function DecisionCard({
     setRebuild(null);
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (focusRevisedReply.current && replyHeading.current) {
+      focusRevisedReply.current = false;
+      replyHeading.current.focus({ preventScroll: true });
+      replyHeading.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [data?.card?.id, rebuild]);
 
   // An approved reply can change state elsewhere (the sender, another tab,
   // Amazon's confirmation): follow it, and look again whenever the owner
@@ -278,7 +295,7 @@ export default function DecisionCard({
       const since = rebuildRef.current?.since ?? Date.now();
       if (Date.now() - since > 7 * 60_000) {
         setRebuild(null);
-        setError("The new card did not arrive — the rebuild did not finish. Press Refresh; if the card is still the old one, send your comment again.");
+        setError("Your feedback is saved. The revised draft has not arrived yet. Refresh to check its status.");
         return;
       }
       void load(true);
@@ -311,11 +328,12 @@ export default function DecisionCard({
         body.sendMode = sendMode ?? "manual";
         if (refundOk) body.refundAuthorized = true;
       } else {
-        body.comment = comment;
+        body.comment = comment.trim();
+        body.draftToRevise = text;
       }
       const result = await post(body);
       if (action !== "approve") {
-        if (result.askOwnerRu) setNotice("Add a comment: what is wrong and how you would answer. The hub keeps it as a rule and rebuilds the reply.");
+        if (result.askOwnerRu) setNotice("Add a comment: what is wrong and how you would answer. The hub uses it to revise this draft.");
         else {
           setRebuild({ from: data.card.version, since: Date.now() });
           setMode("idle");
@@ -367,7 +385,8 @@ export default function DecisionCard({
   const variants = p?.variants || [];
   const chosen = variants.find((v) => v.key === variantKey) || null;
   const draft = chosen ? chosen.draftEn : p?.draftEn || "";
-  const translation = chosen ? chosen.draftRu : p?.draftRu || null;
+  const savedTranslation = text.trim() === data.finalReply?.trim() ? data.finalReplyRu : null;
+  const translation = savedTranslation || (chosen ? chosen.draftRu : p?.draftRu || null);
   const edited = text.trim() !== draft.trim();
   const sending = sendStatus(data.send, auto);
   const sendMode: SendMode = data.send?.mode === "manual" || data.send?.status === "MANUAL" || !data.send ? "manual" : "auto";
@@ -377,7 +396,7 @@ export default function DecisionCard({
   // reply clears it, and an edited reply is authorized "as written", not by
   // the amounts of the variant it started from.
   const refundOffer = edited ? null : chosen?.refund ? chosen : !chosen && p?.mainRefund ? (p.mainOffer ?? { key: "main" }) : null;
-  const refundAsked = Boolean(refundOffer) || MONEY_OFFER_RE.test(text) || Boolean(error && /refund/i.test(error));
+  const refundAsked = Boolean(refundOffer) || offersMoney(text) || Boolean(error && /refund/i.test(error));
   const blocked = busy || !text.trim() || Boolean(p?.missingRu) || (refundAsked && !refundOk);
   const editReply = (value: string) => {
     setText(value);
@@ -550,7 +569,7 @@ export default function DecisionCard({
                 {brief && brief !== "—" && (
                   <div className={cn("rounded-xl border px-4 py-3.5", structured ? "border-green/15 bg-green-soft" : "border-rule bg-surface")}>
                     <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1">
-                      <BlockLabel className={structured ? "text-green-ink/70" : undefined}>{structured || draft ? (variants.length ? "Decision" : "Proposed decision") : "No decision proposed"}</BlockLabel>
+                      <BlockLabel className={structured ? "text-green-ink/70" : undefined}>{edited ? "Proposal before your edits" : structured || draft ? (variants.length ? "Decision" : "Proposed decision") : "No decision proposed"}</BlockLabel>
                       {structured && (action || payer) && (
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px] text-green-ink">
                           {action && <span className="font-semibold">{action}</span>}
@@ -684,9 +703,17 @@ export default function DecisionCard({
           {/* ── The reply ─────────────────────────────────────────── */}
           {showReply && (
             <Panel>
-              <BlockLabel>Reply to the buyer</BlockLabel>
+              <h3 ref={replyHeading} tabIndex={-1} className="scroll-mt-5 font-semibold text-ink">
+                {p?.revision ? `Revised reply · v${card?.version}` : edited ? "Edited reply to the buyer" : "Reply to the buyer"}
+              </h3>
+              {p?.revision && (
+                <details className="mt-1 break-words text-[13px] text-ink-2">
+                  <summary className="cursor-pointer">Your feedback on v{p.revision.fromVersion}</summary>
+                  <p className="mt-1.5 whitespace-pre-wrap border-l-2 border-rule pl-3">{p.revision.comment}</p>
+                </details>
+              )}
               <div className="mt-2">
-                <DecisionCardReply text={text} onChange={editReply} draft={draft} translation={translation} readOnly={approved || answered || rebuilding || Boolean(outdated) || !data.canDecide} />
+                <DecisionCardReply text={text} onChange={editReply} draft={draft} translation={translation} translationMatches={Boolean(savedTranslation)} readOnly={approved || answered || rebuilding || Boolean(outdated) || !data.canDecide} />
               </div>
             </Panel>
           )}
@@ -786,11 +813,8 @@ export default function DecisionCard({
                       <button type="button" disabled={blocked} onClick={() => void act("approve", "manual")} className={cn(autoOn ? BTN_SECOND : BTN_PRIMARY, "max-sm:w-full")}>
                         <Check size={15} /> {autoOn ? "Approve, I’ll send it myself" : busy ? "Saving…" : edited ? "Approve my text" : "Approve reply"}
                       </button>
-                      <button type="button" disabled={busy} onClick={() => setMode("rework")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
-                        Rework
-                      </button>
-                      <button type="button" disabled={busy} onClick={() => setMode("wrong")} className={cn(BTN_SECOND, "max-sm:flex-1")}>
-                        Wrong decision
+                      <button ref={changeButton} type="button" disabled={busy} onClick={() => { setMode("rework"); if (!comment && p?.missingRu && p.revision) setComment(p.revision.comment); }} className={cn(BTN_SECOND, "max-sm:flex-1")}>
+                        Request changes
                       </button>
                     </div>
                     <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
@@ -799,16 +823,18 @@ export default function DecisionCard({
               ) : (
                 <div className="space-y-2">
                   <label htmlFor="decision-comment" className="block text-[13.5px] font-medium leading-snug text-ink">
-                    {mode === "wrong"
-                      ? "What is wrong, and how should cases like this be handled? The hub keeps it as a rule for future cases."
-                      : "What should change in this reply? The hub rebuilds the card with your comment."}
+                    What should change in the decision or the reply?
                   </label>
-                  <textarea id="decision-comment" value={comment} onChange={(e) => setComment(e.target.value)} rows={3} placeholder="Russian is fine" autoFocus className="block w-full rounded-lg border border-rule-strong bg-surface px-3 py-2 text-[14.5px] leading-relaxed text-ink focus:border-green-mid focus:outline-none focus:ring-2 focus:ring-green-soft2" />
+                  <textarea id="decision-comment" value={comment} onChange={(e) => setComment(e.target.value)} rows={3} placeholder="Type, paste or use keyboard dictation in Russian or English" autoFocus className="block w-full rounded-lg border border-rule-strong bg-surface px-3 py-2 text-[14.5px] leading-relaxed text-ink focus:border-green-mid focus:outline-none focus:ring-2 focus:ring-green-soft2" />
+                  <label className="flex items-start gap-2 text-[13px] text-ink-2">
+                    <input type="checkbox" checked={mode === "wrong"} onChange={e => setMode(e.target.checked ? "wrong" : "rework")} className="mt-0.5 size-4 shrink-0 cursor-pointer accent-[var(--green)]" />
+                    Also save this feedback now as a rule for similar cases
+                  </label>
                   <div className="flex gap-2">
                     <button type="button" disabled={busy || !comment.trim()} onClick={() => void act(mode)} className={cn(BTN_PRIMARY, "max-sm:flex-1")}>
-                      {busy ? "Saving…" : mode === "wrong" ? "Save rule and rebuild" : "Rebuild the reply"}
+                      {busy ? "Saving…" : "Create revised draft"}
                     </button>
-                    <button type="button" disabled={busy} onClick={() => setMode("idle")} className={BTN_SECOND}>
+                    <button type="button" disabled={busy} onClick={() => { setMode("idle"); requestAnimationFrame(() => changeButton.current?.focus()); }} className={BTN_SECOND}>
                       Cancel
                     </button>
                   </div>
@@ -816,6 +842,13 @@ export default function DecisionCard({
               )}
             </>
           )}
+        </div>
+      )}
+
+      {comment.trim() && mode !== "idle" && (rebuilding || !data.actionable) && (
+        <div className="space-y-1 rounded-lg border border-rule p-3 text-sm">
+          <span className="font-medium">Your unsaved feedback</span>
+          <p className="whitespace-pre-wrap select-text">{comment}</p>
         </div>
       )}
 

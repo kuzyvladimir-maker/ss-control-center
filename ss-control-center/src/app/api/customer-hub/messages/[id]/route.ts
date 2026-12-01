@@ -90,6 +90,7 @@ export async function PATCH(
     for (const field of PATCHABLE_FIELDS) {
       if (body[field] !== undefined) data[field] = body[field];
     }
+    if (body.editedResponse !== undefined && body.editedResponseRu === undefined) data.editedResponseRu = null;
     // Coerce responseSentAt into a Date if the client sent a string
     if (typeof data.responseSentAt === "string") {
       data.responseSentAt = new Date(data.responseSentAt);

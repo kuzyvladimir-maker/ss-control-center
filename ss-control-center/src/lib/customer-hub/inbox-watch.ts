@@ -158,7 +158,8 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
     const sendTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "SEND") || null;
     const lookupTask = tasks.find((t) => t.buyerMessageId === newest.id && t.kind === "LOOKUP" && LIVE_TASK.includes(t.status)) || null;
     const lookupLive = Boolean(lookupTask) && now.getTime() - lookupTask!.createdAt.getTime() < LOOKUP_STALE_MIN * 60_000;
-    const covered = Boolean(card) || Boolean(sendTask && LIVE_TASK.includes(sendTask.status)) || lookupLive;
+    const revisionRequested = card && ["REWORK", "WRONG"].includes(card.status) && Boolean(card.ownerComment);
+    const covered = Boolean(card && !revisionRequested) || Boolean(sendTask && LIVE_TASK.includes(sendTask.status)) || lookupLive;
     // Amazon's clock runs from the OLDEST unanswered message.
     const receivedAt = oldest.receivedAt || oldest.createdAt;
     const evidence = caseEvidence(newest, src);

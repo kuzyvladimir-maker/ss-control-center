@@ -2,7 +2,7 @@
  * POST /api/customer-hub/cards/[id]/action — the owner's decision on a card,
  * made in the command center (owner, 2026-11-29: no agent in between).
  *
- * Body: { action: "approve" | "wrong" | "rework" | "send_mode", text?, comment?, refundAuthorized?, sendMode? }
+ * Body: { action: "approve" | "wrong" | "rework" | "send_mode", text?, comment?, draftToRevise?, refundAuthorized?, sendMode? }
  *
  * `text` is required with "approve": the reply exactly as it stood on the
  * owner's screen. That text is what gets approved — never a text the server
@@ -29,7 +29,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!owner.ok) return NextResponse.json({ error: owner.error }, { status: owner.status });
   const actor = `hub:${owner.user.username}`;
 
-  const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; text?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string };
+  const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; text?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string; draftToRevise?: string };
   if (!["approve", "wrong", "rework", "send_mode"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework | send_mode" }, { status: 400 });
   const sendMode = body.sendMode === "auto" || body.sendMode === "manual" ? body.sendMode : undefined;
   if (body.sendMode !== undefined && !sendMode) return NextResponse.json({ error: "sendMode must be auto | manual" }, { status: 400 });
@@ -49,15 +49,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       body.action === "approve" ? null : typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null,
       body.refundAuthorized === true,
       sendMode,
-      body.action === "approve" ? shownText : null
+      body.action === "approve" ? shownText : null,
+      body.action !== "approve" && typeof body.draftToRevise === "string" ? body.draftToRevise : null
     );
     if (result.reprocessMessageId) {
       const messageId = result.reprocessMessageId;
-      const ownerInstruction = result.ownerInstruction;
-      // The owner is working on this case now: rebuild the card in the background.
+      // Read the latest saved feedback when the worker starts, including after a retry.
       after(async () => {
         try {
-          await processCase(messageId, { ownerInstruction, forceCard: true });
+          await processCase(messageId, { forceCard: true });
         } catch (e) {
           console.error("[customer-hub] card rework failed:", e);
         }

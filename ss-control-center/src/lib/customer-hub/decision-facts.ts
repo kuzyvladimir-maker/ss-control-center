@@ -113,12 +113,13 @@ export type DecisionPattern =
   | "PACK_SIZE_PHOTO"
   | "FOOD_CHANGE_OF_MIND"
   | "BUYER_SATISFIED"
+  | "OWNER_CASE_OFFER"
   | "MATRIX_PATTERN";
 
 export interface DecisionPlan {
   ready: boolean;
   pattern: DecisionPattern;
-  action: "no_refund" | "full_refund" | "investigate" | "replacement" | "clarify" | "redirect_amazon" | "none" | null;
+  action: "no_refund" | "full_refund" | "partial_refund" | "investigate" | "replacement" | "clarify" | "redirect_amazon" | "none" | null;
   /** Russian, shown on the owner's card. */
   rule: string;
   issues: string[];

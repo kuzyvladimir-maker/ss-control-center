@@ -161,19 +161,21 @@ export const SPOILAGE_RE =
 
 /** The reply offers / announces money back. */
 export const REFUND_OFFER_RE =
-  /\b((we|i)( will|'ll| have| can| would be (happy|glad) to| are happy to)? (issue|process|arrange|provide|initiate|give)( you)?( a)?( full| partial)? refund|refund (has been|will be|was) (issued|processed|initiated)|(issued|processed)( you)?( a)?( full| partial)? refund|(a|your) (full|partial) refund|refund (you|your order|the (full|shipping))|refund for (this|your) order)\b/i;
+  /\b((we|i)( will|'ll| have| can| would be (happy|glad) to| are happy to)? (issue|process|arrange|provide|initiate|give)( you)?(?: (?:a|an|the|your))?( full| partial)? refund|refund (has been|will be|was) (issued|processed|initiated)|(issued|processed)( you)?(?: (?:a|an|the|your))?( full| partial)? refund|(a|your) (full|partial) refund|refund (you|your order|the (full|shipping))|refund for (this|your) order)\b/i;
 
 /** Money back in words other than "refund": a credit, a reimbursement, "your money back". */
 export const MONEY_BACK_OFFER_RE =
   /\b(?:we|i)(?: will|'ll| can| would be (?:happy|glad) to| are happy to| have)? (?:credit(?:ed)?|reimburse[d]?|compensate[d]?|repa(?:y|id))\b|\b(?:a|your|the|full|partial) (?:credit|reimbursement|compensation)\b(?!\s+cards?)|\b(?:credit|money|funds|amount|payment)\b[^.!?\n]{0,40}\b(?:back )?to your (?:original )?(?:payment method|card|account|bank)\b|\b(?:your|the) money back\b|\bstore credit\b/i;
 
+const PRICED_REFUND_RE = /(?:\$\s*\d[\d,]*(?:\.\d{1,2})?|\b\d{1,3}(?:[.,]\d{1,2})?\s*%)\s+(?:refund|back|credit)\b|\b(?:refund|credit|reimburse) (?:you )?\$\s*\d/i;
+
 /** Detect an offer, not "unable to ... issue a refund for this order".
  * Contrasts start a new clause: a refusal followed by "but we will refund"
  * must still be treated as a money promise. */
 export function offersRefund(text: string): boolean {
-  const clauses = text.split(/[.!?;\n]+|\b(?:but|however|instead|nevertheless)\b/i);
+  const clauses = text.split(/\.(?!\d)|[!?;\n]+|\b(?:but|however|instead|nevertheless)\b/i);
   return clauses.some(clause => {
-    for (const match of [...clause.matchAll(new RegExp(REFUND_OFFER_RE.source, "gi")), ...clause.matchAll(new RegExp(MONEY_BACK_OFFER_RE.source, "gi"))]) {
+    for (const match of [...clause.matchAll(new RegExp(REFUND_OFFER_RE.source, "gi")), ...clause.matchAll(new RegExp(MONEY_BACK_OFFER_RE.source, "gi")), ...clause.matchAll(new RegExp(PRICED_REFUND_RE.source, "gi"))]) {
       const prefix = clause.slice(0, match.index);
       if (/\b(?:unable|cannot|can.t|won.t|will not|not able|no|not eligible)\b/i.test(prefix) && !/^(?:we|i)\b/i.test(match[0])) continue;
       return true;

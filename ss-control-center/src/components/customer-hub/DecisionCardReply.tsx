@@ -16,6 +16,7 @@ export default function DecisionCardReply({
   onChange,
   draft,
   translation,
+  translationMatches,
   readOnly,
 }: {
   text: string;
@@ -23,6 +24,7 @@ export default function DecisionCardReply({
   /** The hub's proposed English text — what the translation was made from. */
   draft: string;
   translation: string | null;
+  translationMatches: boolean;
   readOnly: boolean;
 }) {
   const area = useRef<HTMLTextAreaElement | null>(null);
@@ -58,7 +60,7 @@ export default function DecisionCardReply({
             <span className="text-[12px] text-ink-3">for you — not sent</span>
           </div>
           <div className={cn("mt-1.5 whitespace-pre-wrap rounded-xl bg-surface-tint px-4 py-3", PROSE)}>{translation}</div>
-          {edited && <p className="mt-2 text-[12.5px] text-warn-strong">This is the translation of the proposed draft. It does not follow your edits to the English text.</p>}
+          {edited && !translationMatches && <p className="mt-2 text-[12.5px] text-warn-strong">This is the translation of the proposed draft. It does not follow your edits to the English text.</p>}
         </div>
       )}
       <div className="min-w-0">

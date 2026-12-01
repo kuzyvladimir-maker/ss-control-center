@@ -1,3 +1,4 @@
+import { refundParagraph, revisedRefund, sameOfferTerms, type CaseRevision, type RevisedRefund } from "./case-revision";
 import { assertCaseOpen, openSiblings } from "./case-queue";
 import { createHash } from "node:crypto";
 import { transitFacts } from "./transit";
@@ -139,6 +140,7 @@ function deadlineRu(received: Date): string {
 }
 
 export interface CardPayload {
+  revision?: Pick<CaseRevision, "fromVersion" | "comment" | "scope">;
   promptAuditId?: string | null;
   evidenceHash?: string;
   draftSource?: string;
@@ -257,6 +259,8 @@ export async function createCard(
     infoOnly?: boolean;
     /** The card's own decision is this offer (the owner instructed it, or the facts call for it). */
     offer?: Offer;
+    revision?: CaseRevision;
+    revisedRefund?: RevisedRefund;
   } = {}
 ) {
   assertActiveCsStore(m.storeIndex);
@@ -339,10 +343,17 @@ export async function createCard(
   for (const note of snap.decision?.notesRu || []) facts.push({ what: "Для вас", value: note });
   const payload: CardPayload = {
     cardId: card.id,
+    ...(opts.revision ? { revision: { fromVersion: opts.revision.fromVersion, comment: opts.revision.comment, scope: opts.revision.scope } } : {}),
+    ...(opts.revisedRefund ? {
+      mainRefund: true,
+      mainOffer: { key: opts.revisedRefund.keepReturnOption ? "two_options" : "partial_only", percent: opts.revisedRefund.percent, partialAmount: opts.revisedRefund.amount, fullAmount: opts.revisedRefund.fullAmount },
+      mainWarningsRu: opts.revisedRefund.keepReturnOption && m.productType === "Frozen" ? ["Предложение допускает возврат замороженного заказа. Можно выбрать вариант без возврата товара."] : [],
+    } : {}),
     evidenceHash: createHash("sha256").update(JSON.stringify(snap)).digest("hex"),
     promptAuditId: a?.promptAuditId ?? null,
     draftSource: m.editedResponse ? "owner_verbatim" : opts.infoOnly ? "information" : "analysis",
     version,
+    ...(missingRu && opts.revision ? { feedbackDraftEn: opts.revision.draft } : {}),
     ...(opts.infoOnly ? { kind: "info" as const } : {}),
     alertRu,
     priority: priority
@@ -378,13 +389,25 @@ export async function createCard(
   if (!opts.infoOnly && !missingRu && payload.draftEn) {
     const offerInput = { orderId: m.amazonOrderId, total: m.orderTotal, productTitle: listingTitle(snap), productType: m.productType, percent: opts.offer?.percent };
     const frozen = m.productType === "Frozen";
-    if (opts.offer) {
+    if (opts.revisedRefund?.keepReturnOption && frozen && m.suggestedResponseRu) {
+      const terms = opts.revisedRefund;
+      const partial = { ...terms, keepReturnOption: false };
+      payload.mainLabelEn = `Keep + ${terms.percent}% or return`;
+      payload.variants = [{
+        key: "partial_only", labelEn: `Keep + ${terms.percent}%, no return`,
+        headlineRu: `Покупатель оставляет заказ и получает ${terms.percent}% его стоимости.`,
+        nextRu: ["Оформить частичный возврат после согласия покупателя."], notSaidRu: [], warningsRu: [],
+        draftEn: payload.draftEn.replace(refundParagraph(terms, "en"), refundParagraph(partial, "en")),
+        draftRu: m.suggestedResponseRu.replace(refundParagraph(terms, "ru"), refundParagraph(partial, "ru")),
+        refund: true, percent: terms.percent, partialAmount: terms.amount, fullAmount: terms.fullAmount,
+      }];
+    } else if (opts.offer) {
       payload.mainLabelEn = opts.offer.labelEn;
       payload.mainRefund = true;
       payload.mainOffer = { key: opts.offer.key, percent: opts.offer.percent, partialAmount: opts.offer.partialAmount, fullAmount: opts.offer.fullAmount };
       payload.mainWarningsRu = opts.offer.warningsRu;
       payload.variants = frozen && opts.offer.key === "two_options" ? [asVariant(buildOffer("partial_only", offerInput))] : [];
-    } else if (!m.editedResponse && offerFits(snap) && ourErrorClaimed([m.customerMessage], m.problemType)) {
+    } else if (!opts.revision && !m.editedResponse && offerFits(snap) && ourErrorClaimed([m.customerMessage], m.problemType)) {
       payload.mainLabelEn = requestsPhotos(payload.draftEn) ? "Ask for photos first" : "Reply as proposed";
       payload.variants = [asVariant(buildOffer("two_options", offerInput)), ...(frozen ? [asVariant(buildOffer("partial_only", offerInput))] : [])];
     }
@@ -566,22 +589,40 @@ export async function processCase(
   }
 
   // Owner rework comments on earlier versions of THIS case's card.
-  const cards = await prisma.csCard.findMany({ where: { buyerMessageId: m.id }, select: { id: true } });
-  const caseRules = cards.length
-    ? await prisma.csOwnerRule.findMany({
-        where: { kind: "rework", cardId: { in: cards.map((c) => c.id) } },
-        orderBy: { createdAt: "asc" },
-      })
-    : [];
-  const ownerInstruction =
-    [...caseRules.map((r) => r.text), opts.ownerInstruction]
-      .filter((x, i, a): x is string => Boolean(x) && a.indexOf(x) === i)
-      .join("\n") || undefined;
+  const cards = await prisma.csCard.findMany({
+    where: { buyerMessageId: m.id }, select: { id: true },
+  });
+  const caseRules = cards.length ? await prisma.csOwnerRule.findMany({
+    where: { active: true, kind: { in: ["rework", "correction"] }, cardId: { in: cards.map(c => c.id) } },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  }) : [];
+  const latestRule = caseRules.at(-1);
+  const latestInstruction = opts.ownerInstruction?.trim() || latestRule?.text || "";
+  const earlierNotes = [...new Set(caseRules.map(r => r.text))].filter(note => note !== latestInstruction);
+  const ownerInstruction = [...earlierNotes, latestInstruction].filter(Boolean).join("\n") || undefined;
+  const sourceCard = latestRule && latestRule.text === latestInstruction && latestRule.cardId
+    ? await prisma.csCard.findUnique({ where: { id: latestRule.cardId }, select: { version: true, cardJson: true } }) : null;
+  let revision: CaseRevision | undefined;
+  let previousTerms: RevisedRefund | undefined;
+  if (sourceCard) {
+    const source = JSON.parse(sourceCard.cardJson) as Partial<CardPayload> & { feedbackDraftEn?: string };
+    revision = { fromVersion: sourceCard.version, comment: latestInstruction, scope: latestRule?.kind === "correction" ? "similar" : "case", draft: source.feedbackDraftEn ?? source.draftEn ?? "" };
+    const baseDraft = revision.draft;
+    const chosen = source.variants?.find(v => sameOfferTerms(v.draftEn, baseDraft));
+    const terms = chosen ?? (sameOfferTerms(source.draftEn || "", baseDraft) ? source.mainOffer : null);
+    if (terms && typeof terms.percent === "number" && terms.partialAmount !== undefined && terms.fullAmount === m.orderTotal) {
+      previousTerms = { percent: terms.percent, amount: terms.partialAmount, fullAmount: terms.fullAmount, keepReturnOption: terms.key === "two_options" };
+    }
+  }
+  const lastSent = thread.filter(entry => entry.who === "us" && !entry.notice).at(-1)?.text;
+  const revisedTerms = revision && snapshot.decision?.ready && snapshot.decision.delivery?.delivered &&
+    (offerFits(snapshot) || ["PACK_SIZE_RULE", "PACK_SIZE_PHOTO", "FOOD_CHANGE_OF_MIND"].includes(snapshot.decision.pattern))
+    ? revisedRefund(revision, m.orderTotal, lastSent, previousTerms) : null;
 
   const missingRu = step === "OWNER" ? exhaustedNoteRu(snapshot) : null;
   if (missingRu) {
     m = await prisma.buyerMessage.update({ where: { id: m.id }, data: { action: "investigate", suggestedResponse: null, suggestedResponseRu: null, editedResponse: null, editedResponseRu: null, ownerBrief: "Не хватает фактов / конфликт правил: " + missingRu } });
-    const cardId = await createCard(m, snapshot, { ownerBriefRu: m.ownerBrief }, missingRu);
+    const cardId = await createCard(m, snapshot, { ownerBriefRu: m.ownerBrief }, missingRu, { revision });
     return { stage: "NEEDS_OWNER_DATA", cardId, missing: missingKeys(snapshot) };
   }
   // Owner ruling 2026-11-29: "offer two options" on a card is carried out as
@@ -593,9 +634,8 @@ export async function processCase(
   // ask for photos" must not bring the offer back. And only for goods the
   // buyer holds — an order not delivered yet, or one a rule of its own
   // answers, goes the normal way with his comment.
-  const latestInstruction = opts.ownerInstruction?.trim() || caseRules[caseRules.length - 1]?.text || "";
   const offerAsked = offerFits(snapshot) ? wantsTwoOptions(latestInstruction) : null;
-  if (offerAsked) {
+  if (offerAsked && !revision) {
     const prevCard = await prisma.csCard.findFirst({ where: { buyerMessageId: m.id }, orderBy: { version: "desc" }, select: { cardJson: true } });
     let prevPayload: Partial<CardPayload> = {};
     try {
@@ -617,7 +657,7 @@ export async function processCase(
     });
     // The buyer's words and the thread summary stay as the previous card had them.
     const historyRu = (prevPayload.historyRu || "").split("\n").filter((l) => l.trim() && !/запись хаба|служебная пометка/i.test(l)).join("\n") || null;
-    const cardId = await createCard(m, snapshot, { ownerBriefRu: brief, clientGistRu: prevPayload.clientRu || null, historyRu }, null, { offer });
+    const cardId = await createCard(m, snapshot, { ownerBriefRu: brief, clientGistRu: prevPayload.clientRu || null, historyRu }, null, { offer, revision });
     return { stage: "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
   }
 
@@ -626,14 +666,18 @@ export async function processCase(
       thread,
       factsForPrompt(snapshot),
       [
-        snapshot.decision ? decisionPrompt(snapshot.decision) : null,
+        snapshot.decision && !revisedTerms ? decisionPrompt(snapshot.decision) : null,
         ownerInstruction ? `OWNER'S CORRECTIONS FOR THIS CASE (follow them, they are facts from the owner): ${ownerInstruction}` : null,
       ]
         .filter(Boolean)
         .join("\n") || undefined
     );
   input.cancelRequest = snapshot.cancelRequest ?? null;
-  input.decisionPlan = snapshot.decision;
+  input.revision = revision;
+  input.revisedRefund = revisedTerms ?? undefined;
+  input.decisionPlan = revisedTerms && snapshot.decision
+    ? { ...snapshot.decision, pattern: "OWNER_CASE_OFFER", action: "partial_refund", allowedActions: ["partial_refund"], rule: "Owner feedback on this case" }
+    : snapshot.decision;
   const a = await analyzeMessage(input);
   if (a.isFallback) {
     // Never a silent empty card: the brief names the rule checks the rejected
@@ -641,7 +685,7 @@ export async function processCase(
     // that the model did not answer.
     const brief = a.ownerBriefRu || "Решение не подготовлено: модель недоступна или результат не прошёл проверку.";
     m = await prisma.buyerMessage.update({ where: { id: m.id }, data: { action: "investigate", suggestedResponse: null, suggestedResponseRu: null, editedResponse: null, editedResponseRu: null, ownerBrief: brief } });
-    const cardId = await createCard(m, snapshot, { ownerBriefRu: brief, verdictRu: a.verdictRu, pointsRu: a.pointsRu, promptAuditId: a.promptAuditId }, brief);
+    const cardId = await createCard(m, snapshot, { ownerBriefRu: brief, verdictRu: a.verdictRu, pointsRu: a.pointsRu, promptAuditId: a.promptAuditId }, brief, { revision });
     return { stage: "NEEDS_OWNER_DATA", cardId };
   }
   const suggestedRu = a.draftRu || null;
@@ -662,6 +706,7 @@ export async function processCase(
       // A fresh draft replaces an older manual edit only when the owner
       // asked for a rework.
       editedResponse: ownerInstruction ? null : undefined,
+      editedResponseRu: ownerInstruction ? null : undefined,
       supplierReorderNote: a.supplierReorderNote,
       reasoning: a.reasoning,
       ownerBrief: a.ownerBriefRu ?? null,
@@ -680,7 +725,7 @@ export async function processCase(
     console.warn("[cs-pipeline] autosend verdict failed:", e);
   }
 
-  const cardId = await createCard(m, snapshot, a, missingRu);
+  const cardId = await createCard(m, snapshot, a, missingRu, { revision, revisedRefund: revisedTerms ?? undefined });
   return { stage: step === "OWNER" ? "NEEDS_OWNER_DATA" : "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
 }
 

@@ -493,3 +493,13 @@ Lesson for next time: a screen that shows money goes to the independent reviewer
 ## A card for a fresh message: 30 minutes was a scheduling accident (2026-11-29, night)
 
 A buyer answered our reply at 21:05 ET; the mail sync stored the message at 21:10 without building its card (the case was never claimed — `caseStage` stayed empty); the reconcile at 21:20 skipped it because it was "synced less than ten minutes ago" (9 min 10 s); the card came at 21:36. The sync runs at :00/:10/…, the reconcile at :05/:20/:35/:50, so a ten-minute hold made every message synced at :10 or :40 wait a full extra cycle. `FRESH_SYNC_MIN` is now 3: `processCase` claims a case atomically, so a reconcile that overlaps the sync's own run does no harm. Open: why the sync's own `processCase` call did not start for that message (needs the function log).
+
+## Изменение ответа по комментарию владельца (30 ноября 2026)
+
+На экране обращения **Request changes** открывает одно поле для правок решения и текста. Можно печатать, вставить текст или использовать диктовку клавиатуры на русском или английском. **Create revised draft** сохраняет комментарий вместе с английским текстом, который владелец видел, в том числе после выбора варианта или ручной правки. По умолчанию комментарий относится к этому обращению. Галочка **Also save this feedback now as a rule for similar cases** сохраняет сам комментарий для будущих разборов. Если в обращении было разовое исключение, весь подготовленный ответ остаётся в этом обращении.
+
+При пересборке автор получает переписку, текущие факты, предыдущий текст и комментарий. Для этого заказа владелец может заменить стандартные 30% другой суммой в процентах. В примере «вместо 30% дадим ему 50%, потому что половина заказа не соответствовала заказанному» на сумме $115.69 предложение составит $57.85. Сумма округляется до цента и вставляется в обе языковые версии. Разовая правка оставляет начальное предложение для других заказов на уровне 30%.
+
+**Revised reply** показывает новую версию. Под заголовком можно раскрыть комментарий к предыдущей. Запрос правок снимает старую версию с утверждения. Для отправки владелец проверяет новый английский текст, отмечает согласие на денежное предложение, если оно есть, и нажимает **Approve and send**. Выплата в Seller Central — отдельное действие.
+
+Если Claude не отвечает, автор использует уже предусмотренную запасную подписку Codex с настройками её рабочего сервера. В журнале указывается линия, фактически вернувшая текст. При отсутствии проверенного ответа карточка показывает причину и сохраняет комментарий.

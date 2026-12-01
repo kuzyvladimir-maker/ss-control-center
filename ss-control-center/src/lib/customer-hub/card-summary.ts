@@ -185,6 +185,8 @@ export interface SummaryMessage {
 
 /** The card fields the summary reads (CsCard.cardJson). */
 export interface SummaryPayload {
+  revision?: { fromVersion: number };
+  mainRefund?: boolean;
   alertRu?: string | null;
   dataRu?: string[] | null;
   missingRu?: string | null;
@@ -285,6 +287,7 @@ const capitalize = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : 
 
 /** The engine's rule identifiers, as the owner would say them. */
 const PATTERN_WORDS: Record<string, string> = {
+  OWNER_CASE_OFFER: "предложение по вашему комментарию",
   MISSING_FACTS: "не хватает фактов",
   POLICY_CONFLICT: "конфликт правил",
   CANCEL_BEFORE_LABEL: "отмена до покупки этикетки",
@@ -593,9 +596,9 @@ export function buildCardSummary(
     decision: {
       ...split,
       reasons,
-      action: text(plan?.action) || text(message.action) || split.actionWord,
+      action: payload?.revision && payload.mainRefund ? "partial_refund" : text(plan?.action) || text(message.action) || split.actionWord,
       whoPays: text(message.whoShouldPay),
-      pattern: text(plan?.pattern),
+      pattern: payload?.revision && payload.mainRefund ? "OWNER_CASE_OFFER" : text(plan?.pattern),
       problem: text(message.problemTypeName),
     },
     warnings,

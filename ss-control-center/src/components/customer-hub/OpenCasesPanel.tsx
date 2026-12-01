@@ -206,7 +206,8 @@ function statusBadge(item: OpenCaseItem, autoSendOn: boolean, night = false): { 
       return yours("Approved · you send it", "plain");
     case "REWORK":
     case "WRONG":
-      return theirs("Rebuilding with your note", "plain");
+    case "SUPERSEDED":
+      return theirs("Preparing a revised draft", "plain");
     default:
       if (item.cardStatus) return theirs(item.cardStatus, "quiet");
       return item.urgencyFlags?.includes("no_card") ? theirs("No card yet", "act") : theirs("Collecting facts", "quiet");
@@ -361,7 +362,9 @@ export default function OpenCasesPanel({
     window.requestAnimationFrame(() => topRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" }));
   }, [selectedCaseId]);
   const yourMove = filteredActiveCases.filter((m) => statusBadge(m, autoSendOn, night).mine);
-  const inProgress = filteredActiveCases.filter((m) => !statusBadge(m, autoSendOn, night).mine);
+  const working = filteredActiveCases.filter((m) => !statusBadge(m, autoSendOn, night).mine);
+  const preparing = working.filter((m) => !m.sendTaskStatus);
+  const inProgress = working.filter((m) => m.sendTaskStatus);
 
   /**
    * The queue as cards on half-tones: the tone says whose move it is, the
@@ -442,7 +445,7 @@ export default function OpenCasesPanel({
                       here ? "border-green bg-green font-semibold text-green-cream" : "border-rule bg-surface font-medium text-ink-2 hover:bg-surface-tint hover:text-ink",
                     )}
                   >
-                    {st.mine ? <span className={cn("size-[7px] rounded-full", here ? "bg-green-cream" : TONE_DOT[st.tone])} /> : <Check size={13} strokeWidth={2.75} className={here ? "text-green-cream" : "text-green"} />}
+                    {st.mine || !m.sendTaskStatus ? <span className={cn("size-[7px] rounded-full", here ? "bg-green-cream" : TONE_DOT[st.tone])} /> : <Check size={13} strokeWidth={2.75} className={here ? "text-green-cream" : "text-green"} />}
                     {m.buyer || "Buyer"}
                   </button>
                 </li>
@@ -685,6 +688,14 @@ export default function OpenCasesPanel({
         ) : filteredActiveCases.length > 0 ? (
           <>
             {yourMove.length > 0 && renderCaseRows(yourMove)}
+            {preparing.length > 0 && (
+              <div className={cn(yourMove.length > 0 && "border-t border-rule")}>
+                <div className="px-4 pt-2.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-ink-3 sm:px-5">
+                  Preparing drafts · {preparing.length}
+                </div>
+                {renderCaseRows(preparing)}
+              </div>
+            )}
             {inProgress.length > 0 && (
               <div className={cn(yourMove.length > 0 && "border-t border-rule")}>
                 <div className="px-4 pt-2.5 font-mono text-[10.5px] uppercase tracking-[0.14em] text-ink-3 sm:px-5">
@@ -693,7 +704,7 @@ export default function OpenCasesPanel({
                 {renderCaseRows(inProgress)}
               </div>
             )}
-            {yourMove.length === 0 && inProgress.length > 0 && <p className="px-4 pb-3 text-sm text-ink-2 sm:px-5">Nothing waits for your decision.</p>}
+            {yourMove.length === 0 && preparing.length === 0 && inProgress.length > 0 && <p className="px-4 pb-3 text-sm text-ink-2 sm:px-5">Nothing waits for your decision.</p>}
           </>
         ) : isStaleOrFailed ? (
           <p className="px-4 py-6 text-sm text-ink-2">

@@ -43,7 +43,7 @@ export default function MessagesTab({
     return (
       <div id="active-case-detail" className="space-y-2">
         {/* A decision changes whose move it is: the queue is read again at once. */}
-        <DecisionCard messageId={id} onClose={handleCloseCase} onDecided={() => window.dispatchEvent(new Event("cs-mail-refresh"))} next={nav.next} onToList={nav.toList} />
+        <DecisionCard key={id} messageId={id} onClose={handleCloseCase} onDecided={() => window.dispatchEvent(new Event("cs-mail-refresh"))} next={nav.next} onToList={nav.toList} />
         <div className="rounded-xl border border-rule bg-surface">
           <button
             type="button"

@@ -7,6 +7,8 @@ export async function learnOwnerReply(m: Message, reply: string, cardId: string,
   if (!reply.trim() || !m.customerMessage) return null;
   const cards = await prisma.csCard.findMany({ where: { buyerMessageId: m.id }, select: { id: true } });
   const rules = await prisma.csOwnerRule.findMany({ where: { cardId: { in: cards.map(c => c.id) }, active: true }, orderBy: { createdAt: 'asc' } });
+  // A later style rule must not export the earlier one-order exception along with the reply.
+  if (rules.some(rule => rule.kind === 'rework')) return null;
   const comments = [...new Set([...rules.map(r => r.text), comment].filter((s): s is string => Boolean(s?.trim())))];
   const corrected = explicitlyCorrected || rules.length > 0 || Boolean(m.editedResponse && m.editedResponse !== m.suggestedResponse);
   const tag = corrected ? 'owner-corrected' : 'owner-approved';

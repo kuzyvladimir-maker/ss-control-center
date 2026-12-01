@@ -20,7 +20,7 @@
  * above was given on a frozen order, so the return option stays as he said —
  * with a warning and a ready variant without the return.
  */
-import { withoutNegatedClaims } from "./refund-rule";
+import { offersRefund, withoutNegatedClaims } from "./refund-rule";
 
 /** The owner said "30 %"; a card may offer less, never more. */
 export const TWO_OPTIONS_MAX_PERCENT = 30;
@@ -160,6 +160,11 @@ const share = (total: number, percent: number) => Math.floor((Math.round(total *
 /** Money offered to a buyer in any of the shapes this module writes, or the usual refund wording. */
 export const MONEY_OFFER_RE =
   /\b(?:we|i)\s+(?:can|could|will|would|are able to|are happy to|would be (?:happy|glad) to)\s+(?:also\s+)?(?:refund|credit|reimburse|issue\s+(?:you\s+)?(?:a\s+|an\s+|the\s+)?(?:partial\s+|full\s+)?refund)\b|\brefund\s+\d{1,3}\s?%|\b\d{1,3}\s?%\s+(?:of the order total|of your order|refund|back)\b|\b(?:partial|full)\s+refund\b/i;
+
+/** Shared by the decision bar and its approval endpoint. */
+export function offersMoney(text: string): boolean {
+  return offersRefund(text) || MONEY_OFFER_RE.test(text);
+}
 
 export function buildOffer(key: OfferKey, i: OfferInput): Offer {
   const percent = clampPercent(i.percent);

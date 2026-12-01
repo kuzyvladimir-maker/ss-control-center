@@ -1,7 +1,7 @@
 import { assertCaseOpen, assertReplyCurrent, loadQueueSources, openSiblings } from "./case-queue";
 import { assertSendPolicy } from "./reply-policy";
-import { offersRefund } from "./refund-rule";
-import { MONEY_OFFER_RE } from "./two-options";
+import { offersMoney } from "./two-options";
+export { offersMoney } from "./two-options";
 import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
 /**
  * Telegram approval cards for Customer Hub (topic 42). The hub writes cards;
@@ -120,11 +120,6 @@ function pickedVariant(cardJson: string, shown: string): { labelEn: string; head
   }
 }
 
-/** Money offered to the buyer, in the usual refund wording or in the wording of the hub's own offers. */
-export function offersMoney(text: string): boolean {
-  return offersRefund(text) || MONEY_OFFER_RE.test(text);
-}
-
 /** The card's own reply is a money offer (the owner-instructed offer) and the approved text is that reply. */
 function mainOffersMoney(cardJson: string, shown: string): boolean {
   try {
@@ -188,7 +183,8 @@ export async function cardAction(
    * Exactly this text is approved: if it differs from the stored reply it
    * becomes his edit; the queued task must carry it or the approval fails.
    */
-  shownText?: string | null
+  shownText?: string | null,
+  draftToRevise?: string | null
 ): Promise<CardActionResult> {
   const card = await prisma.csCard.findUnique({ where: { id: cardId } });
   if (!card) throw new Error(`Card ${cardId} not found`);
@@ -198,6 +194,8 @@ export async function cardAction(
   if (/"kind":"info"/.test(card.cardJson)) throw new Error(`Card ${cardId} is information only — it has no buttons`);
   if (!["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(card.status))
     throw new Error(`Card ${cardId} is ${card.status} — act on the latest version`);
+  if (["WRONG", "REWORK"].includes(card.status) && card.ownerComment?.trim())
+    throw new Error("Changes have already been requested on this version. Review the next draft.");
   let m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
   if (!m) throw new Error("Buyer message not found");
   assertActiveCsStore(m.storeIndex);
@@ -218,7 +216,7 @@ export async function cardAction(
       if (!again || !m) throw new Error("Card not found after the facts were re-checked");
       // Another approval may have gone through while the facts were being
       // collected: an already decided card is not a state to approve from.
-      if (!["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(again.status)) throw new Error(`Card ${cardId} is ${again.status} — it was decided meanwhile; refresh the case`);
+      if (again.status !== card.status || !["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(again.status)) throw new Error(`Card ${cardId} is ${again.status} — it was decided meanwhile; refresh the case`);
       Object.assign(card, again);
     }
     // Open, and still the buyer's latest word — by the hub's rows and by mail,
@@ -243,10 +241,10 @@ export async function cardAction(
       data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
     });
     if (taken.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
-    const before = { editedResponse: m.editedResponse, caseStage: m.caseStage };
+    const before = { editedResponse: m.editedResponse, editedResponseRu: m.editedResponseRu, caseStage: m.caseStage };
     let task: Awaited<ReturnType<typeof enqueueSendTask>>;
     try {
-      if (shown !== stored) await prisma.buyerMessage.update({ where: { id: m.id }, data: { editedResponse: shown } });
+      if (shown !== stored) await prisma.buyerMessage.update({ where: { id: m.id }, data: { editedResponse: shown, editedResponseRu: null } });
       m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
       if (!m) throw new Error("Buyer message not found");
       assertActiveCsStore(m.storeIndex);
@@ -256,7 +254,7 @@ export async function cardAction(
       // owner found them — a text he picked must not stay on the case as if
       // it were the card's own.
       await prisma.csCard.updateMany({ where: { id: cardId, status: "APPROVED" }, data: { status: card.status, decision: card.decision, decidedAt: card.decidedAt, ownerComment: card.ownerComment } });
-      await prisma.buyerMessage.updateMany({ where: { id: card.buyerMessageId, editedResponse: shown }, data: { editedResponse: before.editedResponse } });
+      await prisma.buyerMessage.updateMany({ where: { id: card.buyerMessageId, editedResponse: shown }, data: { editedResponse: before.editedResponse, editedResponseRu: before.editedResponseRu } });
       throw e;
     }
     // The approval stands from here on: the record of how it was made must
@@ -271,29 +269,22 @@ export async function cardAction(
   }
 
   const text = (comment || "").trim();
-  const marked = await prisma.csCard.updateMany({
-    where: { id: cardId, status: card.status, updatedAt: card.updatedAt },
-    data: {
-      status: action === "wrong" ? "WRONG" : "REWORK",
-      decision: action,
-      decidedAt: new Date(),
-      ownerComment: text || null,
-    },
-  });
-  if (marked.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
   if (!text) return { ok: true, askOwnerRu: ASK_COMMENT_RU };
-
+  await assertReplyCurrent(m);
+  const payload = JSON.parse(card.cardJson);
+  payload.feedbackDraftEn = draftToRevise || m.editedResponse || m.suggestedResponse || payload.draftEn || payload.feedbackDraftEn || "";
+  const problemType = m.problemType;
   const kind = action === "wrong" ? "correction" : "rework";
   const ruleId = ownerRuleId(cardId, kind, text);
-  await prisma.csOwnerRule.upsert({
-    where: { id: ruleId }, update: {},
-    create: {
-      id: ruleId,
-      text,
-      problemType: m.problemType,
-      cardId,
-      kind: action === "wrong" ? "correction" : "rework",
-    },
+  // A committed request always has both its exact base draft and its feedback,
+  // even if the background worker is interrupted before it starts.
+  await prisma.$transaction(async tx => {
+    const marked = await tx.csCard.updateMany({
+      where: { id: cardId, status: card.status, updatedAt: card.updatedAt },
+      data: { status: action === "wrong" ? "WRONG" : "REWORK", decision: action, decidedAt: new Date(), ownerComment: text, cardJson: JSON.stringify(payload) },
+    });
+    if (marked.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
+    await tx.csOwnerRule.upsert({ where: { id: ruleId }, update: {}, create: { id: ruleId, text, problemType, cardId, kind } });
   });
   if (overrideText?.trim()) {
     const { setApprovedReply } = await import("./cs-pipeline");

@@ -63,7 +63,7 @@ export function assertCardDecisionEvidence(
   card: { buyerMessageId: string; status: string; cardJson: string } | null,
   now = Date.now(),
 ) {
-  if (!card || card.buyerMessageId !== m.id || !["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED"].includes(card.status)) throw new Error("Card is no longer actionable");
+  if (!card || card.buyerMessageId !== m.id || !["PENDING", "PUBLISHED", "APPROVED"].includes(card.status)) throw new Error("Card is no longer actionable");
   const payload = JSON.parse(card.cardJson);
   if (payload.missingRu || payload.kind === "info" || !payload.draftEn) throw new Error("Card has no verified decision to send");
   if (payload.draftSource !== "owner_verbatim") {

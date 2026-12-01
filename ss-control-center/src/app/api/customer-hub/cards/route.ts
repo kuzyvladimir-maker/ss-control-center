@@ -58,12 +58,13 @@ export async function GET(request: NextRequest) {
     typeof payload?.evidenceHash === "string" && message.caseDataJson
       ? createHash("sha256").update(message.caseDataJson).digest("hex") === payload.evidenceHash
       : null;
-  const actionable = Boolean(!newerMessage && latest && ["PENDING", "PUBLISHED", "WRONG", "REWORK"].includes(latest.status) && payload && payload.kind !== "info" && payload.kind !== "alert");
+  const actionable = Boolean(!newerMessage && latest && (["PENDING", "PUBLISHED"].includes(latest.status) || (["WRONG", "REWORK"].includes(latest.status) && !latest.ownerComment)) && payload?.cardId === latest.id && payload.kind !== "info" && payload.kind !== "alert");
   return NextResponse.json(
     {
       message: { id: message.id, amazonOrderId: message.amazonOrderId, customerName: buyerName, status: message.status, responseSentAt: message.responseSentAt, responseSentVia: message.responseSentVia, caseStage: message.caseStage, deadline: new Date(siblings[0].at.getTime() + 24 * 3600_000).toISOString() },
       // The exact text an approval would send: the owner's own edit wins over the draft.
       finalReply: (message.editedResponse || message.suggestedResponse || "").trim() || null,
+      finalReplyRu: (message.editedResponse ? message.editedResponseRu : message.suggestedResponseRu) || null,
       card: latest
         ? { id: latest.id, version: latest.version, status: latest.status, createdAt: latest.createdAt, publishedAt: latest.publishedAt, decision: latest.decision, decidedAt: latest.decidedAt, ownerComment: latest.ownerComment, payload }
         : null,
