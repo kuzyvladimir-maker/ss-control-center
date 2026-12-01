@@ -44,6 +44,9 @@ interface ProcurementWarning {
   message: string;
 }
 
+import type { MissingInVeeqoOrder } from "@/lib/procurement/still-frozen-missing";
+import { ChannelMark } from "@/lib/channel-brands";
+
 const SORT_TABS: FilterTab<SortKey>[] = [
   { id: "shipBy", label: "By urgency" },
   { id: "title", label: "By title" },
@@ -107,6 +110,10 @@ export default function ProcurementPage() {
   // a line id shared by two orders). Their items are NOT shown as cards —
   // a guessed product once got bought for the wrong order (2026-11-17).
   const [warnings, setWarnings] = useState<ProcurementWarning[]>([]);
+  // Paid Still Frozen orders Veeqo never imported — shown read-only so they
+  // are still bought (Still Frozen #1005, 2026-11-30).
+  const [missingInVeeqo, setMissingInVeeqo] = useState<MissingInVeeqoOrder[]>([]);
+  const [missingInVeeqoError, setMissingInVeeqoError] = useState<string | null>(null);
   const [sort, setSort] = useState<SortKey>("shipBy");
   const [lastSync, setLastSync] = useState<Date | null>(null);
   // Live Walmart-side cancellation flags keyed by Veeqo order number
@@ -184,6 +191,8 @@ export default function ProcurementPage() {
       const newCards: ProcurementOrderCard[] = data.cards;
       setCards(newCards);
       setWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+      setMissingInVeeqo(Array.isArray(data.missingInVeeqo) ? data.missingInVeeqo : []);
+      setMissingInVeeqoError(typeof data.missingInVeeqoError === "string" ? data.missingInVeeqoError : null);
       setLastSync(new Date());
 
       // Background-load store priorities for the SKUs we just received.
@@ -958,12 +967,47 @@ export default function ProcurementPage() {
         </div>
       )}
 
+      {missingInVeeqoError && (
+        <div className="mb-3 flex items-center gap-2 rounded-lg border border-warn/30 bg-warn-tint px-3 py-2 text-[12.5px] text-warn">
+          <AlertCircle size={16} className="shrink-0" /> {missingInVeeqoError}
+        </div>
+      )}
+      {missingInVeeqo.map((order) => (
+        <section key={order.shopifyOrderId} aria-label={`Still Frozen ${order.orderNumber}`}
+          className="mb-3 overflow-hidden rounded-lg border border-warn/40 bg-surface">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-rule bg-warn-tint px-4 py-2.5 text-[12.5px]">
+            <ChannelMark channel="still-frozen" />
+            <span className="font-semibold text-ink">Still Frozen {order.orderNumber}</span>
+            <span className="text-warn">Paid in Shopify · not in Veeqo yet</span>
+            {order.shipDate && <span className="text-ink-2">Ship date {order.shipDate}</span>}
+            <a className="ml-auto text-[12px] font-medium text-ink-2 underline underline-offset-2 hover:text-ink"
+              href={`https://admin.shopify.com/store/a3de02-41/orders/${order.shopifyOrderId}`}
+              target="_blank" rel="noreferrer">Open in Shopify</a>
+          </div>
+          <ul className="divide-y divide-rule">
+            {order.items.map((item) => (
+              <li key={item.sku} className="px-4 py-3">
+                <div className="text-[14px] text-ink">{item.title}</div>
+                <div className="mt-1 text-[11.5px] text-ink-3">SKU: {item.sku}</div>
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-ink-2">
+                  <span className="rounded-md bg-green-soft px-2 py-1 text-[13px] font-semibold text-green-ink">Buy: {item.buy} pcs</span>
+                  <span>{item.quantity} × {item.packLabel ?? item.variantTitle}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className="border-t border-rule px-4 py-2 text-[11.5px] text-ink-3">
+            Veeqo has not imported this order, so it cannot be marked bought here or shipped from /shipping. Buy from this list; the regular card replaces it once Veeqo imports the order.
+          </p>
+        </section>
+      ))}
+
       {loading && cards.length === 0 ? (
         <div className="flex items-center justify-center gap-2 rounded-lg border border-rule bg-surface px-4 py-12 text-[13px] text-ink-3">
           <Loader2 size={16} className="animate-spin" />
           Loading the list from Veeqo…
         </div>
-      ) : !loading && cards.length === 0 && !error ? (
+      ) : !loading && cards.length === 0 && !error && missingInVeeqo.length === 0 ? (
         <div className="rounded-lg border border-rule bg-surface px-4 py-12 text-center text-[13px] text-ink-3">
           The list is empty — everything is bought
         </div>

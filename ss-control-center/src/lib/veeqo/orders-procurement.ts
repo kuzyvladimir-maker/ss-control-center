@@ -1,4 +1,11 @@
-import { veeqoFetch } from "./client";
+import { fetchOrdersInRange, veeqoFetch } from "./client";
+import { readStillFrozenOpenOrders } from "@/lib/still-frozen/order";
+import {
+  missingImportCandidates,
+  toMissingInVeeqo,
+  veeqoHasOrder,
+  type MissingInVeeqoOrder,
+} from "@/lib/procurement/still-frozen-missing";
 import {
   getStillFrozenOrder,
   type StillFrozenOrderDetails,
@@ -391,6 +398,8 @@ export async function buildProcurementCardsFromOrders(
 export async function fetchProcurementCardsWithWarnings(): Promise<{
   cards: ProcurementCard[];
   warnings: ProcurementWarning[];
+  missingInVeeqo: MissingInVeeqoOrder[];
+  missingInVeeqoError?: string;
 }> {
   const allOrders: VeeqoOrder[] = [];
   let page = 1;
@@ -406,7 +415,42 @@ export async function fetchProcurementCardsWithWarnings(): Promise<{
     if (page > 50) break; // safety cap
   }
 
-  return buildProcurementCardsFromOrders(allOrders, { anchorAmazon: true });
+  const [built, missing] = await Promise.all([
+    buildProcurementCardsFromOrders(allOrders, { anchorAmazon: true }),
+    stillFrozenMissingFromVeeqo(allOrders),
+  ]);
+  return { ...built, ...missing };
+}
+
+/**
+ * Paid Still Frozen orders that Veeqo never imported. Procurement reads only
+ * Veeqo, so without this check such an order is never bought. Best-effort:
+ * an unavailable source becomes a warning, never a hidden failure.
+ */
+async function stillFrozenMissingFromVeeqo(awaiting: VeeqoOrder[]): Promise<{
+  missingInVeeqo: MissingInVeeqoOrder[];
+  missingInVeeqoError?: string;
+}> {
+  try {
+    const candidates = missingImportCandidates(await readStillFrozenOpenOrders(), new Date())
+      .filter(o => !veeqoHasOrder(awaiting, o.name));
+    if (!candidates.length) return { missingInVeeqo: [] };
+    // Confirm across every Veeqo status, so an order that Veeqo holds under
+    // another status is never reported as missing.
+    const earliest = Math.min(...candidates.map(o => Date.parse(o.createdAt!)));
+    const anyStatus = await fetchOrdersInRange({
+      createdAtMin: new Date(earliest - 6 * 3600_000).toISOString(),
+      createdAtMax: new Date().toISOString(),
+    });
+    return {
+      missingInVeeqo: candidates
+        .filter(o => !veeqoHasOrder(anyStatus, o.name))
+        .map(toMissingInVeeqo),
+    };
+  } catch (e) {
+    console.warn("[procurement] Still Frozen import check failed:", e instanceof Error ? e.message : e);
+    return { missingInVeeqo: [], missingInVeeqoError: "Still Frozen orders could not be checked against Veeqo. Refresh to retry." };
+  }
 }
 
 /**

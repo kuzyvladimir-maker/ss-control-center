@@ -11,7 +11,9 @@ END = instant("2026-12-01T04:59:59.999Z")
 
 def order(i, date, **changes):
     return {"legacyResourceId": str(i), "name": f"#{i}", "createdAt": date, "cancelledAt": None,
-            "test": False, "subtotalLineItemsQuantity": 2, "displayFulfillmentStatus": "UNFULFILLED",
+            "test": False, "lineItems": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"sku": "SF-DLV-NY-0091", "quantity": 1, "product": {"productType": "SF delivery code"}},
+                {"sku": "SF-14653909-S", "quantity": 1, "product": {"productType": "Desserts"}}]}, "displayFulfillmentStatus": "UNFULFILLED",
             "totalPriceSet": {"shopMoney": {"amount": "42.28", "currencyCode": "USD"}}, **changes}
 
 
@@ -33,6 +35,7 @@ class Sales(unittest.TestCase):
                          [("1", "Unshipped", 42.28), ("3", "Cancelled", 42.28)])
         self.assertEqual(post.call_args.kwargs["json"]["variables"]["after"], "next")
         self.assertEqual(set(rows[0]), {"id", "number", "status", "units", "date", "total"})
+        self.assertEqual(rows[0]["units"], 1)  # delivery code is not a product sold
 
     @patch("still_frozen_sales.requests.Session")
     def test_incomplete_or_wrong_currency_is_not_an_empty_result(self, session):

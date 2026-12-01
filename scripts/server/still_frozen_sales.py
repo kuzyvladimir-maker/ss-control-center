@@ -9,8 +9,10 @@ import requests
 
 SALES = """query SalesOrders($search: String!, $after: String) {
   orders(first: 100, sortKey: CREATED_AT, query: $search, after: $after) {
-    nodes { legacyResourceId name createdAt cancelledAt test subtotalLineItemsQuantity
-            displayFulfillmentStatus totalPriceSet { shopMoney { amount currencyCode } } }
+    nodes { legacyResourceId name createdAt cancelledAt test
+            displayFulfillmentStatus totalPriceSet { shopMoney { amount currencyCode } }
+            lineItems(first: 100) { nodes { sku quantity product { productType } }
+                                    pageInfo { hasNextPage } } }
     pageInfo { endCursor hasNextPage }
   }
 }"""
@@ -23,6 +25,19 @@ def instant(text):
     if date.tzinfo is None:
         raise ValueError("Timezone required")
     return date.astimezone(timezone.utc)
+
+
+def is_service_line(line):
+    """SF-DLV-* cooler / delivery code: priced into the order, not a product sold."""
+    product_type = ((line.get("product") or {}).get("productType") or "").strip().lower()
+    return (line.get("sku") or "").strip().lower().startswith("sf-dlv-") or product_type == "sf delivery code"
+
+
+def product_units(order):
+    items = order["lineItems"]
+    if items["pageInfo"]["hasNextPage"]:
+        raise RuntimeError("Incomplete order lines")
+    return sum(int(line["quantity"]) for line in items["nodes"] if not is_service_line(line))
 
 
 def project(order):
@@ -38,7 +53,7 @@ def project(order):
     return {"id": str(order["legacyResourceId"]), "number": order["name"],
             "date": order["createdAt"], "total": float(total),
             "status": "Cancelled" if order["cancelledAt"] else status,
-            "units": order["subtotalLineItemsQuantity"]}
+            "units": product_units(order)}
 
 
 def read_sales(start, end, shop):

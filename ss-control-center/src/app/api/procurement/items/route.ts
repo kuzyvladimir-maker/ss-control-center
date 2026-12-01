@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const { cards, warnings } = await fetchProcurementCardsWithWarnings();
+    const { cards, warnings, missingInVeeqo, missingInVeeqoError } = await fetchProcurementCardsWithWarnings();
 
     // Default sort: most-urgent ship-by first; orders with no ship-by date
     // sink to the bottom.
@@ -19,7 +19,7 @@ export async function GET() {
         procurementShipBySortKey(a.shipBy) - procurementShipBySortKey(b.shipBy),
     );
 
-    return NextResponse.json({ cards, total: cards.length, warnings });
+    return NextResponse.json({ cards, total: cards.length, warnings, missingInVeeqo, missingInVeeqoError });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : "Unknown error";
     console.error("[procurement/items] error", e);
