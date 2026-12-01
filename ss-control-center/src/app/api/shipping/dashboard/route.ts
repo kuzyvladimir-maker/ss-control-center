@@ -588,9 +588,14 @@ export async function GET(request?: NextRequest) {
 
       const items = orderItems.get(o.id) ?? [];
       const itemsWithType = items.map((i) => {
+        // Still Frozen sells only frozen food (the SF-DLV cooler line ships
+        // with it), so the whole channel is Frozen — same idea as Walmart=Dry
+        // (owner, 2026-12-01). A manual SkuTemperatureClass still wins.
         const tagType = walmartChannelForType
           ? "Dry"
-          : productType(i.productId ?? undefined);
+          : channelKey === "still-frozen"
+            ? "Frozen"
+            : productType(i.productId ?? undefined);
         // Walmart stays Dry whatever the class (cold is forbidden there).
         const cls = cardItemClass({
           tagType,

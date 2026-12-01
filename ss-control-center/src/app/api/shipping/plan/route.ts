@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { prisma, prismaBulk } from "@/lib/prisma";
 import {
   fetchAllOrders,
@@ -439,6 +440,10 @@ export async function GET(request: NextRequest) {
       const isMergedAmazon = channel === "Merged Orders";
       const isAmazon = channelType === "amazon" || isMergedAmazon;
       const isWalmart = channelType === "walmart";
+      // Still Frozen (Shopify channel 1212612) sells only frozen food: an
+      // untagged product there is Frozen, never the non-Amazon Dry default
+      // (owner, 2026-12-01). The manual SkuTemperatureClass still wins below.
+      const isStillFrozen = salesChannelKey(order.channel, order.channel_id) === "still-frozen";
       // Everything else (eBay, TikTok, Shopify, Etsy, direct…) rate-shops
       // through Veeqo just like Amazon — same /shipping/rates endpoint,
       // same selectBestRate logic. We default to the Amazon-style path
@@ -492,6 +497,8 @@ export async function GET(request: NextRequest) {
 
         if (localOverride) {
           productType = localOverride;
+        } else if (isStillFrozen) {
+          productType = "Frozen";
         } else {
           try {
             if (productId) {
