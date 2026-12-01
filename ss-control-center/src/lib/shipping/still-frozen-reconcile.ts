@@ -34,9 +34,63 @@ export function applyStillFrozenSchedule<
   };
 }
 
+type CardClass = "Frozen" | "Chilled" | "Dry";
+
+/**
+ * Temperature class from a Still Frozen product's canon: the Shopify metafield
+ * custom.temp ("frozen", "chilled", …). The catalog holds frozen AND chilled
+ * products, so the channel alone never decides. Null when the product has no
+ * temp — the line then stays untyped.
+ */
+export function stillFrozenProductClass(temp: string | null | undefined): CardClass | null {
+  const t = String(temp ?? "").toLowerCase();
+  if (/chill|refrigerat/.test(t)) return "Chilled";
+  if (/frozen/.test(t)) return "Frozen";
+  if (/\bdry\b|shelf[- ]stable|pantry|ambient/.test(t)) return "Dry";
+  return null;
+}
+
+type ClassedItem = { sku: string; knownType: string | null; tempClass?: CardClass | null };
+
+function classFields(c: CardClass): { knownType: "Frozen" | "Dry"; tempClass: CardClass } {
+  // knownType keeps its cold-chain vs dry meaning (see temp-class/card-class.ts).
+  return { knownType: c === "Dry" ? "Dry" : "Frozen", tempClass: c };
+}
+
+/**
+ * Fill the class of untagged Still Frozen lines from product evidence only.
+ * A Veeqo tag or manual class already on the item always wins. The SF-DLV
+ * delivery line (cooler + gel ice) is a service line: it takes the strictest
+ * class of the order's real products, and only once all of them are known.
+ */
+export function applyStillFrozenLineClasses<T extends ClassedItem>(
+  items: T[],
+  lines: ReadonlyArray<{ sku: string; productType: string; temp?: string }>,
+): T[] {
+  const typeBySku = new Map(lines.map((l) => [l.sku.trim(), l.productType]));
+  const tempBySku = new Map(lines.map((l) => [l.sku.trim(), l.temp ?? ""]));
+  const isDelivery = (i: T) => isStillFrozenDeliveryLine(i.sku, typeBySku.get(i.sku.trim()) ?? "");
+  const known = (i: T): CardClass | null =>
+    i.tempClass ?? (i.knownType === "Frozen" || i.knownType === "Dry" ? i.knownType : null);
+
+  const products = items.map((i) => {
+    if (isDelivery(i) || known(i)) return i;
+    const c = stillFrozenProductClass(tempBySku.get(i.sku.trim()));
+    return c ? { ...i, ...classFields(c) } : i;
+  });
+  const real = products.filter((i) => !isDelivery(i));
+  const realClasses = real.map(known);
+  if (real.length === 0 || realClasses.some((c) => c == null)) return products;
+  const strictest: CardClass = realClasses.includes("Frozen")
+    ? "Frozen"
+    : realClasses.includes("Chilled") ? "Chilled" : "Dry";
+  return products.map((i) => (isDelivery(i) && !known(i) ? { ...i, ...classFields(strictest) } : i));
+}
+
 export function isStillFrozenDeliveryLine(sku: string, productType: string): boolean {
   if (/^SF-DLV-/i.test(sku.trim())) return true;
-  return productType.trim().toLowerCase() === "shipping_delivery_code";
+  const t = productType.trim().toLowerCase();
+  return t === "sf delivery code" || t === "shipping_delivery_code";
 }
 
 export interface MissingStillFrozenDashboardOrder {
@@ -64,8 +118,8 @@ export interface MissingStillFrozenDashboardOrder {
     productTitle: string;
     quantity: number;
     imageUrl: string | null;
-    knownType: "Frozen";
-    tempClass: "Frozen";
+    knownType: "Frozen" | "Dry" | null;
+    tempClass: CardClass | null;
   }>;
   packingSignature: null;
   packingProfileFound: null;
@@ -113,7 +167,7 @@ export function buildMissingStillFrozenOrders(
       (l) => !isStillFrozenDeliveryLine(l.sku, l.productType),
     );
     const chosenLines = nonDelivery.length > 0 ? nonDelivery : sf.lines;
-    const items = chosenLines.map((l) => ({
+    const rawItems = chosenLines.map((l) => ({
       sku: l.sku,
       productId: null,
       productTitle: l.variantTitle
@@ -121,9 +175,11 @@ export function buildMissingStillFrozenOrders(
         : l.title || l.sku,
       quantity: l.quantity,
       imageUrl: l.imageUrl,
-      knownType: "Frozen" as const,
-      tempClass: "Frozen" as const,
+      knownType: null as "Frozen" | "Dry" | null,
+      tempClass: null as CardClass | null,
     }));
+    // Class from each product's canon temp (custom.temp), never from the channel.
+    const items = applyStillFrozenLineClasses(rawItems, sf.lines);
 
     result.push({
       orderId: `shopify-sf:${sf.legacyResourceId}`,

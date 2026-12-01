@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { parseStillFrozenOpenOrders } from "@/lib/still-frozen/order";
 import {
+  applyStillFrozenLineClasses,
   applyStillFrozenSchedule,
   buildMissingStillFrozenOrders,
   normalizeOrderNumKey,
@@ -70,7 +71,7 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
               variantTitle: "Multipack of 6",
               quantity: 1,
               imageUrl: "https://cdn.shopify.com/cass.jpg",
-              product: { productType: "Frozen Food" },
+              product: { productType: "Sides & Potatoes", temp: { value: "frozen" } },
               customAttributes: [],
             },
           ],
@@ -88,7 +89,7 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
         shippingService: "Frozen 2-day delivery",
         shippingPrice: 0,
         riskLevel: "LOW",
-        dest: { city: "Queens Village", state: "NY", country: "US" },
+        dest: { city: "Testtown", state: "NY", country: "US" },
         customAttributes: [
           { key: "Ship date", value: "2026-12-09" },
           { key: "Arrival date", value: "2026-12-11" },
@@ -102,7 +103,7 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
               variantTitle: "Multipack of 3",
               quantity: 1,
               imageUrl: null,
-              product: { productType: "Frozen Food" },
+              product: { productType: "Desserts", temp: { value: "frozen" } },
               customAttributes: [],
             },
           ],
@@ -126,6 +127,7 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
   assert.equal(missing[0].shopifyRiskLevel, "MEDIUM");
   assert.equal(missing[0].items.length, 1);
   assert.equal(missing[0].items[0].sku, "SF-15973710215-M");
+  assert.equal(missing[0].items[0].tempClass, "Frozen");
   assert.match(missing[0].items[0].productTitle, /Sweet Potato and Praline Casserole.*Multipack of 6/);
 
   const buckets = recomputeTimeBuckets([
@@ -133,4 +135,45 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
     ...missing,
   ]);
   assert.deepEqual(buckets, { overdue: 0, today: 0, tomorrow: 1, dayafter: 0, later: 1 });
+});
+
+test("Still Frozen lines take temperature from the product canon, never from the channel", () => {
+  const item = (sku: string, knownType: string | null = null) => ({ sku, knownType, tempClass: null });
+  // #1004: frozen product + SF-DLV cooler line → both Frozen, nothing Untyped.
+  const a = applyStillFrozenLineClasses(
+    [item("SF-DLV-NY-0091"), item("SF-14653909-S")],
+    [
+      { sku: "SF-DLV-NY-0091", productType: "SF delivery code", temp: "" },
+      { sku: "SF-14653909-S", productType: "Desserts", temp: "frozen" },
+    ],
+  );
+  assert.deepEqual(a.map((i) => i.tempClass), ["Frozen", "Frozen"]);
+  assert.deepEqual(a.map((i) => i.knownType), ["Frozen", "Frozen"]);
+
+  // A chilled product stays Chilled; the cooler line follows the order.
+  const b = applyStillFrozenLineClasses(
+    [item("SF-DLV-FL-1"), item("SF-CHILL-1")],
+    [
+      { sku: "SF-DLV-FL-1", productType: "SF delivery code", temp: "" },
+      { sku: "SF-CHILL-1", productType: "Dairy", temp: "chilled" },
+    ],
+  );
+  assert.deepEqual(b.map((i) => i.tempClass), ["Chilled", "Chilled"]);
+
+  // No canon temp → stays untyped (and so does the cooler line).
+  const c = applyStillFrozenLineClasses(
+    [item("SF-DLV-FL-1"), item("SF-X")],
+    [
+      { sku: "SF-DLV-FL-1", productType: "SF delivery code", temp: "" },
+      { sku: "SF-X", productType: "Desserts", temp: "" },
+    ],
+  );
+  assert.deepEqual(c.map((i) => i.tempClass), [null, null]);
+
+  // A Veeqo tag already on the item wins over the canon.
+  const d = applyStillFrozenLineClasses(
+    [item("SF-Y", "Dry")],
+    [{ sku: "SF-Y", productType: "Desserts", temp: "frozen" }],
+  );
+  assert.equal(d[0].knownType, "Dry");
 });

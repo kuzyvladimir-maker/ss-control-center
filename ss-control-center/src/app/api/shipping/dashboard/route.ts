@@ -4,6 +4,7 @@ import { shippingGiftDetails } from "@/lib/shipping/still-frozen-label";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { readStillFrozenOpenOrders } from "@/lib/still-frozen/order";
 import {
+  applyStillFrozenLineClasses,
   applyStillFrozenSchedule,
   buildMissingStillFrozenOrders,
   normalizeOrderNumKey,
@@ -588,14 +589,9 @@ export async function GET(request?: NextRequest) {
 
       const items = orderItems.get(o.id) ?? [];
       const itemsWithType = items.map((i) => {
-        // Still Frozen sells only frozen food (the SF-DLV cooler line ships
-        // with it), so the whole channel is Frozen — same idea as Walmart=Dry
-        // (owner, 2026-12-01). A manual SkuTemperatureClass still wins.
         const tagType = walmartChannelForType
           ? "Dry"
-          : channelKey === "still-frozen"
-            ? "Frozen"
-            : productType(i.productId ?? undefined);
+          : productType(i.productId ?? undefined);
         // Walmart stays Dry whatever the class (cold is forbidden there).
         const cls = cardItemClass({
           tagType,
@@ -853,8 +849,14 @@ export async function GET(request?: NextRequest) {
     const todayYmd = todayPacific();
     const rawOrdersById = new Map(veeqoOrders.map((order) => [String(order.id), order]));
     const enrichedOrders = await Promise.all(orders.map(async (order) => {
-      const gift = await shippingGiftDetails(rawOrdersById.get(order.orderId));
-      return applyStillFrozenSchedule({ ...order, ...gift }, todayYmd);
+      const { stillFrozenLines, ...gift } = await shippingGiftDetails(rawOrdersById.get(order.orderId));
+      // Untagged Still Frozen lines take their class from the product's
+      // canon temp (Shopify custom.temp; the catalog has frozen AND chilled); SF-DLV is a service
+      // line. Channel membership alone never sets a temperature.
+      const items = order.channelKind === "still-frozen" && stillFrozenLines
+        ? applyStillFrozenLineClasses(order.items, stillFrozenLines)
+        : order.items;
+      return applyStillFrozenSchedule({ ...order, ...gift, items }, todayYmd);
     }));
 
     // Reconcile open Still Frozen Shopify orders missing from Veeqo (e.g. #1005)

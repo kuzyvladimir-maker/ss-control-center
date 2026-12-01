@@ -6,6 +6,9 @@ export interface StillFrozenLine {
   sku: string;
   variantTitle: string;
   productType: string;
+  // Product canon temperature from the Shopify metafield custom.temp
+  // ("frozen", "chilled", …); "" when the product has none.
+  temp: string;
   title: string;
 }
 
@@ -82,6 +85,7 @@ export function parseStillFrozenOrder(raw: unknown): StillFrozenOrderDetails {
       id: lineId(line.id), sku: string(line.sku),
       variantTitle: string(line.variantTitle ?? line.variant_title),
       productType: string(record(line.product).productType ?? line.product_type),
+      temp: string(record(record(line.product).temp).value).trim().toLowerCase(),
       title: string(line.title),
     };
   });
@@ -194,6 +198,7 @@ export function parseStillFrozenOpenOrders(raw: unknown): StillFrozenOpenOrder[]
         sku: string(l.sku),
         variantTitle: string(l.variantTitle),
         productType: string(record(l.product).productType),
+        temp: string(record(record(l.product).temp).value).trim().toLowerCase(),
         title: string(l.title),
       };
       return {

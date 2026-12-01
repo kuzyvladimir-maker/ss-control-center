@@ -21,13 +21,16 @@ export function stillFrozenLabelBlock(
 export type ShippingGiftSummary = Pick<StillFrozenOrderDetails, "gift" | "hidePrices" | "shipDate" | "arrivalDate">;
 
 // Brief display-only cache. Purchase and print actions always read the order again.
-const summaries = new Map<string, { details: ShippingGiftSummary; expires: number }>();
+// `lines` (SKU + Shopify product type) is server-side only: /api/shipping/dashboard
+// uses it to classify untagged Still Frozen lines and never sends it to the page.
+type LineType = Pick<StillFrozenOrderDetails["lines"][number], "sku" | "productType" | "temp">;
+const summaries = new Map<string, { details: ShippingGiftSummary; lines: LineType[]; expires: number }>();
 
 export async function shippingGiftDetails(order: unknown) {
   const id = order && typeof order === "object" && "id" in order ? String(order.id) : "";
   const cached = id && summaries.get(id);
   if (cached && cached.expires > Date.now()) {
-    return { stillFrozen: cached.details, stillFrozenUnavailable: false };
+    return { stillFrozen: cached.details, stillFrozenUnavailable: false, stillFrozenLines: cached.lines };
   }
   try {
     const details = await getStillFrozenOrder(order);
@@ -37,13 +40,14 @@ export async function shippingGiftDetails(order: unknown) {
       shipDate: details.shipDate,
       arrivalDate: details.arrivalDate,
     };
+    const lines: LineType[] = (details?.lines ?? []).map((l) => ({ sku: l.sku, productType: l.productType, temp: l.temp }));
     if (id && stillFrozen) {
       if (summaries.size >= 200) summaries.delete(summaries.keys().next().value!);
-      summaries.set(id, { details: stillFrozen, expires: Date.now() + 30_000 });
+      summaries.set(id, { details: stillFrozen, lines, expires: Date.now() + 30_000 });
     }
-    return { stillFrozen, stillFrozenUnavailable: false };
+    return { stillFrozen, stillFrozenUnavailable: false, stillFrozenLines: details ? lines : null };
   } catch {
-    return { stillFrozen: null, stillFrozenUnavailable: true };
+    return { stillFrozen: null, stillFrozenUnavailable: true, stillFrozenLines: null };
   }
 }
 

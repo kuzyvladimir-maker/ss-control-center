@@ -9,7 +9,7 @@ import requests
 ORDER_ATTRIBUTES = {"Gift", "Hide prices on packing slip", "Gift note", "From",
                     "Arrival day", "Arrival date", "Ship date"}
 LINE_PAGE = """lineItems(first: 40, after: $after) {
-  nodes { id sku title variantTitle product { productType } customAttributes { key value } }
+  nodes { id sku title variantTitle product { productType temp: metafield(namespace: "custom", key: "temp") { value } } customAttributes { key value } }
   pageInfo { hasNextPage endCursor }
 }"""
 SEARCH = """query FindPackingOrder($search: String!, $after: String) {
@@ -19,7 +19,7 @@ MORE = """query MorePackingLines($id: ID!, $after: String!) {
   order(id: $id) { id """ + LINE_PAGE + """ }
 }"""
 OPEN_LINE_PAGE = """lineItems(first: 40, after: $lineAfter) {
-  nodes { id sku title variantTitle quantity image { url } product { productType } customAttributes { key value } }
+  nodes { id sku title variantTitle quantity image { url } product { productType temp: metafield(namespace: "custom", key: "temp") { value } } customAttributes { key value } }
   pageInfo { hasNextPage endCursor }
 }"""
 OPEN_ORDERS = """query OpenStillFrozenOrders($after: String, $lineAfter: String) {
