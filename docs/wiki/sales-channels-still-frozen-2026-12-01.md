@@ -38,4 +38,7 @@ updated: 2026-12-01
 ## Open owner decision: where to buy Still Frozen labels
 - Amazon Buy Shipping / A-to-z protection applies only to Amazon orders — not to Shopify orders shipped via Veeqo.
 - Shopify Shipping: up to $200 included insurance on eligible US labels (Grow+ plan with Shopify Payments; UPS/USPS services up to $100); claims via Shopify/Shipsurance.
-- Spoilage from delay is generally not covered by carriers for perishables. Recommendation shown to owner: buy via the Still Frozen Shopify store (same path as NAN Health).
+- Spoilage from delay is generally not covered by carriers for perishables.
+- **Correction (2026-12-01 10:55 ET):** Still Frozen is on the Shopify **Basic** plan (Admin API `shop.plan.displayName`), so the $200 included Shopify insurance does NOT apply. Veeqo and Shopify Shipping then give the same base carrier coverage; the earlier recommendation "buy via Shopify" was withdrawn.
+- Owner's words (2026-12-01, given before the correction): «Мы делаем тогда синхронизацию и интеграцию нашего Шупифай в наш командный центр». Shown the corrected fact and asked to confirm: keep Veeqo (live today) vs build Shopify-admin buying like NAN (browser automation, needs a Still Frozen admin session, no extra insurance on Basic).
+- #1005 Veeqo import: Jackie asked (group ss-control-center, 2026-12-01 10:54 ET) to find the cause and re-import via Veeqo's own import — never create it manually (duplicate risk).
