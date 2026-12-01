@@ -305,11 +305,13 @@ test("card action and auto-send routes wire wake on auto approvals, send_mode=au
   );
   assert.match(cardRoute, /cardSendMode\(id,\s*sendMode,\s*actor\)/);
   assert.match(cardRoute, /cardAction\(/);
-  assert.equal(
-    (cardRoute.match(/if\s*\(result\.ok\s*&&\s*result\.sendMode\s*===\s*"auto"\)\s*await\s*wakeCustomerHubSender\(\)/g) ?? []).length,
-    2,
-    "both send_mode=auto and approve with sendMode=auto trigger wakeCustomerHubSender",
-  );
+  const decisions = await readFile(new URL("../cs-cards.ts", import.meta.url), "utf8");
+  const wake = 'if (mode === "auto") await wakeCustomerHubSender()';
+  assert.equal(decisions.split(wake).length - 1, 2);
+  assert.ok(decisions.indexOf(wake) > decisions.indexOf("await setSendMode("));
+  assert.ok(decisions.lastIndexOf(wake) > decisions.indexOf("await enqueueSendTask("));
+  assert.ok(decisions.lastIndexOf(wake) < decisions.indexOf("await learnOwnerReply("));
+  assert.doesNotMatch(cardRoute, /wakeCustomerHubSender/, "one wake for one persisted decision");
 
   const switchRoute = await readFile(
     new URL("../../../app/api/customer-hub/auto-send/route.ts", import.meta.url),

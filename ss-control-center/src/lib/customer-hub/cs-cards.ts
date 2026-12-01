@@ -12,6 +12,7 @@ import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
 import { prisma } from "@/lib/prisma";
 import { enqueueSendTask, normalizeBody, setSendMode, type SendMode } from "./cs-tasks";
 import { autoSendState, sendTransportEnabled } from "./send-verification";
+import { wakeCustomerHubSender } from "./send-wake";
 import { learnOwnerReply, ownerRuleId } from "./owner-learning";
 import { ALERT_CARD_MESSAGE_ID, urgencyOf } from "./inbox-watch";
 
@@ -156,6 +157,7 @@ export async function cardSendMode(cardId: string, mode: SendMode, actor: string
   // The task must still carry the text the card shows as approved.
   if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== normalizeBody(String(JSON.parse(task.payloadJson).body))) throw new Error("The reply text changed after the approval — approve it again");
   const changed = await setSendMode(task.id, mode, actor);
+  if (mode === "auto") await wakeCustomerHubSender();
   return { ok: true, taskId: changed.id, sendMode: mode, noteRu: await sendNoteRu(mode) };
 }
 
@@ -256,6 +258,8 @@ export async function cardAction(
       await prisma.buyerMessage.updateMany({ where: { id: card.buyerMessageId, editedResponse: shown }, data: { editedResponse: before.editedResponse, editedResponseRu: before.editedResponseRu } });
       throw e;
     }
+    // Dispatch the durable approval before learning from the edit or loading the UI note.
+    if (mode === "auto") await wakeCustomerHubSender();
     // The approval stands from here on: the record of how it was made must
     // not be able to undo it.
     try {

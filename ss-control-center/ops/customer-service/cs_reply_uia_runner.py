@@ -97,6 +97,17 @@ def _read_local_state(task_id):
 def retry_ready_at(task, *, state=None):
     ready_times = []
     hub_result = _parse_json_object(task.get('resultJson'))
+    # A technical retry is scheduled by the Hub on the original approval. Its
+    # first attempt is due immediately, including for a verified cleared draft.
+    local = _read_local_state(task['id']) if state is None else state
+    scheduled = hub_result.get('retryAt')
+    if scheduled is None and local.get('notAttemptedApprovedAt') == task.get('approvedAt'):
+        scheduled = local.get('retryAt')
+    if isinstance(scheduled, str):
+        try:
+            return sender.timestamp(scheduled)
+        except ValueError:
+            pass  # Old or incomplete metadata must not stall unrelated approvals.
     hub_count = hub_result.get('notAttempted')
     hub_at = hub_result.get('at')
     if type(hub_count) is int and hub_count >= 1 and isinstance(hub_at, str):
@@ -105,7 +116,6 @@ def retry_ready_at(task, *, state=None):
         except (AttributeError, TypeError, ValueError):
             pass
 
-    local = _read_local_state(task['id']) if state is None else state
     # A fresh owner approval (or send_mode='auto' switch) updates approvedAt.
     if local.get('notAttemptedApprovedAt') == task.get('approvedAt'):
         local_count = local.get('notAttemptedCount')
@@ -184,7 +194,11 @@ def report_claim(path, state, task_id):
     prior_count = state.pop('priorNotAttemptedCount', 0)
     approved_at = state.pop('claimedApprovedAt', None)
     state['completed'] = report['outcome']
-    if report['outcome'] == 'NOT_ATTEMPTED':
+    retry_at = returned.get('retryAt') if returned.get('stage') == 'requeued' else None
+    if isinstance(retry_at, str):
+        state['retryAt'] = retry_at
+        state['notAttemptedApprovedAt'] = approved_at
+    elif report['outcome'] == 'NOT_ATTEMPTED':
         hub_count = returned.get('notAttempted')
         state['notAttemptedCount'] = hub_count if type(hub_count) is int and hub_count >= 1 else prior_count + 1
         state['notAttemptedAt'] = now_utc().isoformat()
@@ -194,6 +208,8 @@ def report_claim(path, state, task_id):
         state.pop('notAttemptedAt', None)
         state.pop('notAttemptedApprovedAt', None)
     sender.save(path, state)
+    if isinstance(retry_at, str) and returned.get('retryNow') is True:
+        rearm_wake_marker()
     return report['outcome']
 
 
@@ -261,7 +277,14 @@ def run(mode, task_id=None, *, required_mode=None):
         if mode == 'dry-run':
             report = sender.supervised_dry_run(task['id'], list_tasks)
             return report['error'] if not report['result'].get('cleanupErrors') else 'cleanup_unproven'
-        result = run_live_task(task)
+        try:
+            result = run_live_task(task)
+        except sender.Refused as exc:
+            # Another claim, a stale list or an unacknowledged report belongs
+            # to this task alone. Keep its journal and try the next due reply.
+            if task_id is not None or str(exc) not in ('cs_task_claim_refused', 'claim_recovery_required'):
+                raise
+            continue
         if result in ('task_already_attempted', 'task_retry_delayed'):
             continue
         if result != 'screen_busy' and task_id is None and (
@@ -281,7 +304,14 @@ def recover_pending(task_id):
                 continue
             with sender.journal(file.stem) as (path, state):
                 if state.get('claimToken'):
-                    return recover(path, state, file.stem)
+                    try:
+                        return recover(path, state, file.stem)
+                    except sender.Refused as exc:
+                        if task_id is not None or str(exc) != 'cs_task_complete_refused':
+                            raise
+                        # A superseded claim can no longer report. Its journal
+                        # still prevents another click on this task.
+                        print('pending completion refused for ' + file.stem, file=sys.stderr)
 
 
 def run_live_task(task):

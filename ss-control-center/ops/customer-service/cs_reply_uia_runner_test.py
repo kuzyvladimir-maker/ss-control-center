@@ -65,6 +65,56 @@ class RunnerSchedulingTest(unittest.TestCase):
             execute.assert_called_once_with(t2)
         self.assertFalse(self.marker.exists(), 'marker must stay clear once the queue is drained')
 
+    def test_verified_cleared_draft_restarts_immediately_with_the_same_approval(self):
+        now = dt.datetime(2026, 12, 1, 3, tzinfo=dt.timezone.utc)
+        task = make_task('same-approval', approved_at=now.isoformat())
+        claim = dict(task, status='CLAIMED', payloadJson=json.dumps(task['payload']), claimToken='claim-one')
+        failed = dict(outcome='FAILED', result={'phase': 'fill', 'fieldEmpty': True}, error='send_center_not_hit_tested')
+        ack = dict(ok=True, stage='requeued', retryAt=now.isoformat(), retryNow=True, notAttempted=0)
+        with patch.object(runner, 'now_utc', return_value=now), \
+             patch.object(runner, 'hub', side_effect=[[task], claim, ack]), \
+             patch.object(runner, 'screen_free', return_value=True), patch.object(sender, 'execute', return_value=failed):
+            self.assertEqual(runner.run('live'), 'FAILED')
+        self.assertTrue(self.marker.is_file())
+        self.marker.unlink()
+        task['resultJson'] = json.dumps({'notAttempted': 2, 'at': now.isoformat(), 'retryAt': now.isoformat()})
+        with patch.object(runner, 'now_utc', return_value=now), \
+             patch.object(runner, 'hub', side_effect=[[task], dict(claim, claimToken='claim-two'), {'ok': True}]), \
+             patch.object(runner, 'screen_free', return_value=True), \
+             patch.object(sender, 'execute', return_value=dict(outcome='DONE', result={}, error=None)) as execute:
+            self.assertEqual(runner.run('live'), 'DONE')
+            self.assertEqual(execute.call_args.args[0]['approvedAt'], task['approvedAt'])
+        self.assertFalse(self.marker.exists())
+
+    def test_future_technical_retry_yields_the_screen_and_an_uncertain_send_never_restarts(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        task = make_task('delayed', result_json=json.dumps({'retryAt': (now + dt.timedelta(minutes=1)).isoformat()}))
+        with patch.object(runner, 'now_utc', return_value=now), patch.object(runner, 'hub', return_value=[task]) as hub:
+            self.assertEqual(runner.run('live'), 'no_eligible_task')
+            self.assertEqual(hub.call_count, 1)
+        self.assertFalse(self.marker.exists())
+        sender.STATE.mkdir(exist_ok=True)
+        sender.save(sender.STATE / 'delayed.json', {'sendIntent': now.isoformat(), 'completed': 'UNKNOWN'})
+        with patch.object(runner, 'now_utc', return_value=now + dt.timedelta(hours=1)), \
+             patch.object(runner, 'hub', return_value=[task]) as hub:
+            self.assertEqual(runner.run('live'), 'no_eligible_task')
+            self.assertEqual(hub.call_count, 1)
+
+    def test_refused_old_report_and_refused_claim_do_not_starve_another_buyer(self):
+        old, healthy = make_task('old'), make_task('healthy')
+        sender.STATE.mkdir()
+        sender.save(sender.STATE / 'old.json', {'claimToken': 'old-token', 'sendIntent': 'armed',
+                    'report': {'outcome': 'UNKNOWN', 'result': {'phase': 'send'}}})
+        gone = make_task('changed', deadline='2080-01-01T00:00:00Z')
+        claim = dict(healthy, status='CLAIMED', payloadJson=json.dumps(healthy['payload']), claimToken='new')
+        with patch.object(runner, 'hub', side_effect=[[gone, old, healthy], sender.Refused('cs_task_complete_refused'),
+                          sender.Refused('cs_task_claim_refused'), claim, {'ok': True}]), \
+             patch.object(runner, 'screen_free', return_value=True), \
+             patch.object(sender, 'execute', return_value={'outcome': 'DONE', 'error': None, 'result': {}}) as execute:
+            self.assertEqual(runner.run('live'), 'DONE')
+            self.assertEqual(execute.call_args.args[0]['id'], 'healthy')
+        self.assertEqual(runner._read_local_state('old')['sendIntent'], 'armed')
+
     def test_full_20_row_page_rearms_once_then_stops_when_empty(self):
         page = [make_task(f'task-{i:02d}', deadline=f'2026-12-01T{i:02d}:00:00Z') for i in range(20)]
         # Mark first 19 already completed locally so task-19 is the last eligible in this 20-row page.

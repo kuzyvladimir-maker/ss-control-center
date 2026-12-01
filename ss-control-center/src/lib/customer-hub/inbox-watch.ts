@@ -109,11 +109,12 @@ const MESSAGE_SELECT = {
   responseSentAt: true,
 } as const;
 
-async function openMessages(now: Date) {
+async function openMessages(now: Date, messageIds?: string[]) {
   const since = new Date(now.getTime() - LOOKBACK_DAYS * 86_400_000);
   return prisma.buyerMessage.findMany({
     where: {
       direction: "incoming",
+      ...(messageIds ? { id: { in: messageIds } } : {}),
       channel: "Amazon",
       status: { in: OPEN_STATUS },
       responseSentAt: null,
@@ -199,15 +200,15 @@ export async function loadOpenCases(now: Date, src: QueueSources): Promise<OpenC
  * conversation as `sent`. Close the hub's open messages it answers, and the
  * ones on the no-reply-needed list.
  */
-export async function syncMailClosures(now: Date, src: QueueSources): Promise<string[]> {
+export async function syncMailClosures(now: Date, src: QueueSources, messageIds?: string[]): Promise<string[]> {
   const closed: string[] = [];
-  for (const m of await openMessages(now)) {
+  for (const m of await openMessages(now, messageIds)) {
     // Each message is judged on its own evidence (case-queue.ts): the mail
     // conversation must contain this very message and a seller reply after it.
     const ev = caseEvidence(m, src);
     if (ev.mail === "answered" && ev.replyAt) {
       if (await closeMessageAnswered(m.id, new Date(ev.replyAt), "SELLER_CENTRAL")) closed.push(m.id);
-    } else if (ev.mail === "closed") {
+    } else if (!messageIds && ev.mail === "closed") {
       const note = "Ответ не требуется: ветка в списке cs_mail_ignore (почта)";
       const done = await prisma.$transaction(async (tx) => {
         if (await tx.csTask.findFirst({ where: { buyerMessageId: m.id, kind: "SEND", status: "CLAIMED" } })) return false;
@@ -220,6 +221,19 @@ export async function syncMailClosures(now: Date, src: QueueSources): Promise<st
     }
   }
   return closed;
+}
+
+/** A receipt can arrive while the sender still holds its claim. The mail upload
+ * and the subsequent UNKNOWN report both check, so either arrival order closes
+ * the case as soon as Amazon confirms the reply. This path never requeues it. */
+export async function syncSendReceipts(taskId?: string) {
+  const pending = await prisma.csTask.findMany({
+    where: { kind: "SEND", status: "UNKNOWN", storeIndex: { in: ACTIVE_CS_STORES }, ...(taskId ? { id: taskId } : {}) },
+    select: { buyerMessageId: true },
+  });
+  if (!pending.length) return [];
+  const now = new Date();
+  return syncMailClosures(now, await loadQueueSources(now), pending.map(t => t.buyerMessageId));
 }
 
 export interface MailOnlyCase {

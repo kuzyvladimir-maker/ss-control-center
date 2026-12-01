@@ -252,6 +252,8 @@ export function newerBuyerMessageInMail(m: CaseMessage, src: QueueSources): { at
   return later.length ? { at: later[later.length - 1].date } : null;
 }
 
+export class ReplyOutdated extends Error {}
+
 /**
  * A reply may be approved or sent for `m` only while the case is open AND `m`
  * is the buyer's latest word — by the hub's own rows and by the mail history,
@@ -264,9 +266,9 @@ export async function assertReplyCurrent(m: CaseMessage, src?: QueueSources): Pr
   const sources = src ?? (await loadQueueSources());
   const ev = await assertCaseOpen(m, sources);
   const newer = await newerBuyerMessages(m);
-  if (newer.length) throw new Error(`Blocked: the buyer wrote again at ${newer[newer.length - 1].at.toISOString()}, after the message this reply answers — the card is rebuilt on the new message`);
+  if (newer.length) throw new ReplyOutdated(`Blocked: the buyer wrote again at ${newer[newer.length - 1].at.toISOString()}, after the message this reply answers — the card is rebuilt on the new message`);
   const inMail = newerBuyerMessageInMail(m, sources);
-  if (inMail) throw new Error(`Blocked: Amazon mail shows a newer buyer message (${inMail.at}) that the hub has not taken in yet — wait for its card`);
+  if (inMail) throw new ReplyOutdated(`Blocked: Amazon mail shows a newer buyer message (${inMail.at}) that the hub has not taken in yet — wait for its card`);
   return ev;
 }
 
@@ -277,9 +279,9 @@ export async function assertReplyCurrent(m: CaseMessage, src?: QueueSources): Pr
  */
 export async function assertCaseOpen(m: CaseMessage, src?: QueueSources): Promise<CaseEvidence> {
   if (m.responseSentAt || ["SENT", "RESOLVED", "CLOSED"].includes(m.status))
-    throw new Error("Publication blocked: the hub already records a reply or closure for this message");
+    throw new ReplyOutdated("Publication blocked: the hub already records a reply or closure for this message");
   const ev = caseEvidence(m, src ?? (await loadQueueSources()));
-  if (ev.mail === "answered") throw new Error("Publication blocked: Amazon mail shows our reply after this buyer message");
-  if (ev.mail === "closed") throw new Error("Publication blocked: thread is on the no-reply-needed list");
+  if (ev.mail === "answered") throw new ReplyOutdated("Publication blocked: Amazon mail shows our reply after this buyer message");
+  if (ev.mail === "closed") throw new ReplyOutdated("Publication blocked: thread is on the no-reply-needed list");
   return ev;
 }

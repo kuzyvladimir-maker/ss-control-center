@@ -26,7 +26,7 @@ import {
 } from "../send-verification";
 import { buyerWords, claimTask, completeTask, isAutoSend, issueSendPermit, listTasks, nothingSent, normalizeBody, releaseAbandonedClaims, sendModeOf, setSendMode } from "../cs-tasks";
 import { agentClickedThis } from "../answered";
-import { arrivalKey, compareArrival, newerBuyerMessageInMail, newerBuyerMessages, type CaseMessage, type QueueSources } from "../case-queue";
+import { arrivalKey, compareArrival, newerBuyerMessageInMail, newerBuyerMessages, ReplyOutdated, type CaseMessage, type QueueSources } from "../case-queue";
 
 const ORDER = "114-9973587-4401856";
 const BODY = "Hello,\n\nThank you for your message.\n\nBest regards,\nSalutem Solutions";
@@ -107,6 +107,89 @@ const queued = (over: Row = {}) => claimed({ status: "QUEUED", claimedBy: null, 
 const ON = { [SEND_TRANSPORT_KEY]: SEND_TRANSPORT_MODE };
 const open = async () => undefined;
 const HASH = bodyHash(BODY);
+
+const noClickableSend = {
+  error: "send_center_not_hit_tested", claimToken: "tok-1",
+  result: { phase: "fill", fieldEmpty: true, tabClosed: true, readbackMatched: true,
+    cleanupErrors: [], timings: { paste_verified: 3, cleared: 5 } },
+};
+
+test("one owner approval survives a covered Send button and a lost retry acknowledgement", async () => {
+  const row = claimed();
+  const approval = row.approvedAt;
+  const { db } = fakeDb(row, { ...ON });
+  const first = await completeTask("t1", "FAILED", noClickableSend, db);
+  assert.equal(row.status, "QUEUED");
+  assert.equal(first.stage, "requeued");
+  const retried = JSON.parse(String(row.resultJson));
+  assert.equal(retried.technicalAttempts, 1);
+  assert.equal(retried.retryAt, retried.at, "first technical retry is due immediately");
+  const changedAt = row.updatedAt;
+  const replay = await completeTask("t1", "FAILED", noClickableSend, db);
+  assert.equal(replay.stage, "requeued");
+  await assert.rejects(() => completeTask("t1", "FAILED", { ...noClickableSend, claimToken: "old" }, db));
+  assert.equal(row.updatedAt, changedAt);
+  assert.equal((await listTasks(1, "SEND", db))[0].id, "t1");
+  const next = await claimTask("t1", "salutem-vps", db, open);
+  assert.equal(next.approvedAt, approval);
+  assert.equal(next.approvedBy, HUB);
+  assert.equal(next.payloadJson, payload());
+  const permit = await issueSendPermit("t1", next.claimToken, ORDER, HASH, db, open);
+  assert.ok(permit.permit);
+  assert.equal((await completeTask("t1", "UNKNOWN", { claimToken: next.claimToken, result: { phase: "verify", sendClickedAt: permit.issuedAt } }, db)).ok, true);
+  assert.equal((await completeTask("t1", "UNKNOWN", { claimToken: next.claimToken }, db)).stage, "already_recorded");
+  assert.equal((await listTasks(1, "SEND", db)).length, 0, "an uncertain Send is never offered again");
+});
+
+test("technical failures beyond six remain queued with bounded backoff under the original approval", async () => {
+  const row = claimed({ resultJson: JSON.stringify({ notAttempted: 6, technicalAttempts: 6 }) });
+  const { db } = fakeDb(row, { ...ON });
+  await completeTask("t1", "NOT_ATTEMPTED", { claimToken: "tok-1", error: "UIA refused: message_text", result: {phase: "precheck"} }, db);
+  const r = JSON.parse(String(row.resultJson));
+  assert.equal(row.status, "QUEUED");
+  assert.equal(r.technicalAttempts, 7);
+  assert.equal(Date.parse(r.retryAt) - Date.parse(r.at), 300_000);
+  await assert.rejects(() => claimTask("t1", "salutem-vps", db, open), /not due yet/);
+  assert.equal(row.status, "QUEUED");
+});
+
+test("a cleared field alone never authorizes an automatic retry", async () => {
+  for (const overrides of [
+    { fieldEmpty: false }, { tabClosed: false }, { readbackMatched: false }, { cleanupErrors: ["failed"] },
+    { timings: { paste_verified: 1 } }, { timings: { paste_verified: 2, cleared: 1 } },
+    { timings: { paste_verified: null, cleared: 3 } }, { timings: { paste_verified: 1, cleared: 3, permit_requested: 2 } },
+    { sendClickedAt: new Date().toISOString() }, { draftLeft: true }, { phase: "verify" },
+  ]) {
+    const row = claimed();
+    await completeTask("t1", "FAILED", { ...noClickableSend, result: { ...noClickableSend.result, ...overrides } }, fakeDb(row, { ...ON }).db);
+    assert.equal(row.status, "FAILED", JSON.stringify(overrides));
+  }
+  for (const over of [
+    { approvedBy: "agent" }, { approvedAt: new Date(0) }, { payloadJson: payload({ sendMode: "manual" }) },
+    { resultJson: JSON.stringify({ permit: { id: "p", claim: claimMark("tok-1") } }) },
+    { resultJson: JSON.stringify({ permitWithdrawn: { id: "p" } }) },
+  ]) {
+    const row = claimed(over);
+    await completeTask("t1", "FAILED", noClickableSend, fakeDb(row, { ...ON }).db);
+    assert.equal(row.status, "FAILED");
+  }
+  const mismatched = claimed();
+  await completeTask("t1", "FAILED", { ...noClickableSend, error: "wrong_recipient" }, fakeDb(mismatched, { ...ON }).db);
+  assert.equal(mismatched.status, "FAILED");
+  for (const evidence of [{ sendIntent: "armed" }, { timings: { paste_verified: 1 } }, { pasteEverArmed: true }]) {
+    const contradictory = claimed();
+    await assert.rejects(() => completeTask("t1", "NOT_ATTEMPTED", {claimToken: "tok-1", error: "UIA refused: message_text", result: { phase: "precheck", ...evidence }}, fakeDb(contradictory, { ...ON }).db), /contradicts/);
+    assert.equal(contradictory.status, "CLAIMED");
+  }
+});
+
+test("a temporary evidence read failure cannot cancel an approved reply", async () => {
+  const row = queued();
+  const { db } = fakeDb(row, { ...ON });
+  await assert.rejects(() => claimTask("t1", "salutem-vps", db, async () => { throw new Error("database timeout"); }), /database timeout/);
+  assert.equal(row.status, "QUEUED");
+  assert.equal((await claimTask("t1", "salutem-vps", db, open)).status, "CLAIMED");
+});
 
 // ── The switch and the sender's check-in ─────────────────────────────
 
@@ -189,7 +272,7 @@ test("a claim carries one token; the label cannot smuggle a second one", async (
 });
 
 test("the sender cannot take a reply once the buyer wrote again, the card was rebuilt or the text changed: the task is cancelled", async () => {
-  const again = async () => { throw new Error("Blocked: the buyer wrote again"); };
+  const again = async () => { throw new ReplyOutdated("Blocked: the buyer wrote again"); };
   const a = queued();
   await assert.rejects(() => claimTask("t1", "salutem-vps", fakeDb(a, { ...ON }).db, again), /no longer open \(Blocked: the buyer wrote again\)/);
   assert.equal(a.status, "CANCELLED");

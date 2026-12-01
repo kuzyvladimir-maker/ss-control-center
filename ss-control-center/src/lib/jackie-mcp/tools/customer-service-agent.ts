@@ -16,7 +16,7 @@ import { noteExecutorSeen } from "@/lib/customer-hub/send-verification";
 import { infoCard, processCase, setApprovedReply } from "@/lib/customer-hub/cs-pipeline";
 import { listCancelRequests, syncCancelNotices } from "@/lib/customer-hub/cancel-requests";
 import { getConnectedGmailAccounts } from "@/lib/gmail-api";
-import { openThreads, inboxStatus, reconcileInbox } from "@/lib/customer-hub/inbox-watch";
+import { openThreads, inboxStatus, reconcileInbox, syncSendReceipts } from "@/lib/customer-hub/inbox-watch";
 import { prisma } from "@/lib/prisma";
 import { optionalString, requireString } from "../channels";
 import type { JackieTool } from "../registry";
@@ -193,7 +193,7 @@ const sendPermit: JackieTool = {
 const taskComplete: JackieTool = {
   name: "cs_task_complete",
   description:
-    "Report a claimed SEND or LOOKUP task: DONE / FAILED / UNKNOWN / NOT_ATTEMPTED. Unknown sends are never retried. NOT_ATTEMPTED (SEND only, result.phase = preflight|focus|locate|precheck, nothing typed, no permit asked) returns the task to the queue. FAILED with result.phase = compose|fill|presend|permit and no result.sendClickedAt means the text was typed, cleared and never sent. DONE requires result.sentVerification: {source:'seller_central_screen', method:'uia_read', storeIndex, orderId, bodySha256, sentAt (the Send click), observedAt, sellerMessageVisible:true, followsBuyerMessage:true, afterReload:true, processingResponse:false, evidenceRef, permit (from cs_send_permit of this claim)}.",
+    "Report a claimed SEND or LOOKUP as DONE, FAILED, UNKNOWN or NOT_ATTEMPTED. Report UNKNOWN whenever Send may have been pressed. For SEND, NOT_ATTEMPTED requires phase preflight, focus, locate or precheck before typing or requesting a permit. For FAILED, include the measured phase, timings and cleanup results. A known pre-permit failure with verified draft cleanup can return stage requeued and retryAt under the existing approval. DONE requires result.sentVerification with source seller_central_screen, method uia_read, storeIndex, orderId, bodySha256, sentAt, observedAt, sellerMessageVisible=true, followsBuyerMessage=true, afterReload=true, processingResponse=false, evidenceRef and the permit from this claim.",
   write: true,
   input_schema: {
     type: "object",
@@ -211,7 +211,8 @@ const taskComplete: JackieTool = {
   handler: async (args) => {
     const outcome = requireString(args, "outcome");
     if (!["DONE", "FAILED", "UNKNOWN", "NOT_ATTEMPTED"].includes(outcome)) throw new Error("outcome must be DONE|FAILED|UNKNOWN|NOT_ATTEMPTED");
-    const res = await completeTask(requireString(args, "task_id"), outcome as "DONE" | "FAILED" | "UNKNOWN" | "NOT_ATTEMPTED", {
+    const taskId = requireString(args, "task_id");
+    const res = await completeTask(taskId, outcome as "DONE" | "FAILED" | "UNKNOWN" | "NOT_ATTEMPTED", {
       result: (args.result as Record<string, unknown>) || undefined,
       screenshotUrl: optionalString(args, "screenshot_url"),
       error: optionalString(args, "error"),
@@ -219,6 +220,7 @@ const taskComplete: JackieTool = {
     });
     if ("reprocessMessageId" in res && res.reprocessMessageId) reprocessLater(res.reprocessMessageId);
     if ("reconcile" in res && res.reconcile) reconcileLater();
+    if (outcome === "UNKNOWN") after(async () => { await syncSendReceipts(taskId); });
     return res;
   },
 };

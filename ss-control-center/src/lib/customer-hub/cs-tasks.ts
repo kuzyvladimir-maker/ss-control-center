@@ -13,7 +13,7 @@ import {
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
-import { assertReplyCurrent, caseEvidence, loadQueueSources, newerBuyerMessages } from "./case-queue";
+import { assertReplyCurrent, caseEvidence, loadQueueSources, newerBuyerMessages, ReplyOutdated } from "./case-queue";
 /**
  * Customer Hub VPS agent tasks (SEND / LOOKUP / INBOX_SCAN) — queue, claim, complete.
  * One task = one attempt. An UNKNOWN send result is never re-queued; the
@@ -187,9 +187,33 @@ export async function enqueueSendTask(
   return task;
 }
 
-/** Tried and refused before anything was typed: allowed this many times, then BLOCKED. */
+/** Unclassified preflight failures eventually need investigation. Known temporary UI failures keep the original approval. */
 const MAX_NOT_ATTEMPTED = 6;
 const SAFE_PHASES = ["preflight", "focus", "locate", "precheck"];
+const TRANSIENT_UI_ERRORS = new Set([
+  "UIA refused: reply_field", "UIA refused: message_text",
+  "UIA WinRM command failed", "UIA WinRM command unavailable",
+  "UIA request expired without a current result", "UIA reader is already in use",
+  "screen_transport_busy", "field_center_not_hit_tested", "write_center_not_hit_tested", "send_center_not_hit_tested",
+]);
+const TECHNICAL_RETRY_SECONDS = [0, 60, 120, 300] as const;
+
+function hasSendOrDraftEvidence(result: Record<string, unknown>) {
+  const timings = result.timings;
+  return Boolean(result.permit || result.permitIssued || result.permitWithdrawn || result.permitRequested ||
+    result.sendIntent || result.sendClickedAt || result.sentVerification || result.leftResponseNeeded ||
+    result.draftLeft || result.draftPossible ||
+    (timings && typeof timings === "object" && ["permit_requested", "send", "verify"].some(key => key in timings)));
+}
+
+function retryAtMs(result: Record<string, unknown>): number | null {
+  const ms = typeof result.retryAt === "string" ? Date.parse(result.retryAt) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function attemptCount(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
 /** Phases up to the moment before the Send click: the text may have been typed, then cleared. */
 const NOTHING_SENT_PHASES = [...SAFE_PHASES, "compose", "fill", "presend", "permit"];
 
@@ -214,7 +238,9 @@ const REPLY_DEADLINE_WINDOW_MS = 24 * 3600_000;
 export const NOT_ATTEMPTED_RETRY_DELAYS_S = [120, 300, 600, 900] as const;
 
 export function notAttemptedDelayedUntilMs(resultJson: string | null | undefined): number | null {
-  const r = parseResult(resultJson ?? null) as { notAttempted?: unknown; at?: unknown };
+  const r = parseResult(resultJson ?? null);
+  const scheduled = retryAtMs(r);
+  if (scheduled !== null) return scheduled;
   const count = typeof r.notAttempted === "number" && Number.isInteger(r.notAttempted) ? r.notAttempted : 0;
   const atMs = typeof r.at === "string" ? Date.parse(r.at) : NaN;
   if (count < 1 || !Number.isFinite(atMs)) return null;
@@ -288,10 +314,10 @@ export async function hasQueuedAutoSendTasks(db = prisma): Promise<boolean> {
  * the reply after the approval makes the task stale.
  */
 async function assertTaskCurrent(t: Task, m: Msg, db: typeof prisma) {
-  if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== String(payloadOf(t).body)) throw new Error("the reply text of the case changed after the approval");
-  if (!t.cardId) throw new Error("the send task is not bound to an approved card");
+  if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== String(payloadOf(t).body)) throw new ReplyOutdated("the reply text of the case changed after the approval");
+  if (!t.cardId) throw new ReplyOutdated("the send task is not bound to an approved card");
   const latest = await db.csCard.findFirst({ where: { buyerMessageId: t.buyerMessageId }, orderBy: { version: "desc" }, select: { id: true, status: true } });
-  if (!latest || latest.id !== t.cardId || latest.status !== "APPROVED") throw new Error("a newer card replaced the approved one");
+  if (!latest || latest.id !== t.cardId || latest.status !== "APPROVED") throw new ReplyOutdated("a newer card replaced the approved one");
 }
 
 const VPS_LABEL = /^[A-Za-z0-9._-]{1,40}$/;
@@ -303,18 +329,22 @@ export async function claimTask(taskId: string, vps: string, db=prisma, assertOp
   if(!(await sendTransportEnabled(db)))throw Error("Execution blocked: send transport is switched off; work retained, no automatic retry");
   if(!approvalFresh(target))throw Error(`Execution blocked: approval is older than ${SEND_APPROVAL_TTL_H} h; the owner must approve again`);
   if(target.kind==="INBOX_SCAN")throw Error("Legacy inbox scanning is permanently disabled");
+  const previous = parseResult(target.resultJson);
   if (target.kind === "SEND") {
     if (!isAutoSend(target)) throw Error("Execution blocked: the owner did not approve this reply for automatic sending");
+    if ((retryAtMs(previous) ?? 0) > Date.now()) throw Error("The next automatic send attempt is not due yet");
     // The case may have been answered by hand since the approval, the buyer
     // may have written again, the card may have been rebuilt: check before
     // anyone touches the VPS.
     const m = await db.buyerMessage.findUnique({ where: { id: target.buyerMessageId } });
     try {
-      if (!m) throw new Error("buyer message not found");
+      if (!m) throw new ReplyOutdated("buyer message not found");
       await assertOpen(m);
       await assertTaskCurrent(target, m, db);
     } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
+      // A database or mail read can fail temporarily. Only confirmed changes retire an approval.
+      if (!(e instanceof ReplyOutdated)) throw e;
+      const why = e.message;
       await db.csTask.updateMany({ where: { id: taskId, status: "QUEUED", updatedAt: target.updatedAt }, data: { status: "CANCELLED", error: `Not claimed: ${why}` } });
       throw new Error(`Execution blocked: case is no longer open (${why})`);
     }
@@ -324,7 +354,7 @@ export async function claimTask(taskId: string, vps: string, db=prisma, assertOp
   const claimToken = randomUUID();
   const res = await db.csTask.updateMany({
     where: { id: taskId, kind: { not: "INBOX_SCAN" }, status: "QUEUED", storeIndex: { in: ACTIVE_CS_STORES }, updatedAt: target.updatedAt },
-    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date(), resultJson: JSON.stringify({ notAttempted: (parseResult(target.resultJson).notAttempted as number | undefined) ?? 0 }) },
+    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date(), resultJson: JSON.stringify({ notAttempted: previous.notAttempted ?? 0, technicalAttempts: previous.technicalAttempts ?? 0 }) },
   });
   if (res.count !== 1) throw new Error(`Task ${taskId} is not QUEUED (already claimed, changed or finished)`);
   return { ...(await db.csTask.findUnique({ where: { id: taskId } })), claimToken };
@@ -474,6 +504,15 @@ export async function completeTask(
   const task = await db.csTask.findUnique({ where: { id: taskId } });
   if (!task) throw new Error(`Task ${taskId} not found`);
   if(task.kind==="SEND"&&task.status==="SENT_VERIFIED")return {ok:true,stage:"sent_verified",alreadyRecorded:true};
+  const prior = parseResult(task.resultJson);
+  // The HTTP acknowledgement can be lost after a durable retry was recorded.
+  // Release only that claim's local journal; never replay the completion against a new claim.
+  if (task.kind === "SEND" && task.status !== "CLAIMED" && opts.claimToken &&
+      prior.reportedClaim === claimMark(opts.claimToken) && prior.reportedOutcome === outcome) {
+    if (task.status !== "QUEUED") return { ok: true, stage: "already_recorded" };
+    return { ok: true, stage: "requeued", notAttempted: Number(prior.notAttempted) || 0,
+      ...(typeof prior.retryAt === "string" ? { retryAt: prior.retryAt, retryNow: Date.parse(prior.retryAt) <= Date.now() } : {}) };
+  }
   if (task.status !== "CLAIMED") throw new Error(`Task ${taskId} is ${task.status}, expected CLAIMED`);
   // Claims carry a token (claimTask). A report must name the claim it belongs to.
   if ((task.claimedBy || "").includes("#") && !(opts.claimToken && claimTokenOf(task.claimedBy) === opts.claimToken))
@@ -485,39 +524,54 @@ export async function completeTask(
   assertActiveCsStore(task.storeIndex);
   const now = new Date();
   if (task.kind === "INBOX_SCAN") throw new Error("Chrome inbox scanning permanently disabled; await verified screen evidence");
+  const report = opts.result ?? {};
+  const receipt = opts.claimToken ? { reportedClaim: claimMark(opts.claimToken), reportedOutcome: outcome } : {};
+  const timings = (report.timings && typeof report.timings === "object" ? report.timings : {}) as Record<string, unknown>;
+  const phase = String(report.phase ?? "");
   if (outcome === "NOT_ATTEMPTED") {
-    // The executor backed off before touching the reply field (screen busy,
-    // wrong window, thread not found). Nothing was typed or sent, so the
-    // approved task simply returns to the queue — a few times, then it is
-    // BLOCKED for the owner to see.
-    const phase = String(opts.result?.phase || "");
     if (task.kind !== "SEND" || !SAFE_PHASES.includes(phase))
       throw new Error(`NOT_ATTEMPTED is valid only for SEND before anything was typed (phase ${SAFE_PHASES.join("|")})`);
-    // A permit is issued only with the text already in the reply field.
     if (permitOfClaim(task)) throw new Error("NOT_ATTEMPTED refused: a send permit was issued for this claim; report FAILED (nothing clicked) or UNKNOWN");
-    const prior = parseResult(task.resultJson) as { notAttempted?: number };
-    const count = (prior.notAttempted ?? 0) + 1;
-    const blocked = count >= MAX_NOT_ATTEMPTED;
+    if (hasSendOrDraftEvidence(prior) || hasSendOrDraftEvidence(report) || report.readbackMatched || report.pasteEverArmed ||
+        ["paste_intent", "paste_verified", "cleared"].some(key => key in timings))
+      throw new Error("NOT_ATTEMPTED contradicts the recorded draft or send evidence");
+  }
+  // After typing, the normal sender must have read back the approved text,
+  // verified the field empty again and closed its tab without a cleanup error.
+  const cleared = outcome === "FAILED" && phase === "fill" && report.readbackMatched === true &&
+    report.fieldEmpty === true && report.tabClosed === true && Array.isArray(report.cleanupErrors) &&
+    report.cleanupErrors.length === 0 && typeof timings.paste_verified === "number" && Number.isFinite(timings.paste_verified) &&
+    timings.paste_verified >= 0 && typeof timings.cleared === "number" && Number.isFinite(timings.cleared) &&
+    timings.cleared >= timings.paste_verified;
+  const technical = (outcome === "NOT_ATTEMPTED" || cleared) && !!opts.claimToken &&
+    claimTokenOf(task.claimedBy) === opts.claimToken && isAutoSend(task) && approvalFresh(task) &&
+    TRANSIENT_UI_ERRORS.has(opts.error ?? "") && !hasSendOrDraftEvidence(prior) && !hasSendOrDraftEvidence(report);
+  if (outcome === "NOT_ATTEMPTED" || technical) {
+    const count = attemptCount(prior.notAttempted) + Number(outcome === "NOT_ATTEMPTED");
+    const attempts = attemptCount(prior.technicalAttempts) + 1;
+    const blocked = !technical && count >= MAX_NOT_ATTEMPTED;
+    const retryAt = technical ? new Date(now.getTime() + TECHNICAL_RETRY_SECONDS[Math.min(attempts, TECHNICAL_RETRY_SECONDS.length) - 1] * 1000).toISOString() : undefined;
+    const retry = technical ? { technicalAttempts: attempts, retryAt } : {};
     const changed = await db.csTask.updateMany({
       where: mine,
       data: {
         status: blocked ? "BLOCKED" : "QUEUED",
         claimedBy: null,
         claimedAt: null,
-        resultJson: JSON.stringify({ notAttempted: count, lastPhase: phase, at: now.toISOString() }),
+        resultJson: JSON.stringify({ notAttempted: count, lastPhase: phase, at: now.toISOString(), ...receipt, ...retry }),
         error: opts.error ?? null,
       },
     });
     if (changed.count !== 1) throw new Error(RACED);
     if (blocked) await db.buyerMessage.updateMany({ where: { id: task.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
-    return { ok: true, stage: blocked ? "blocked" : "requeued", notAttempted: count };
+    return { ok: true, stage: blocked ? "blocked" : "requeued", notAttempted: count, ...(retryAt ? { retryAt, retryNow: attempts === 1 } : {}) };
   }
   if(task.kind === "SEND") {
     if(outcome === "DONE")verifySentEvidence(task,opts.result,now);
     return db.$transaction(async tx=>{
       // The hub's own record of the permit stays with the executor's report.
       const permitIssued=permitOfClaim(task);
-      const changed=await tx.csTask.updateMany({where:mine,data:{status:outcome==="DONE"?"SENT_VERIFIED":outcome,completedAt:outcome==="DONE"?now:null,resultJson:JSON.stringify({...(opts.result||{}),...(permitIssued?{permitIssued}:{})}),error:opts.error??null}});
+      const changed=await tx.csTask.updateMany({where:mine,data:{status:outcome==="DONE"?"SENT_VERIFIED":outcome,completedAt:outcome==="DONE"?now:null,resultJson:JSON.stringify({...(opts.result||{}),...receipt,...(permitIssued?{permitIssued}:{})}),error:opts.error??null}});
       if(changed.count!==1)throw Error(RACED);
       const m=await tx.buyerMessage.findUnique({where:{id:task.buyerMessageId}});
       if(m){
