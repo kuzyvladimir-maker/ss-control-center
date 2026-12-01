@@ -111,6 +111,10 @@ type AttentionReason =
   | "budget"
   | "no_service"
   | "no_items"
+  // Paid Still Frozen Shopify order that Veeqo has not imported yet. Shown so
+  // it is not lost, but nothing can be bought or bulk-actioned until Veeqo
+  // syncs it — then the Veeqo row replaces this one (same order number).
+  | "missing_in_veeqo"
   | null;
 
 interface DashboardItem {
@@ -162,6 +166,10 @@ interface DashboardOrder {
   // "tiktok", "shopify", "direct" (merged), etc. Drives the dynamic
   // channel-filter chips at the top of the page.
   channelKind?: string | null;
+  // "shopify_only" = the order exists in Shopify but not yet in Veeqo
+  // (needAttentionReason "missing_in_veeqo"); orderId is then NOT a Veeqo id.
+  sourceSystem?: "veeqo" | "shopify_only";
+  shopifyOrderId?: string | null;
   // Shipping recipient (Veeqo deliver_to) — name + city/state shown on the
   // row so the operator can sanity-check the destination without opening
   // Veeqo. Each can be null when Veeqo's address is missing the field.
@@ -429,7 +437,15 @@ const ATTENTION_LABELS: Record<NonNullable<AttentionReason>, string> = {
   budget: "Over budget for any service",
   no_service: "No carrier service available",
   no_items: "Veeqo sent no readable items — check the order in Veeqo",
+  missing_in_veeqo: "Awaiting Veeqo sync",
 };
+
+const STILL_FROZEN_SHOPIFY_ORDERS = "https://admin.shopify.com/store/a3de02-41/orders";
+
+/** A Shopify-only row has no Veeqo order behind it: never buy, merge or bulk it. */
+function isShopifyOnly(o: Pick<DashboardOrder, "sourceSystem">): boolean {
+  return o.sourceSystem === "shopify_only";
+}
 
 // /api/shipping/buy response shape — mirrored from buy/route.ts so the
 // post-buy modal can render an itemised report.
@@ -2651,6 +2667,7 @@ export default function ShippingLabelsPage() {
             // aren't purchased yet is still tickable — the API refuses the
             // merge and says which order is blocking, which is more useful than
             // a checkbox that silently won't tick.
+            if (isShopifyOnly(o)) return false;
             if (mergeMode) return !o.stillFrozen?.gift && !shippingDateBlocked(o) && mergeCandidateIds.has(o.orderId);
             // In the awaiting-ship-confirm tab, selectable = bought Walmart
             // rows waiting to be flipped to Shipped (the bulk Mark-shipped
@@ -6208,8 +6225,10 @@ function GiftLabelLink({ orderId, packet, tracking }: { orderId: string; packet?
   );
 }
 
-function ShippingGiftInfo({ orderId, details, unavailable, canReprint, tracking }: {
+function ShippingGiftInfo({ orderId, details, unavailable, canReprint, tracking, noLabels }: {
   orderId: string;
+  // Shopify-only rows have no Veeqo order for the gift-label endpoint.
+  noLabels?: boolean;
   details?: ShippingGiftSummary | null;
   unavailable?: boolean;
   canReprint?: boolean;
@@ -6224,7 +6243,7 @@ function ShippingGiftInfo({ orderId, details, unavailable, canReprint, tracking 
       {details.shipDate && <div>Ship date {details.shipDate}</div>}
       {details.arrivalDate && <div>Arrival date {details.arrivalDate}</div>}
       {(details.shipDate ?? "") > todayNY() && <div className="text-warn-strong">Label purchase opens on {details.shipDate} (ET).</div>}
-      {details.gift && (
+      {details.gift && !noLabels && (
         <div className="flex flex-wrap justify-end gap-2">
           {canReprint && <GiftLabelLink orderId={orderId} packet tracking={tracking} />}
           <GiftLabelLink orderId={orderId} />
@@ -6965,7 +6984,8 @@ function OrderRow({
 
       <div className="flex justify-end">
         <ShippingGiftInfo orderId={order.orderId} details={order.stillFrozen}
-          unavailable={order.stillFrozenUnavailable} canReprint={isBought} />
+          unavailable={order.stillFrozenUnavailable} canReprint={isBought}
+          noLabels={isShopifyOnly(order)} />
       </div>
 
       {/* Frozen Analytics v2 risk badge — only when a pending alert exists
@@ -7374,6 +7394,24 @@ function OrderRow({
               Frozen items can&apos;t ship via Walmart — cancel or switch
               channel.
             </span>
+          )}
+          {order.needAttentionReason === "missing_in_veeqo" && (
+            <>
+              <span className="text-[length:var(--ship-badge)] text-ink-3">
+                Paid in Shopify, not in Veeqo yet. Label purchase and bulk
+                actions open once Veeqo imports the order.
+              </span>
+              {order.shopifyOrderId && (
+                <a
+                  href={`${STILL_FROZEN_SHOPIFY_ORDERS}/${encodeURIComponent(order.shopifyOrderId)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[length:var(--ship-badge)] text-info underline"
+                >
+                  Open in Shopify
+                </a>
+              )}
+            </>
           )}
           {(order.needAttentionReason === "budget" ||
             order.needAttentionReason === "no_service") && (

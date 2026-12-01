@@ -148,6 +148,104 @@ export async function readStillFrozenPacking(number: string, giftTextDigest?: st
   return order;
 }
 
+export interface StillFrozenOpenOrderLine extends StillFrozenLine {
+  quantity: number;
+  imageUrl: string | null;
+}
+
+export interface StillFrozenOpenOrder {
+  id: string;
+  legacyResourceId: string;
+  name: string;
+  createdAt: string | null;
+  displayFinancialStatus: string | null;
+  displayFulfillmentStatus: string | null;
+  totalPrice: number;
+  currencyCode: string;
+  shippingService: string | null;
+  shippingPrice: number;
+  riskLevel: string | null;
+  dest: {
+    city: string | null;
+    state: string | null;
+    country: string | null;
+  };
+  details: StillFrozenOrderDetails;
+  lines: StillFrozenOpenOrderLine[];
+}
+
+export function parseStillFrozenOpenOrders(raw: unknown): StillFrozenOpenOrder[] {
+  const root = record(raw);
+  const list = Array.isArray(root.orders) ? root.orders : Array.isArray(raw) ? raw : [];
+  const out: StillFrozenOpenOrder[] = [];
+  for (const item of list) {
+    const o = record(item);
+    const name = string(o.name).trim();
+    const legacyResourceId = string(o.legacyResourceId).trim();
+    if (!name || !legacyResourceId) continue;
+    const details = parseStillFrozenOrder(o);
+    const rawLines = Array.isArray(record(o.lineItems).nodes)
+      ? (record(o.lineItems).nodes as unknown[])
+      : [];
+    const lines: StillFrozenOpenOrderLine[] = rawLines.map((rl, idx) => {
+      const l = record(rl);
+      const base = details.lines[idx] ?? {
+        id: lineId(l.id),
+        sku: string(l.sku),
+        variantTitle: string(l.variantTitle),
+        productType: string(record(l.product).productType),
+        title: string(l.title),
+      };
+      return {
+        ...base,
+        quantity: Math.max(1, Number(l.quantity) || 1),
+        imageUrl: typeof l.imageUrl === "string" && l.imageUrl.trim() ? l.imageUrl.trim() : null,
+      };
+    });
+    const dest = record(o.dest);
+    out.push({
+      id: string(o.id),
+      legacyResourceId,
+      name,
+      createdAt: typeof o.createdAt === "string" ? o.createdAt : null,
+      displayFinancialStatus:
+        typeof o.displayFinancialStatus === "string" ? o.displayFinancialStatus : null,
+      displayFulfillmentStatus:
+        typeof o.displayFulfillmentStatus === "string" ? o.displayFulfillmentStatus : null,
+      totalPrice: Number(o.totalPrice) || 0,
+      currencyCode: string(o.currencyCode) || "USD",
+      shippingService: typeof o.shippingService === "string" ? o.shippingService : null,
+      shippingPrice: Number(o.shippingPrice) || 0,
+      riskLevel: typeof o.riskLevel === "string" ? o.riskLevel : null,
+      dest: {
+        city: typeof dest.city === "string" && dest.city.trim() ? dest.city.trim() : null,
+        state: typeof dest.state === "string" && dest.state.trim() ? dest.state.trim() : null,
+        country: typeof dest.country === "string" && dest.country.trim() ? dest.country.trim() : null,
+      },
+      details,
+      lines,
+    });
+  }
+  return out;
+}
+
+export async function readStillFrozenOpenOrders(): Promise<StillFrozenOpenOrder[]> {
+  const token = process.env.JACKIE_API_TOKEN?.trim();
+  if (!token) return [];
+  const response = await fetch("https://mcp.salutem.solutions/nan-shipping/still-frozen-open-orders", {
+    method: "POST",
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(12_000),
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  if (!response.ok) {
+    throw new Error("Still Frozen open orders unavailable (" + response.status + ").");
+  }
+  return parseStillFrozenOpenOrders(await response.json());
+}
+
 export async function getStillFrozenOrder(rawVeeqoOrder: unknown): Promise<StillFrozenOrderDetails | null> {
   const raw = record(rawVeeqoOrder);
   if (!isStillFrozenChannel(raw)) return null;

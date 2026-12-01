@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from still_frozen_order import OrderNotFound, lookup
+from still_frozen_order import OrderNotFound, list_open_orders, lookup
 
 
 class PackingOrderTests(unittest.TestCase):
@@ -60,6 +60,76 @@ class PackingOrderTests(unittest.TestCase):
                     lookup("#17", self.shop)
                 self.assertEqual(post.call_count, attempts)
                 self.assertEqual(pause.call_count, attempts - 1)
+
+    def test_list_open_orders_skips_test_and_cancelled_and_filters_attributes(self):
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "data": {
+                "orders": {
+                    "nodes": [
+                        {
+                            "id": "gid://shopify/Order/1",
+                            "legacyResourceId": "1",
+                            "name": "#1005",
+                            "createdAt": "2026-11-30T19:32:33Z",
+                            "cancelledAt": None,
+                            "closedAt": None,
+                            "test": False,
+                            "displayFinancialStatus": "PAID",
+                            "displayFulfillmentStatus": "UNFULFILLED",
+                            "currentTotalPriceSet": {"shopMoney": {"amount": "150.44", "currencyCode": "USD"}},
+                            "shippingLine": {"title": "Frozen 2-day delivery", "originalPriceSet": {"shopMoney": {"amount": "0.0"}}},
+                            "risk": {"assessments": [{"riskLevel": "LOW"}, {"riskLevel": "MEDIUM"}]},
+                            "shippingAddress": {"city": "Denver", "provinceCode": "CO", "countryCodeV2": "US"},
+                            "customAttributes": [{"key": "Ship date", "value": "2026-12-09"}, {"key": "Private", "value": "secret"}],
+                            "lineItems": {
+                                "nodes": [{
+                                    "id": "gid://shopify/LineItem/99",
+                                    "sku": "SF-15973710215-M",
+                                    "title": "Casserole",
+                                    "variantTitle": "Multipack of 6",
+                                    "quantity": 1,
+                                    "image": {"url": "https://cdn.shopify.com/x.jpg"},
+                                    "product": {"productType": "Frozen Food"},
+                                    "customAttributes": [{"key": "_sf_gift", "value": "yes"}, {"key": "Secret", "value": "x"}],
+                                }],
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            },
+                        },
+                        {
+                            "id": "gid://shopify/Order/2",
+                            "legacyResourceId": "2",
+                            "name": "#1006",
+                            "test": True,
+                            "cancelledAt": None,
+                            "closedAt": None,
+                            "displayFulfillmentStatus": "UNFULFILLED",
+                            "lineItems": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                        },
+                        {
+                            "id": "gid://shopify/Order/3",
+                            "legacyResourceId": "3",
+                            "name": "#1003",
+                            "test": False,
+                            "cancelledAt": "2026-11-23T14:43:46Z",
+                            "closedAt": None,
+                            "displayFulfillmentStatus": "UNFULFILLED",
+                            "lineItems": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                        },
+                    ],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }
+            }
+        }
+        with patch("still_frozen_order.requests.Session") as connect:
+            connect.return_value.__enter__.return_value.post.return_value = response
+            rows = list_open_orders(self.shop)
+        self.assertEqual([r["name"] for r in rows], ["#1005"])
+        self.assertEqual(rows[0]["riskLevel"], "MEDIUM")
+        self.assertEqual(rows[0]["totalPrice"], 150.44)
+        self.assertEqual(rows[0]["customAttributes"], [{"key": "Ship date", "value": "2026-12-09"}])
+        self.assertNotIn("Private", repr(rows))
+        self.assertNotIn("Secret", repr(rows))
 
 
 if __name__ == "__main__":

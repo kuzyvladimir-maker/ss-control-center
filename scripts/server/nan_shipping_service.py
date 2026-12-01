@@ -889,6 +889,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order",
+                    "/still-frozen-open-orders", "/nan-shipping/still-frozen-open-orders",
                     "/still-frozen-sales", "/nan-shipping/still-frozen-sales"):
             # NAN session and rate-ingest credentials do not authorize reading gift notes.
             auth = self.headers.get("Authorization", "")
@@ -896,6 +897,15 @@ class Handler(BaseHTTPRequestHandler):
             if not any(value and hmac.compare_digest(auth.encode(), ("Bearer " + value).encode())
                        for value in (keys.get("JACKIE_API_TOKEN_SSCC"), keys.get("JACKIE_API_TOKEN"))):
                 self.send_json(403, {"error": "Command Center authorization required"})
+                return
+            if path.endswith("/still-frozen-open-orders"):
+                from still_frozen_order import list_open_orders
+                try:
+                    orders = list_open_orders(load_env_file(f"{WS}/.secrets/shopify_stillfrozen.env"))
+                except Exception:
+                    self.send_json(502, {"error": "Still Frozen open orders unavailable"})
+                else:
+                    self.send_json(200, {"orders": orders})
                 return
             if path.endswith("/still-frozen-sales"):
                 from still_frozen_sales import instant, read_sales

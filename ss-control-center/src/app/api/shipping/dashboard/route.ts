@@ -1,6 +1,15 @@
 import { fillOverviewTypes, productTag } from "@/lib/dashboard/fulfilment-types";
 import { fulfilmentOverview } from "@/lib/dashboard/fulfilment";
 import { shippingGiftDetails } from "@/lib/shipping/still-frozen-label";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
+import { readStillFrozenOpenOrders } from "@/lib/still-frozen/order";
+import {
+  applyStillFrozenSchedule,
+  buildMissingStillFrozenOrders,
+  normalizeOrderNumKey,
+  recomputeTimeBuckets,
+  STILL_FROZEN_STORE_ID,
+} from "@/lib/shipping/still-frozen-reconcile";
 /**
  * GET /api/shipping/dashboard
  *
@@ -238,12 +247,20 @@ export async function GET(request?: NextRequest) {
     const timing: Record<string, number> = {};
     const mark = (k: string, since: number) => (timing[k] = Date.now() - since);
     const tStores = Date.now();
-    const [stores, veeqoOrders] = await Promise.all([
+    const tSfOpen = Date.now();
+    const [stores, veeqoOrders, stillFrozenOpenOrders] = await Promise.all([
       prisma.store.findMany({
         where: { active: true },
         select: { id: true, name: true, storeIndex: true },
       }).then(rows => { mark("db_stores", tStores); return rows; }),
       fetchAllOrders("awaiting_fulfillment").then(rows => { mark("veeqo_orders", t0); return rows; }),
+      readStillFrozenOpenOrders()
+        .then(rows => { mark("sf_open_orders", tSfOpen); return rows; })
+        .catch((e) => {
+          console.warn("[dashboard] Still Frozen open orders lookup skipped:", e instanceof Error ? e.message : e);
+          mark("sf_open_orders", tSfOpen);
+          return [];
+        }),
     ]);
     // Map Veeqo channel name → our internal Store.
     const channelToStore = (channelName: string | undefined) => {
@@ -526,9 +543,18 @@ export async function GET(request?: NextRequest) {
       if (walmartShippedCustomerIds.has(veeqoNum)) continue;
 
       const channelName: string = o.channel?.name ?? o.channel_name ?? "";
+      const channelKey = salesChannelKey(o.channel, o.channel_id);
       const store = channelToStore(channelName);
-      const storeId = store?.id ?? "unknown";
-      const storeName = store?.name ?? channelName ?? "Unknown";
+      // Avoid collapsing unrelated non-Amazon channels (Still Frozen vs NAN Health)
+      // into a single "unknown" store bucket.
+      const storeId = store?.id ?? (channelKey ? `channel:${channelKey}` : "unknown");
+      const storeName =
+        store?.name ??
+        (channelKey === "still-frozen"
+          ? "Still Frozen"
+          : channelKey === "nan-health"
+            ? "NAN Health"
+            : channelName || "Unknown");
 
       // Convert dispatch_date to Pacific YYYY-MM-DD before sending to the
       // UI — same TZ Veeqo's own UI displays. The raw UTC ISO sliced as
@@ -627,8 +653,9 @@ export async function GET(request?: NextRequest) {
       // respects the Placed gate like every other own-brand channel.
       const orderTypeCodeForGate = (o.channel?.type_code as string | undefined)
         ?.toLowerCase() ?? "";
-      const isShopifyChannel = orderTypeCodeForGate === "shopify";
-      const skipPlacedGate = isShopifyChannel;
+      // Unchanged on purpose: every Shopify channel (NAN Health and Still
+      // Frozen) keeps skipping the gate, same as /api/shipping/plan.
+      const skipPlacedGate = orderTypeCodeForGate === "shopify";
 
       if (isBought(o)) {
         state = "bought";
@@ -791,13 +818,15 @@ export async function GET(request?: NextRequest) {
         customerPaidShipping,
         customerShippingService,
         currency: o.currency_code ?? "USD",
-        // Marketplace kind from Veeqo's channel.type_code — "amazon",
-        // "walmart", "ebay", "tiktok", "shopify", "direct" (used for
-        // Merged Orders), etc. Drives the channel-filter chips at the
-        // top of the page so new marketplaces auto-appear once their
-        // first open order shows up.
-        channelKind: ((o.channel?.type_code as string | undefined) || "")
-          .toLowerCase() || null,
+        // Canonical sales channel key from @/lib/sales/channel-identity:
+        // "amazon", "still-frozen", "nan-health", "walmart", "ebay",
+        // "tiktok", "shopify" (unknown Shopify), "direct" (Merged), etc.
+        channelKind: channelKey || null,
+        sourceSystem: "veeqo" as const,
+        shopifyOrderId: null as string | null,
+        shopifyFinancialStatus: null as string | null,
+        shopifyFulfillmentStatus: null as string | null,
+        shopifyRiskLevel: null as string | null,
         customerName,
         city,
         shipToState: stateCode,
@@ -816,17 +845,39 @@ export async function GET(request?: NextRequest) {
       });
     }
 
+    const todayYmd = todayPacific();
+    const rawOrdersById = new Map(veeqoOrders.map((order) => [String(order.id), order]));
+    const enrichedOrders = await Promise.all(orders.map(async (order) => {
+      const gift = await shippingGiftDetails(rawOrdersById.get(order.orderId));
+      return applyStillFrozenSchedule({ ...order, ...gift }, todayYmd);
+    }));
+
+    // Reconcile open Still Frozen Shopify orders missing from Veeqo (e.g. #1005)
+    // without duplicating orders already present in Veeqo (e.g. #1004).
+    const existingSfOrderNumbers = new Set(
+      enrichedOrders
+        .filter((o) => o.channelKind === "still-frozen")
+        .map((o) => normalizeOrderNumKey(o.orderNumber)),
+    );
+    const missingSfOrders = buildMissingStillFrozenOrders(
+      stillFrozenOpenOrders,
+      existingSfOrderNumbers,
+      todayYmd,
+    );
+    if (missingSfOrders.length > 0) {
+      const sfTotals = ensureTotals(STILL_FROZEN_STORE_ID, "Still Frozen", "Still Frozen");
+      sfTotals.all += missingSfOrders.length;
+      sfTotals.needAttention += missingSfOrders.length;
+    }
+
+    const allOrders = [...missingSfOrders, ...enrichedOrders];
+    const finalTimeBuckets = recomputeTimeBuckets(allOrders);
     const storeBreakdown = [...storeTotals.values()].sort((a, b) =>
       a.storeName.localeCompare(b.storeName)
     );
 
-    const rawOrdersById = new Map(veeqoOrders.map((order) => [String(order.id), order]));
-    const enrichedOrders = await Promise.all(orders.map(async (order) => ({
-      ...order,
-      ...await shippingGiftDetails(rawOrdersById.get(order.orderId)),
-    })));
     mark("total", t0);
-    console.log(`[timing] /api/shipping/dashboard ${JSON.stringify(timing)} orders=${orders.length}`);
+    console.log(`[timing] /api/shipping/dashboard ${JSON.stringify(timing)} orders=${allOrders.length} sfMissing=${missingSfOrders.length}`);
     const serverTiming = Object.entries(timing)
       .map(([k, v]) => `${k};dur=${v}`)
       .join(", ");
@@ -834,8 +885,8 @@ export async function GET(request?: NextRequest) {
       timing,
       refreshedAt,
       storeBreakdown,
-      timeBuckets,
-      orders: enrichedOrders,
+      timeBuckets: finalTimeBuckets,
+      orders: allOrders,
       // Commit the server runs — the page reloads itself when its own bundle
       // is older (see next.config.ts NEXT_PUBLIC_BUILD_SHA).
       buildSha: process.env.VERCEL_GIT_COMMIT_SHA ?? null,
