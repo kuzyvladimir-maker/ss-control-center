@@ -548,7 +548,15 @@ export async function GET(request?: NextRequest) {
       const store = channelToStore(channelName);
       // Avoid collapsing unrelated non-Amazon channels (Still Frozen vs NAN Health)
       // into a single "unknown" store bucket.
-      const storeId = store?.id ?? (channelKey ? `channel:${channelKey}` : "unknown");
+      // Still Frozen / NAN Health use the global store-filter ids
+      // (src/lib/store-filter/shopify.ts); other unmapped channels keep a prefix.
+      const storeId =
+        store?.id ??
+        (channelKey === "still-frozen" || channelKey === "nan-health"
+          ? channelKey
+          : channelKey
+            ? `channel:${channelKey}`
+            : "unknown");
       const storeName =
         store?.name ??
         (channelKey === "still-frozen"

@@ -1,7 +1,8 @@
 import { bucketForYmd, ownShipBy, type ShipByBucket } from "./own-deadline";
 import type { StillFrozenOpenOrder } from "@/lib/still-frozen/order";
 
-export const STILL_FROZEN_STORE_ID = "channel:still-frozen";
+// Same store id as the global store filter (src/lib/store-filter/shopify.ts).
+export const STILL_FROZEN_STORE_ID = "still-frozen";
 export const STILL_FROZEN_ADMIN_BASE = "https://admin.shopify.com/store/a3de02-41/orders";
 
 export function normalizeOrderNumKey(num: string | null | undefined): string {
