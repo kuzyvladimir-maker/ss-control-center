@@ -217,7 +217,7 @@ function buildDailyRevenue(
     const key = `${etDate.getFullYear()}-${String(etDate.getMonth() + 1).padStart(2, "0")}-${String(etDate.getDate()).padStart(2, "0")}`;
     const row = map.get(key) ?? { revenue: 0, orders: 0 };
     row.revenue += o.status === "Cancelled" ? 0 : o.total;
-    row.orders++;
+    if (o.status !== "Cancelled") row.orders++;
     map.set(key, row);
   }
   // Fill missing days with zero so the chart x-axis is continuous.
@@ -252,7 +252,7 @@ function buildChannelBreakdown(orders: NormalizedOrder[]) {
   for (const o of orders) {
     const row = map.get(o.channel) ?? { revenue: 0, orders: 0 };
     row.revenue += o.status === "Cancelled" ? 0 : o.total;
-    row.orders++;
+    if (o.status !== "Cancelled") row.orders++;
     map.set(o.channel, row);
   }
   return [...map.entries()]
@@ -285,7 +285,7 @@ function buildStoreBreakdown(orders: NormalizedOrder[]) {
       orders: 0,
     };
     row.revenue += o.status === "Cancelled" ? 0 : o.total;
-    row.orders++;
+    if (o.status !== "Cancelled") row.orders++;
     map.set(key, row);
   }
   return [...map.values()]
@@ -302,9 +302,12 @@ function buildStatusBreakdown(orders: NormalizedOrder[]) {
 }
 
 function summarize(orders: NormalizedOrder[]) {
-  const revenue = orders.reduce((s, o) => s + (o.status === "Cancelled" ? 0 : o.total), 0);
-  const units = orders.reduce((s, o) => s + (o.itemsCount || 0), 0);
-  const n = orders.length;
+  // Sales, units and average order share one base with the Dashboard:
+  // cancelled orders are excluded and reported only in `cancelled`.
+  const sold = orders.filter((o) => o.status !== "Cancelled");
+  const revenue = sold.reduce((s, o) => s + o.total, 0);
+  const units = sold.reduce((s, o) => s + (o.itemsCount || 0), 0);
+  const n = sold.length;
   const status = (s: string) =>
     orders.filter((o) => o.status.toLowerCase() === s.toLowerCase()).length;
   return {

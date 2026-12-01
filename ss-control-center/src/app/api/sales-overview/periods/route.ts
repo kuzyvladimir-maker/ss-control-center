@@ -224,9 +224,12 @@ interface Summary {
 }
 
 function summarize(orders: NormalizedOrder[]): Summary {
-  const revenue = orders.reduce((s, o) => s + (o.status === "Cancelled" ? 0 : o.total), 0);
-  const units = orders.reduce((s, o) => s + (o.itemsCount || 0), 0);
-  const n = orders.length;
+  // Sales, units and average order share one base with the Dashboard:
+  // cancelled orders are excluded and reported only in `cancelled`.
+  const sold = orders.filter((o) => o.status !== "Cancelled");
+  const revenue = sold.reduce((s, o) => s + o.total, 0);
+  const units = sold.reduce((s, o) => s + (o.itemsCount || 0), 0);
+  const n = sold.length;
   const status = (s: string) =>
     orders.filter((o) => o.status === s).length;
   return {

@@ -53,3 +53,28 @@ test("custom Eastern dates include the entire final day and keep both Still Froz
   assert.equal(dst.period.to, "2026-11-02T04:59:59.999Z");
   assert.equal((await query("2026-11-02", "2026-11-01")).status, 400);
 });
+
+test("cancelled orders stay listed but share no base with sales, units or average order", async t => {
+  const token = process.env.JACKIE_API_TOKEN;
+  process.env.JACKIE_API_TOKEN = "test";
+  t.after(() => { if (token === undefined) delete process.env.JACKIE_API_TOKEN; else process.env.JACKIE_API_TOKEN = token; });
+  const orders = [
+    { id: "7334634389748", number: "#1004", date: "2026-11-29T16:07:01Z", total: 78.47, units: 1, status: "Unshipped" },
+    { id: "7339170726132", number: "#1005", date: "2026-11-30T19:32:33Z", total: 150.44, units: 1, status: "Unshipped" },
+    { id: "7300000000000", number: "#1003", date: "2026-11-23T15:00:00Z", total: 61.00, units: 1, status: "Cancelled" },
+  ];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    const bounds = JSON.parse(String(options.body));
+    return Response.json({ orders: orders.filter(o => o.date >= bounds.from && o.date <= bounds.to) });
+  });
+  const result = await (await GET(new NextRequest(
+    "https://example.test/api/sales-overview?from=2026-11-01&to=2026-11-30&channels=still-frozen",
+  ))).json();
+  assert.equal(result.orders.length, 3);
+  assert.deepEqual(
+    [result.summary.revenue, result.summary.orders, result.summary.units, result.summary.avgOrder, result.summary.cancelled],
+    [228.91, 2, 2, 114.46, 1],
+  );
+  assert.deepEqual(result.byChannel, [{ channel: "still-frozen", revenue: 228.91, orders: 2 }]);
+  assert.equal(result.dailyRevenue.reduce((n: number, d: { orders: number }) => n + d.orders, 0), 2);
+});

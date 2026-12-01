@@ -1034,7 +1034,7 @@ export default function SalesOverviewPage() {
         </Card>
       )}
 
-      {data && data.summary.orders === 0 && !loading && (
+      {data && data.orders.length === 0 && !loading && (
         <Card>
           <CardContent className="py-10 text-center">
             <Package size={32} className="mx-auto mb-3 text-ink-4" />
