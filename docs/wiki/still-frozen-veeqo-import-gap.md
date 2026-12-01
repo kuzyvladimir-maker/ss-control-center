@@ -32,6 +32,10 @@ updated: 2026-12-01
 - Каналы разделены общим `salesChannelKey` (`src/lib/sales/channel-identity.ts`,
   полоса General): Amazon / Still Frozen / NAN Health — отдельные фильтры.
 
+- storeId строк Still Frozen / NAN Health в /shipping = `still-frozen` /
+  `nan-health` — те же id, что в глобальном фильтре магазинов
+  (`src/lib/store-filter/shopify.ts`).
+
 ## Тип товара Still Frozen во вкладках /shipping (2026-12-01)
 
 Владелец: #1004 (мини-эклеры) висел в **Untyped**, «надо, чтобы все заказы от
