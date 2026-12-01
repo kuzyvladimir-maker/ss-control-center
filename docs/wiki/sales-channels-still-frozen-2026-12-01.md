@@ -26,3 +26,16 @@ updated: 2026-12-01
 
 ## Ownership
 - `/shipping` is the Shipping Labels lane; it consumes these keys (hyphenated: `still-frozen`, `nan-health`).
+
+## Procurement: Still Frozen orders missing from Veeqo (2026-12-01, commit 27a0dc75c)
+- Owner did not see #1005 in Procurement: Veeqo never imported it (absent in every status), and Procurement reads only Veeqo `awaiting_fulfillment`.
+- Now `fetchProcurementCardsWithWarnings` also reads `/still-frozen-open-orders`; a PAID + UNFULFILLED order older than 30 min that Veeqo lacks in any status (`fetchOrdersInRange`) is returned as `missingInVeeqo` (`src/lib/procurement/still-frozen-missing.ts`) and shown read-only above the list: buy quantity = line qty × multipack, SF-DLV lines excluded, no "Bought" button (no Veeqo notes to write). Check failure → visible notice, never silent.
+- Root cause of the failed Veeqo import is still open (Shipping Labels lane follow-up).
+
+## Units metric
+- Still Frozen `units` = quantity of product lines only; `SF-DLV-*` / `SF delivery code` lines excluded (Shopify `subtotalLineItemsQuantity` included them). 29–30 Nov: 2 units, revenue unchanged $228.91.
+
+## Open owner decision: where to buy Still Frozen labels
+- Amazon Buy Shipping / A-to-z protection applies only to Amazon orders — not to Shopify orders shipped via Veeqo.
+- Shopify Shipping: up to $200 included insurance on eligible US labels (Grow+ plan with Shopify Payments; UPS/USPS services up to $100); claims via Shopify/Shipsurance.
+- Spoilage from delay is generally not covered by carriers for perishables. Recommendation shown to owner: buy via the Still Frozen Shopify store (same path as NAN Health).
