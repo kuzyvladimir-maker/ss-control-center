@@ -49,7 +49,10 @@ test('identity failure retains readable branch with explicit incomplete coverage
 
 test('a send that backed off before typing returns to the queue, then blocks',async()=>{
  const row={id:'t2',kind:'SEND',status:'CLAIMED',storeIndex:1,amazonOrderId:'112-8162702-1044245',buyerMessageId:'m',cardId:null,payloadJson:'{}',claimedAt:new Date(),resultJson:null as string|null};
- const db={csTask:{findUnique:async()=>row,updateMany:async({data}:{data:{status:string;resultJson:string}})=>{if(row.status!=='CLAIMED')return {count:0};row.status=data.status;row.resultJson=data.resultJson;return {count:1}}},buyerMessage:{updateMany:async()=>({count:1})}} as unknown as typeof prisma;
+ const db={
+   $transaction: async (write: (tx: typeof prisma) => Promise<unknown>) => write(db),
+   csTask:{findUnique:async()=>row,updateMany:async({data}:{data:{status:string;resultJson:string}})=>{if(row.status!=='CLAIMED')return {count:0};row.status=data.status;row.resultJson=data.resultJson;return {count:1}}},buyerMessage:{updateMany:async()=>({count:1})}
+ } as unknown as typeof prisma;
  await assert.rejects(()=>completeTask('t2','NOT_ATTEMPTED',{result:{phase:'send'}},db),/before anything was typed/);
  const first=await completeTask('t2','NOT_ATTEMPTED',{result:{phase:'focus'},error:'screen busy'},db) as {stage:string;notAttempted:number};
  assert.equal(first.stage,'requeued');assert.equal(row.status,'QUEUED');
@@ -59,7 +62,10 @@ test('a send that backed off before typing returns to the queue, then blocks',as
 
 test('a late report from an earlier claim cannot complete or requeue the current claim',async()=>{
  const row={id:'t3',kind:'SEND',status:'CLAIMED',storeIndex:1,amazonOrderId:'112-8162702-1044245',buyerMessageId:'m',cardId:null,payloadJson:'{}',claimedAt:new Date(),claimedBy:'salutem-vps#token-B',resultJson:null as string|null};
- const db={csTask:{findUnique:async()=>row,updateMany:async({where,data}:{where:{claimedBy?:string};data:{status:string}})=>{if(row.status!=='CLAIMED'||where.claimedBy!==row.claimedBy)return {count:0};row.status=data.status;return {count:1}}},buyerMessage:{updateMany:async()=>({count:1})}} as unknown as typeof prisma;
+ const db={
+   $transaction: async (write: (tx: typeof prisma) => Promise<unknown>) => write(db),
+   csTask:{findUnique:async()=>row,updateMany:async({where,data}:{where:{claimedBy?:string};data:{status:string}})=>{if(row.status!=='CLAIMED'||where.claimedBy!==row.claimedBy)return {count:0};row.status=data.status;return {count:1}}},buyerMessage:{updateMany:async()=>({count:1})}
+ } as unknown as typeof prisma;
  await assert.rejects(()=>completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'},claimToken:'token-A'},db),/claim token/);
  await assert.rejects(()=>completeTask('t3','NOT_ATTEMPTED',{result:{phase:'focus'}},db),/claim token/);
  assert.equal(row.status,'CLAIMED');

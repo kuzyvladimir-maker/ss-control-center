@@ -115,6 +115,50 @@ class RunnerSchedulingTest(unittest.TestCase):
             self.assertEqual(execute.call_args.args[0]['id'], 'healthy')
         self.assertEqual(runner._read_local_state('old')['sendIntent'], 'armed')
 
+    def test_newer_approval_recovers_the_same_task_after_an_unacknowledged_old_claim(self):
+        task = dict(make_task('same'), status='QUEUED', approvedBy='owner via hub:fixture')
+        task['payload']['sendMode'] = 'auto'
+        claim = dict(task, status='CLAIMED', payloadJson=json.dumps(task['payload']), claimToken='new-token')
+        old = dict(claimToken='old-token', claimedApprovedAt='2090-12-31T11:59:59Z', phase='preflight')
+        cleared = dict(phase='cleared', pasteEverArmed=True, draftPossible=False,
+                       report={'outcome': 'FAILED', 'result': {'phase': 'fill', 'fieldEmpty': True,
+                               'tabClosed': True, 'readbackMatched': True, 'cleanupErrors': []}})
+        self.state_dir.mkdir()
+        for prior in [old, dict(old, **cleared)]:
+            with self.subTest(phase=prior['phase']):
+                sender.save(self.state_dir / 'same.json', prior)
+                with patch.object(runner, 'hub', side_effect=[[task], sender.Refused('cs_task_claim_refused')]), \
+                     patch.object(runner, 'screen_free', return_value=True), patch.object(sender, 'execute') as execute:
+                    self.assertEqual(runner.run('live'), 'no_eligible_task')
+                    execute.assert_not_called()
+                    self.assertEqual(runner._read_local_state('same'), prior)
+                with patch.object(runner, 'hub', side_effect=[[task], claim, {'ok': True}]) as hub, \
+                     patch.object(runner, 'screen_free', return_value=True), \
+                     patch.object(sender, 'execute', return_value={'outcome': 'DONE', 'result': {}}) as execute:
+                    self.assertEqual(runner.run('live', 'same'), 'DONE')
+                    self.assertEqual(execute.call_args.args[0], task)
+                    self.assertEqual(hub.call_args_list[-1].kwargs['claim_token'], 'new-token')
+                    execute.assert_called_once()
+
+    def test_new_approval_cannot_override_a_possible_click_draft_or_ambiguous_journal(self):
+        task = dict(make_task('same'), status='QUEUED', approvedBy='owner via hub:fixture')
+        task['payload']['sendMode'] = 'auto'
+        self.state_dir.mkdir()
+        for overrides in [{'sendIntent': 'armed'}, {'draftPossible': True}, {'permitRequested': True},
+                          {'phase': 'send'}, {'pasteEverArmed': True}, {'claimedApprovedAt': None},
+                          {'claimedApprovedAt': task['approvedAt']}, {'claimedApprovedAt': '2091-01-01T00:00:00Z'},
+                          {'report': {'outcome': 'UNKNOWN', 'result': {'phase': 'send'}}}]:
+            with self.subTest(overrides=overrides):
+                prior = dict(claimToken='old', claimedApprovedAt='2090-12-01T12:00:00Z', phase='preflight')
+                prior.update(overrides)
+                sender.save(self.state_dir / 'same.json', prior)
+                with patch.object(runner, 'hub', side_effect=[[task], sender.Refused('cs_task_complete_refused')]) as hub, \
+                     patch.object(sender, 'execute') as execute:
+                    self.assertEqual(runner.run('live'), 'no_eligible_task')
+                    self.assertEqual(hub.call_args_list[-1].args[0], 'cs_task_complete')
+                    execute.assert_not_called()
+                    self.assertEqual(runner._read_local_state('same')['claimToken'], 'old')
+
     def test_full_20_row_page_rearms_once_then_stops_when_empty(self):
         page = [make_task(f'task-{i:02d}', deadline=f'2026-12-01T{i:02d}:00:00Z') for i in range(20)]
         # Mark first 19 already completed locally so task-19 is the last eligible in this 20-row page.

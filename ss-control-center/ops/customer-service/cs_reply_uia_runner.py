@@ -146,9 +146,42 @@ def deadline_key(task):
     return (1 if in_retry_delay(task) else 0, due)
 
 
-def is_eligible_live_candidate(task, *, now=None):
-    state = _read_local_state(task['id'])
-    if (state.get('claimToken') or state.get('sendIntent') or state.get('draftPossible')
+def newer_approval_replaces_claim(task, state):
+    """Only a later Hub decision can supersede a local claim that provably stopped before Send."""
+    if (not task or task.get('status') != 'QUEUED' or not state.get('claimToken')
+            or not str(task.get('approvedBy', '')).startswith('owner via hub:')
+            or task['payload'].get('sendMode') != 'auto'
+            or state.get('sendIntent') or state.get('permitRequested') or state.get('draftPossible')
+            or state.get('completed') in ('DONE', 'UNKNOWN')):
+        return False
+    try:
+        if sender.timestamp(task['approvedAt']) <= sender.timestamp(state['claimedApprovedAt']):
+            return False
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+    report = state.get('report', {})
+    if not isinstance(report, dict):
+        return False
+    result = report.get('result', {})
+    if not isinstance(result, dict) or any(result.get(key) for key in (
+        'sendClickedAt', 'sentVerification', 'leftResponseNeeded', 'draftLeft', 'permitRequested',
+    )):
+        return False
+    if state.get('phase') == 'cleared':
+        return (state.get('draftPossible') is False and report.get('outcome') == 'FAILED'
+                and result.get('phase') == 'fill' and result.get('fieldEmpty') is True
+                and result.get('tabClosed') is True and result.get('readbackMatched') is True
+                and result.get('cleanupErrors') == [])
+    before_paste = ('preflight', 'focus', 'locate', 'precheck', 'thread_verified',
+                    'write_visible', 'write_clicked', 'composer_open')
+    return (state.get('phase') in before_paste and not state.get('pasteEverArmed')
+            and report.get('outcome') in (None, 'NOT_ATTEMPTED'))
+
+
+def is_eligible_live_candidate(task, *, state=None, now=None):
+    state = _read_local_state(task['id']) if state is None else state
+    if ((state.get('claimToken') and not newer_approval_replaces_claim(task, state))
+            or state.get('sendIntent') or state.get('draftPossible')
             or state.get('completed') in ('DONE', 'UNKNOWN')):
         return False
     return not in_retry_delay(task, state=state, now=now)
@@ -267,7 +300,7 @@ def run(mode, task_id=None, *, required_mode=None):
     ordered = sorted(candidates, key=deadline_key)
 
     if mode == 'live':
-        recovered = recover_pending(task_id)
+        recovered = recover_pending(task_id, {t['id']: t for t in ordered})
         if recovered is not None:
             if task_id is None and (any(is_eligible_live_candidate(t) for t in ordered) or len(tasks) >= LIST_PAGE_LIMIT):
                 rearm_wake_marker()
@@ -295,7 +328,7 @@ def run(mode, task_id=None, *, required_mode=None):
     return 'no_eligible_task'
 
 
-def recover_pending(task_id):
+def recover_pending(task_id, queued):
     # Reports may be retried only with the original claim token. No recovery issues a click.
     if sender.STATE.is_dir():
         paths = sorted(sender.STATE.glob('*.json')) if task_id is None else [sender.STATE / (task_id + '.json')]
@@ -304,6 +337,9 @@ def recover_pending(task_id):
                 continue
             with sender.journal(file.stem) as (path, state):
                 if state.get('claimToken'):
+                    if newer_approval_replaces_claim(queued.get(file.stem), state):
+                        # Keep the old journal intact until the Hub grants the new claim.
+                        continue
                     try:
                         return recover(path, state, file.stem)
                     except sender.Refused as exc:
@@ -320,7 +356,8 @@ def run_live_task(task):
         if state.get('sendIntent') or state.get('draftPossible') or state.get('completed') in ('DONE', 'UNKNOWN'):
             return 'task_already_attempted'
         # Existing claims are recovered before task selection, including crashes after paste.
-        sender.require(not state.get('claimToken'), 'claim_recovery_required')
+        sender.require(not state.get('claimToken') or newer_approval_replaces_claim(task, state),
+                       'claim_recovery_required')
         if in_retry_delay(task, state=state):
             return 'task_retry_delayed'
         sender.require(sender.mode_switch() == 'live', 'mode_changed')

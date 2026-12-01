@@ -80,6 +80,7 @@ interface SendState {
   /** When the sender pressed Send, if it did. */
   sendClickedAt?: string | null;
   checkingReceipt?: boolean;
+  waitingForSenderReport?: boolean;
   retryAt?: string | null;
   error: string | null;
 }
@@ -150,6 +151,8 @@ function sendStatus(send: SendState | null, auto: AutoSendState | null): { tone:
     };
   if (send.status === "UNKNOWN" && send.checkingReceipt)
     return { tone: "wait", head: "The sender pressed Send", title: "Checking Amazon’s confirmation", detail: "The hub will update this case when Amazon confirms the reply. No further approval is needed." };
+  if (send.status === "FAILED" && send.waitingForSenderReport && !send.approvalExpired)
+    return { tone: "wait", head: "Approved — waiting for the sender", title: "Recovering the interrupted attempt", detail: "When the sender reconnects, it can use your existing approval if its saved report confirms the attempt stopped safely before Send." };
   if (send.status === "UNKNOWN" || (send.status === "FAILED" && !send.nothingSent))
     return {
       tone: "bad",

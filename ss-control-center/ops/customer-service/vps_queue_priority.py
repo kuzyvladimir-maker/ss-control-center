@@ -34,9 +34,7 @@ def first_eligible():
             runner.sender.validate_task(task)
             path = runner.sender.STATE / (task['id'] + '.json')
             journal = json.loads(path.read_text()) if path.exists() else {}
-            if (not isinstance(journal, dict) or journal.get('claimToken') or journal.get('sendIntent')
-                    or journal.get('draftPossible') or journal.get('completed') in ('DONE', 'UNKNOWN')
-                    or runner.in_retry_delay(task, state=journal)):
+            if not isinstance(journal, dict) or not runner.is_eligible_live_candidate(task, state=journal):
                 continue
         except (OSError, ValueError, TypeError, AttributeError):
             continue

@@ -191,6 +191,26 @@ test("a temporary evidence read failure cannot cancel an approved reply", async 
   assert.equal((await claimTask("t1", "salutem-vps", db, open)).status, "CLAIMED");
 });
 
+test("a restarted sender can recover its abandoned pre-click claim under the original approval", async () => {
+  const old = new Date(Date.now() - 2 * 3600_000);
+  const row = claimed({ claimedAt: old, approvedAt: old });
+  const { db } = fakeDb(row, { ...ON });
+  const report = { claimToken: "tok-1", error: "interrupted_attempt", result: { phase: "precheck" } };
+  assert.deepEqual((await releaseAbandonedClaims(new Date(), db)).released, ["t1"]);
+  assert.equal(row.status, "FAILED");
+  await assert.rejects(() => completeTask("t1", "NOT_ATTEMPTED", { ...report, claimToken: "foreign" }, db));
+  await assert.rejects(() => completeTask("t1", "UNKNOWN", { ...report, result: { phase: "send", sendClickedAt: old.toISOString() } }, db));
+  assert.equal(row.status, "FAILED");
+  assert.equal((await completeTask("t1", "NOT_ATTEMPTED", report, db)).retryNow, true);
+  assert.equal((await completeTask("t1", "NOT_ATTEMPTED", report, db)).stage, "requeued");
+  assert.equal((await claimTask("t1", "salutem-vps", db, open)).approvedAt, old);
+  const withdrawn = claimed({ claimedAt: old, resultJson: JSON.stringify({ permitWithdrawn: { id: "p" } }) });
+  const withdrawnDb = fakeDb(withdrawn, { ...ON }).db;
+  await releaseAbandonedClaims(new Date(), withdrawnDb);
+  await assert.rejects(() => completeTask("t1", "NOT_ATTEMPTED", report, withdrawnDb));
+  assert.equal(withdrawn.status, "FAILED");
+});
+
 // ── The switch and the sender's check-in ─────────────────────────────
 
 test("the switch: on only with the sender's exact name; every change is logged with who made it", async () => {

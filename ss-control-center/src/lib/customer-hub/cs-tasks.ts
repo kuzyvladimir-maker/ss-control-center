@@ -195,6 +195,7 @@ const TRANSIENT_UI_ERRORS = new Set([
   "UIA WinRM command failed", "UIA WinRM command unavailable",
   "UIA request expired without a current result", "UIA reader is already in use",
   "screen_transport_busy", "field_center_not_hit_tested", "write_center_not_hit_tested", "send_center_not_hit_tested",
+  "interrupted_attempt",
 ]);
 const TECHNICAL_RETRY_SECONDS = [0, 60, 120, 300] as const;
 
@@ -472,8 +473,8 @@ export async function setSendMode(taskId: string, mode: SendMode, actor: string,
 
 /**
  * A claim nobody reported on. Without a permit the hub knows no Send was
- * authorised: the attempt ends as "nothing sent" and the owner may hand the
- * reply over again. With a permit out, the click may have happened: the
+ * authorised. Keep the old claim identity so its journal can later prove a
+ * safe pre-click failure under the original approval. With a permit out, the click may have happened: the
  * result is UNKNOWN and never retried. Run by the reconcile cron.
  */
 export async function releaseAbandonedClaims(now = new Date(), db = prisma): Promise<{ released: string[]; unknown: string[] }> {
@@ -482,15 +483,21 @@ export async function releaseAbandonedClaims(now = new Date(), db = prisma): Pro
   const out = { released: [] as string[], unknown: [] as string[] };
   for (const t of rows) {
     const permit = permitOfClaim(t);
-    const res = await db.csTask.updateMany({
-      where: { id: t.id, status: "CLAIMED", updatedAt: t.updatedAt },
-      data: permit
-        ? { status: "UNKNOWN", resultJson: JSON.stringify({ phase: "send", abandoned: true, permitIssued: permit }), error: "The sender got a permit to press Send and never reported back — check the thread in Seller Central" }
-        : { status: "FAILED", resultJson: JSON.stringify({ phase: "preflight", abandoned: true }), error: "The sender took this reply and never reported back; no permit to press Send was issued, so nothing was sent" },
+    const previous = parseResult(t.resultJson);
+    const token = claimTokenOf(t.claimedBy);
+    const recoverableClaim = token && !hasSendOrDraftEvidence(previous) ? claimMark(token) : undefined;
+    const released = await db.$transaction(async tx => {
+      const res = await tx.csTask.updateMany({
+        where: { id: t.id, status: "CLAIMED", updatedAt: t.updatedAt },
+        data: permit
+          ? { status: "UNKNOWN", resultJson: JSON.stringify({ ...previous, phase: "send", abandoned: true, permitIssued: permit }), error: "The sender got a permit to press Send and never reported back — check the thread in Seller Central" }
+          : { status: "FAILED", resultJson: JSON.stringify({ ...previous, phase: "preflight", abandoned: true, recoverableClaim }), error: "The sender stopped reporting before a Send permit was issued" },
+      });
+      if (res.count !== 1) return false;
+      await tx.buyerMessage.updateMany({ where: { id: t.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
+      return true;
     });
-    if (res.count !== 1) continue;
-    await db.buyerMessage.updateMany({ where: { id: t.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
-    (permit ? out.unknown : out.released).push(t.id);
+    if (released) (permit ? out.unknown : out.released).push(t.id);
   }
   return out;
 }
@@ -513,13 +520,15 @@ export async function completeTask(
     return { ok: true, stage: "requeued", notAttempted: Number(prior.notAttempted) || 0,
       ...(typeof prior.retryAt === "string" ? { retryAt: prior.retryAt, retryNow: Date.parse(prior.retryAt) <= Date.now() } : {}) };
   }
-  if (task.status !== "CLAIMED") throw new Error(`Task ${taskId} is ${task.status}, expected CLAIMED`);
+  const recovering = task.kind === "SEND" && task.status === "FAILED" && prior.abandoned === true &&
+    !!opts.claimToken && prior.recoverableClaim === claimMark(opts.claimToken);
+  if (task.status !== "CLAIMED" && !recovering) throw new Error(`Task ${taskId} is ${task.status}, expected CLAIMED`);
   // Claims carry a token (claimTask). A report must name the claim it belongs to.
   if ((task.claimedBy || "").includes("#") && !(opts.claimToken && claimTokenOf(task.claimedBy) === opts.claimToken))
     throw new Error("Completion refused: claim token does not match the current claim of this task");
   // The row exactly as read: a permit issued or anything else written in
   // between makes the report fail, so it is read again and judged again.
-  const mine = { id: taskId, status: "CLAIMED", claimedBy: task.claimedBy, updatedAt: task.updatedAt };
+  const mine = { id: taskId, status: task.status, claimedBy: task.claimedBy, updatedAt: task.updatedAt };
   const RACED = "The task changed while the report was being recorded; nothing was written — read it and report again";
   assertActiveCsStore(task.storeIndex);
   const now = new Date();
@@ -546,24 +555,28 @@ export async function completeTask(
   const technical = (outcome === "NOT_ATTEMPTED" || cleared) && !!opts.claimToken &&
     claimTokenOf(task.claimedBy) === opts.claimToken && isAutoSend(task) && approvalFresh(task) &&
     TRANSIENT_UI_ERRORS.has(opts.error ?? "") && !hasSendOrDraftEvidence(prior) && !hasSendOrDraftEvidence(report);
+  if (recovering && !technical) throw new Error("The abandoned claim needs verified pre-send evidence under its original approval");
   if (outcome === "NOT_ATTEMPTED" || technical) {
     const count = attemptCount(prior.notAttempted) + Number(outcome === "NOT_ATTEMPTED");
     const attempts = attemptCount(prior.technicalAttempts) + 1;
     const blocked = !technical && count >= MAX_NOT_ATTEMPTED;
     const retryAt = technical ? new Date(now.getTime() + TECHNICAL_RETRY_SECONDS[Math.min(attempts, TECHNICAL_RETRY_SECONDS.length) - 1] * 1000).toISOString() : undefined;
     const retry = technical ? { technicalAttempts: attempts, retryAt } : {};
-    const changed = await db.csTask.updateMany({
-      where: mine,
-      data: {
-        status: blocked ? "BLOCKED" : "QUEUED",
-        claimedBy: null,
-        claimedAt: null,
-        resultJson: JSON.stringify({ notAttempted: count, lastPhase: phase, at: now.toISOString(), ...receipt, ...retry }),
-        error: opts.error ?? null,
-      },
+    await db.$transaction(async tx => {
+      const changed = await tx.csTask.updateMany({
+        where: mine,
+        data: {
+          status: blocked ? "BLOCKED" : "QUEUED",
+          claimedBy: null,
+          claimedAt: null,
+          resultJson: JSON.stringify({ notAttempted: count, lastPhase: phase, at: now.toISOString(), ...receipt, ...retry }),
+          error: opts.error ?? null,
+        },
+      });
+      if (changed.count !== 1) throw new Error(RACED);
+      if (blocked) await tx.buyerMessage.updateMany({ where: { id: task.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
+      if (recovering) await tx.buyerMessage.updateMany({ where: { id: task.buyerMessageId, caseStage: "SEND_BLOCKED" }, data: { caseStage: "QUEUED_SEND" } });
     });
-    if (changed.count !== 1) throw new Error(RACED);
-    if (blocked) await db.buyerMessage.updateMany({ where: { id: task.buyerMessageId }, data: { caseStage: "SEND_BLOCKED" } });
     return { ok: true, stage: blocked ? "blocked" : "requeued", notAttempted: count, ...(retryAt ? { retryAt, retryNow: attempts === 1 } : {}) };
   }
   if(task.kind === "SEND") {

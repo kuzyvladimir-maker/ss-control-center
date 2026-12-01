@@ -18,16 +18,17 @@ import { productPhoto } from "@/lib/customer-hub/product-photo";
 /** What the sender reported about the Send click itself. */
 function sendReport(resultJson: string | null) {
   try {
-    const r = resultJson ? (JSON.parse(resultJson) as { phase?: string; leftResponseNeeded?: boolean; sendClickedAt?: string; retryAt?: string }) : {};
+    const r = resultJson ? (JSON.parse(resultJson) as { phase?: string; leftResponseNeeded?: boolean; sendClickedAt?: string; retryAt?: string; abandoned?: boolean; recoverableClaim?: unknown }) : {};
     const sendClickedAt = typeof r.sendClickedAt === "string" ? r.sendClickedAt : null;
     return {
       leftResponseNeeded: r.leftResponseNeeded === true,
       sendClickedAt,
       checkingReceipt: r.phase === "verify" && Boolean(sendClickedAt),
+      waitingForSenderReport: r.abandoned === true && typeof r.recoverableClaim === "string",
       retryAt: typeof r.retryAt === "string" ? r.retryAt : null,
     };
   } catch {
-    return { leftResponseNeeded: false, sendClickedAt: null, checkingReceipt: false, retryAt: null };
+    return { leftResponseNeeded: false, sendClickedAt: null, checkingReceipt: false, waitingForSenderReport: false, retryAt: null };
   }
 }
 

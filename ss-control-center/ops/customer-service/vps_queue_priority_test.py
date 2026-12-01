@@ -85,6 +85,13 @@ class PriorityTest(unittest.TestCase):
                 self.assertNotEqual(prio.first_eligible(), key)
             (Path(d) / 'later.json').write_text(json.dumps({'sendIntent': 'stamp'}))
             self.assertIsNone(prio.first_eligible())
+            first.update(status='QUEUED', approvedBy='owner via hub:fixture')
+            first['payload']['sendMode'] = 'auto'
+            old = {'claimToken': 'old', 'claimedApprovedAt': '2026-12-01T00:00:00Z', 'phase': 'precheck'}
+            (Path(d) / 'first.json').write_text(json.dumps(old))
+            self.assertEqual(prio.first_eligible(), key)
+            (Path(d) / 'first.json').write_text(json.dumps(dict(old, permitRequested=True)))
+            self.assertIsNone(prio.first_eligible())
             listed.assert_called_with()
 
     def test_new_approval_breaks_cache_and_failed_candidate_does_not_starve_other_work(self):
