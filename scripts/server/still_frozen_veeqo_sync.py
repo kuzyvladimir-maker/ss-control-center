@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep Still Frozen (Shopify) and Veeqo in step. Run from cron every 5 minutes.
+"""Keep Still Frozen (Shopify) and Veeqo in step. Run from cron once an hour.
 
   1. IMPORT  — every paid, open Shopify order Veeqo skipped is created in Veeqo
                (still_frozen_veeqo_import.py; safe to repeat).
