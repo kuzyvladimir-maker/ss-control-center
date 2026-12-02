@@ -117,3 +117,26 @@ test("repair: healthy bodies are never re-read", async () => {
   });
   assert.equal(calls, 0);
 });
+
+// Orders our importer creates for Still Frozen live in an internal direct
+// Veeqo store; every reader must see them as the Still Frozen Shopify channel.
+test("Still Frozen Direct store is presented as the Still Frozen channel", () => {
+  const direct = () => ({
+    id: 2335025460,
+    number: "#1005",
+    channel_id: 1281567,
+    channel: { id: 1281567, name: "Still Frozen Direct", type_code: "direct" },
+    line_items: [li(1, "SF-15973710215-M")],
+  });
+  const single = normalizeVeeqoResponse("/orders/2335025460", direct());
+  assert.equal(single.channel.id, 1212612);
+  assert.equal(single.channel.type_code, "shopify");
+  assert.equal(single.channel.name, "Still Frozen");
+  assert.equal(single.channel.veeqo_store_id, 1281567);
+  assert.equal(single.channel_id, 1212612);
+
+  const other = { id: 7, number: "X", channel: { id: 698758, name: "Phone", type_code: "direct" }, line_items: [] };
+  const list = normalizeVeeqoResponse("/orders?page=1", [direct(), other]);
+  assert.equal(list[0].channel.id, 1212612);
+  assert.deepEqual(list[1].channel, { id: 698758, name: "Phone", type_code: "direct" });
+});

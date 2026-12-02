@@ -93,7 +93,7 @@ const money = (n: number) => `$${n.toFixed(2)}`;
 function skipText(reason: EngineSkipReason, boxSize?: string | null): string {
   switch (reason) {
     case "not_amazon":
-      return "движок работает только для Amazon";
+      return "движок работает только для Amazon и Still Frozen";
     case "no_box":
       return "у заказа не задан размер коробки";
     case "box_unrecognized":

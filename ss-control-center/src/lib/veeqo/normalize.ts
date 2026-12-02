@@ -86,10 +86,36 @@ export function isMalformedVeeqoOrder(
   return fields ? broken.some((f) => fields.includes(f)) : broken.length > 0;
 }
 
+// Still Frozen orders live in two Veeqo stores. Veeqo's own Shopify import
+// fills the Shopify store; orders Veeqo skips (it keeps only the first 250
+// variants of a product, so most delivery-code lines are unknown to it) are
+// created by our server importer in an internal direct store, because Veeqo
+// refuses API-created orders on a marketplace store. Both are the same sales
+// channel, so the direct store is presented as the Shopify one everywhere.
+// See docs/wiki/still-frozen-veeqo-import-gap.md.
+export const STILL_FROZEN_SHOPIFY_CHANNEL_ID = 1212612;
+export const STILL_FROZEN_DIRECT_CHANNEL_ID = 1281567;
+
+function aliasStillFrozenDirectChannel(o: Record<string, any>): void {
+  const channel = isObj(o.channel) ? (o.channel as Record<string, any>) : null;
+  const id = String(channel?.id ?? o.channel_id ?? "");
+  if (id !== String(STILL_FROZEN_DIRECT_CHANNEL_ID)) return;
+  o.channel = {
+    ...(channel ?? {}),
+    id: STILL_FROZEN_SHOPIFY_CHANNEL_ID,
+    name: "Still Frozen",
+    type_code: "shopify",
+    // The real Veeqo store, kept for diagnostics.
+    veeqo_store_id: STILL_FROZEN_DIRECT_CHANNEL_ID,
+  };
+  if (o.channel_id != null) o.channel_id = STILL_FROZEN_SHOPIFY_CHANNEL_ID;
+}
+
 /** Normalise one order in place; returns it. */
 export function normalizeVeeqoOrder<T>(order: T): T {
   if (!isObj(order)) return order;
   const o = order as Record<string, any>;
+  aliasStillFrozenDirectChannel(o);
   for (const field of ORDER_ARRAY_FIELDS) {
     const v = o[field];
     if (v == null || Array.isArray(v)) continue;

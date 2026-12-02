@@ -422,6 +422,11 @@ export async function getRatesForShipDate(
     },
   ];
 
+  // Amazon Buy Shipping needs the marketplace line ids; any other channel is
+  // quoted on Veeqo's own carrier accounts and Veeqo rejects `channel_items`-less
+  // Amazon quotes, so the flag must follow the order's real channel.
+  const channelType = String(order.channel?.type_code ?? "").toLowerCase();
+  const isAmazonOrder = channelType === "amazon" || order.channel?.name === "Merged Orders";
   const channelItems = (order.line_items ?? [])
     .map((li: any) => ({
       remote_id: String(li?.remote_id ?? li?.id ?? ""),
@@ -434,10 +439,10 @@ export async function getRatesForShipDate(
     from_address: fromAddress,
     parcels,
     customer_reference: order.number,
-    is_amazon_order: true,
+    is_amazon_order: isAmazonOrder,
     due_date: order.due_date || undefined,
     preferred_shipment_date: preferredShipmentDate,
-    channel_items: channelItems,
+    channel_items: isAmazonOrder ? channelItems : undefined,
     include_unavailable_quotes: false,
   };
 

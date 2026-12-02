@@ -40,6 +40,8 @@ import {
   isProcurementPlaced,
   procurementPlacedSource,
 } from "@/lib/procurement/placed";
+import { isStillFrozenChannelOrder } from "@/lib/procurement/still-frozen";
+import { getStillFrozenOrder } from "@/lib/still-frozen/order";
 // The rate-choosing rules themselves live in one shared module, so the merged-
 // group quote (/api/shipping/merge/rates) runs the identical algorithm instead
 // of leaving the operator to eyeball a price list.
@@ -439,6 +441,13 @@ export async function GET(request: NextRequest) {
       const isMergedAmazon = channel === "Merged Orders";
       const isAmazon = channelType === "amazon" || isMergedAmazon;
       const isWalmart = channelType === "walmart";
+      // Still Frozen is our own cold-chain store: its orders are packed and
+      // rate-picked exactly like frozen Amazon orders (owner, 2026-12-01) —
+      // our catalog box/weight, date-anchored quotes, the temperature engine.
+      // Only the Amazon-specific parts stay Amazon-only (marketplace deadline,
+      // Monday shift: a Still Frozen customer is waiting for the parcel).
+      const isStillFrozen = !isAmazon && !isWalmart && isStillFrozenChannelOrder(order);
+      const ownColdChain = isAmazon || isStillFrozen;
       // Everything else (eBay, TikTok, Shopify, Etsy, direct…) rate-shops
       // through Veeqo just like Amazon — same /shipping/rates endpoint,
       // same selectBestRate logic. We default to the Amazon-style path
@@ -475,8 +484,17 @@ export async function GET(request: NextRequest) {
       // resolves that to FROZEN instead of stopping (owner, 2026-10-23).
       let firstLineTags: string[] = [];
       let missingTagStop = false;
+      // Lines that carry a temperature. The Still Frozen delivery line
+      // (SF-DLV-…: cooler + gel ice) is a service line with no class of its
+      // own, so it must not decide the order's type.
+      const classLineItems: typeof order.line_items = isStillFrozen
+        ? (order.line_items ?? []).filter(
+            (li: { sellable?: { sku_code?: string; sku?: string } }) =>
+              !/^SF-DLV-/i.test(String(li?.sellable?.sku_code ?? li?.sellable?.sku ?? "").trim()),
+          )
+        : order.line_items ?? [];
       const productId: number | null =
-        order.line_items?.[0]?.sellable?.product?.id || null;
+        classLineItems?.[0]?.sellable?.product?.id || null;
 
       if (isWalmart) {
         productType = "Dry";
@@ -512,7 +530,7 @@ export async function GET(request: NextRequest) {
                 productType = "Frozen";
               } else if (tagNames.some((t: string) => t.includes("dry"))) {
                 productType = "Dry";
-              } else if (!isAmazon) {
+              } else if (!ownColdChain) {
                 // TikTok / eBay / Shopify / direct — these channels only
                 // sell Dry goods (supplements, accessories) in this op;
                 // the Frozen/Dry classification gate exists for Amazon's
@@ -560,7 +578,7 @@ export async function GET(request: NextRequest) {
               product?: { id?: number };
             };
           };
-          const rawLines: ClassLine[] = order.line_items ?? [];
+          const rawLines: ClassLine[] = classLineItems ?? [];
           const lineProductIds = rawLines.map(
             (li) => li?.sellable?.product?.id ?? li?.sellable?.product_id ?? null,
           );
@@ -745,7 +763,7 @@ export async function GET(request: NextRequest) {
         // bought for this SKU or this exact listing title, and write it back
         // so the SKU is complete from now on. Amazon only: other channels
         // quote from the package already set in Veeqo.
-        if (!stopReason && isAmazon && !skuData?.hasCompleteData) {
+        if (!stopReason && ownColdChain && !skuData?.hasCompleteData) {
           const shipped = await timed("db_package_history", shippedPackageFor());
           const dims = shipped ? resolveBoxDimensions(shipped.boxSize) : null;
           if (shipped && dims) {
@@ -753,7 +771,7 @@ export async function GET(request: NextRequest) {
               ...(skuData ?? {
                 sku: firstSku,
                 productTitle: historyProduct,
-                marketplace: "Amazon",
+                marketplace: isStillFrozen ? "Still Frozen" : "Amazon",
                 category: "",
                 weightFedex: null,
               }),
@@ -770,7 +788,7 @@ export async function GET(request: NextRequest) {
                   create: {
                     sku: firstSku,
                     productTitle: historyProduct || null,
-                    marketplace: "Amazon",
+                    marketplace: isStillFrozen ? "Still Frozen" : "Amazon",
                     weight: skuData.weight,
                     length: skuData.length,
                     width: skuData.width,
@@ -809,9 +827,9 @@ export async function GET(request: NextRequest) {
         // still use skuData when it exists (to optionally re-push the
         // allocation_package below), but never block on its absence —
         // Veeqo's existing package is fine.
-        if (!stopReason && !skuData && isAmazon) {
+        if (!stopReason && !skuData && ownColdChain) {
           stopReason = `SKU ${firstSku} not in SKU Database`;
-        } else if (!stopReason && skuData && !skuData.hasCompleteData && isAmazon) {
+        } else if (!stopReason && skuData && !skuData.hasCompleteData && ownColdChain) {
           stopReason = `SKU ${firstSku}: missing weight/dimensions`;
         } else if (skuData) {
           skuWeight = skuData.weight;
@@ -835,12 +853,27 @@ export async function GET(request: NextRequest) {
       // Only Amazon / Walmart due_date is an enforced delivery promise. On
       // Shopify (NAN health) etc. Veeqo puts the SHIP-BY there, and a
       // "deliver by today" filter stopped every rate — see delivery-by.ts.
-      const { deliveryBy } = resolveDeliveryBy({
+      const resolvedDeliveryBy = resolveDeliveryBy({
         dueDate: order.due_date,
         dispatchDate: order.dispatch_date,
         shipDay: actualShipDay,
         enforcedDeadline: isAmazon || isWalmart,
       });
+      let deliveryBy = resolvedDeliveryBy.deliveryBy;
+      // Still Frozen: the arrival date the customer picked at checkout is the
+      // delivery deadline. Without one there is no promise date, and the frozen
+      // transit cap alone limits the pick.
+      if (isStillFrozen && !stopReason) {
+        try {
+          const arrival = (await timed("still_frozen_order", getStillFrozenOrder(order)))?.arrivalDate;
+          if (arrival && arrival >= actualShipDay) deliveryBy = arrival;
+        } catch (e) {
+          console.warn(
+            `[plan] ${order.number} Still Frozen arrival date unavailable:`,
+            e instanceof Error ? e.message : e,
+          );
+        }
+      }
       const allocationId = order.allocations?.[0]?.id;
 
       // Normalize a malformed ShipTo before quoting. Amazon B2B / DC orders pack
@@ -994,7 +1027,7 @@ export async function GET(request: NextRequest) {
           // MASTER_PROMPT_v3.5 §7 + wiki/veeqo-rate-shopping-api.md. Everything
           // else keeps the old allocation-rates path (Dry needs no date
           // anchoring; non-Amazon packs dims in Veeqo).
-          const useNewRateApi = productType === "Frozen" && isAmazon;
+          const useNewRateApi = productType === "Frozen" && ownColdChain;
           // Parcel for the new API, built from OUR catalog dims (lbs → oz).
           // resolveBoxDimensions handles named presets ("XL") too — without it a
           // named box fell through to the stale-allocation fallback and mispriced
@@ -1166,7 +1199,7 @@ export async function GET(request: NextRequest) {
           // or no cooler size → we leave the summer pick alone.
           const coldClass = tempClass === "FROZEN" || tempClass === "CHILLED";
           if (tempEngineOn && coldClass) {
-            engineSkip = !isAmazon
+            engineSkip = !ownColdChain
               ? "not_amazon"
               : !skuBoxSize
                 ? "no_box"
@@ -1180,7 +1213,7 @@ export async function GET(request: NextRequest) {
           }
           if (
             tempEngineOn &&
-            isAmazon &&
+            ownColdChain &&
             coldClass &&
             skuBoxSize &&
             rates.length > 0
