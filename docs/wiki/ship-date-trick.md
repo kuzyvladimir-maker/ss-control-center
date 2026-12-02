@@ -5,7 +5,7 @@
 ## Суть
 Для холодовых Amazon-заказов (`FROZEN` и `CHILLED`) отгрузка в конце недели часто либо не даёт ни одного тарифа в разрешённом окне транзита, либо оставляет только дорогие экспресс-/субботние варианты. Сдвиг **физического дня отгрузки** (`physicalShipDate`) на следующий рабочий понедельник открывает более дешёвые (или более быстрые) будничные тарифы, при этом **дата этикетки для Amazon** (`labelDate`) не меняется (обычно сегодня; после 15:00 ET при запасе по `Ship by` — следующий рабочий день) — Late Shipment Rate не страдает.
 
-Алгоритм автоматический и работает в **обоих** профилях (`Live` и `Summer`).
+Алгоритм автоматический для `Live`, `Summer` и `Shadow`. `Shadow` сохраняет выбор v3.5.
 
 ## Когда запускается (`plan/route.ts`)
 Условия в `src/app/api/shipping/plan/route.ts`:
@@ -15,31 +15,29 @@
 - `nextMonday = nextMondayFrom(effectiveShipDay)` (автоматически пропускает федеральные праздники США) хотя бы на 1 день раньше дедлайна (`monDeadlineDays >= 1`).
 
 ## Как котируется понедельник (в `/api/shipping/plan`)
-> Старый механизм `PUT dispatch_date → sleep 800ms → GET /shipping/rates → restore` **заменён** в Master Prompt v3.5 на date-anchored Rate Shopping API без мутации заказа.
-
 1. Вызывается `getRatesForLaterShipDay(order, nextMonday, effectiveShipDay, newApiParcel, baseRates)` → **`POST /shipping/api/v1/rates`** с `preferred_shipment_date = "${nextMonday}T16:00:00Z"` и габаритами из нашего каталога.
 2. **Проверка честности якоря (`anchorHonored` / `quoteAnchorDay`):**
    - `getRatesForLaterShipDay` сравнивает `delivery_promise_date` общих сервисов между базовой датой и понедельником (с учётом `pickupGapBusinessDays`, чтобы `Sun → Mon = 0` не считалось ошибкой).
    - Если сравнение с базовой датой сдвига не показало, делается проба `laterYmd + 1 рабочий день` (Пн против Вт): сдвиг EDD между ними означает, что дата учитывается.
-   - Если Veeqo **проигнорировал** `preferred_shipment_date` (`anchorHonored = false`, доказанный баг Veeqo от 2026-10-06), EDD возвращаются **без изменения** с `quoteAnchorDay = effectiveBusinessDay(baseYmd)`, а **автоматический Monday-shift отменяется** (отгружаем сегодня, чтобы не получить ложный «1-дневный» транзит).
+   - Если Veeqo **проигнорировал** `preferred_shipment_date` (`anchorHonored = false`, доказанный баг Veeqo от 2026-10-06), EDD возвращаются **без изменения** с `quoteAnchorYmd = effectiveBusinessDay(baseYmd)`. Понедельничный кандидат отклоняется. Для базовой будущей котировки план сохраняет якорь в `quoteAnchorDay` и использует его при проверке транзита и дедлайна в обоих селекторах.
 3. **Выбор лучшего тарифа понедельника:**
-   - В **`Live`**: запрашивается погода `getRouteWeather(destZip, nextMonday)` и запускается `selectTempAwareRate` (с тем же `summerCapDays` и учётом доп. льда на понедельник).
-   - В **`Summer` / `Shadow`**: запускается `selectBestRate` от `nextMonday`.
+   - В **`Live`**, если для базового дня был доступен погодный движок, запрашивается новый прогноз и запускается `selectTempAwareRate` с тем же `summerCapDays`. При отсутствии прогноза понедельника погодный кандидат пуст.
+   - В **`Summer` / `Shadow`** и при пропуске погодного движка на базовой дате запускается `selectBestRate` от `nextMonday`.
 4. **Решение «Сегодня vs Понедельник» (`chooseTodayOrMonday` в `src/lib/shipping/rate-selection.ts`):**
-   Понедельник выигрывает, если выполнено **любое** из 3 условий:
+   При валидном тарифе понедельника достаточно **любого** из трёх условий:
    1. **Сегодня нет валидного тарифа** (`!todayPick && mondayPick`);
    2. **Понедельник быстрее в транзите** (`mondayTransit < todayTransit`) **и дороже не более чем на `$3`** (`mondayPrice <= todayPrice + $3`, `FROZEN_SPEED_TOLERANCE_USD = 3`);
-   3. **Понедельник более чем на 15% дешевле** (`mondayPrice < todayPrice * 0.85`, `MONDAY_SHIFT_MIN_SAVING_PCT = 0.15`), даже если транзит на день длиннее (оба варианта уже прошли холодовой лимит и дедлайн).
-   - Иначе остаётся отгрузка сегодня.
-5. Если победил понедельник: `physicalShipDate = nextMonday`, `labelDate` остаётся `computeLabelDate(shipBy)`, `shipDateTrickApplied = true`, в `notes` пишется `Shifted to Mon YYYY-MM-DD: <reason>`. Заказ в Veeqo на этапе плана **не мутируется**.
+   3. **Понедельник более чем на 15% дешевле** (`mondayPrice < todayPrice * 0.85`, `MONDAY_SHIFT_MIN_SAVING_PCT = 0.15`), даже если транзит дольше (оба варианта уже прошли холодовой лимит и дедлайн).
+   - Иначе остаётся базовый вариант.
+5. Если победил понедельник, `actualShipDay` становится `nextMondayFrom(baseShipDay)`, `physicalShipDate` — `nextMondayFrom(labelDate)`. `labelDate` остаётся прежней, `shipDateTrickApplied = true`, в `notes` появляется `Shifted to Mon YYYY-MM-DD: <reason>`. Понедельничная котировка сама по себе не меняет заказ в Veeqo.
 
 ## Как применяется при покупке (в `/api/shipping/buy` и `/api/shipping/merge/buy`)
 Покупка идёт через Allocation Pool, который привязан к `order.dispatch_date`, поэтому при `physicalShipDate !== labelDate` выполняется **dual-date dance**:
 1. `PUT /orders/{id}` → `dispatch_date = physicalShipDate T06:59:59.000Z`.
 2. Живая перекотировка `GET /shipping/rates/{allocationId}` (с ретраем пустого пула) и сопоставление через `matchLiveRate`.
-3. **ДО покупки (`POST /shipping/shipments`)**: `PUT /orders/{id}` → `dispatch_date = labelDate T06:59:59.000Z`, чтобы этикетка напечаталась с датой `Label` для Amazon (LSR = 0). Если re-quote не нашёл ставку или покупка упала, `dispatch_date` остаётся на `labelDate` (исходную дату `buy/route.ts` возвращает только после разового переякоривания и ручной `Label` при совпадающих датах).
+3. **ДО покупки (`POST /shipping/shipments`)**: `PUT /orders/{id}` → `dispatch_date = labelDate T06:59:59.000Z`, чтобы этикетка напечаталась с датой `Label` для Amazon. Если re-quote не нашёл ставку или покупка упала, `dispatch_date` остаётся на `labelDate` (исходную дату `buy/route.ts` возвращает только после разового переякоривания и ручной `Label` при совпадающих датах).
 4. `POST /shipping/shipments` (строго 1 POST, 0 retry).
-5. В employee note Veeqo дописывается `📅 SHIP ON YYYY-MM-DD`, а PDF кладётся в папку Google Drive по `physicalShipDate`.
+5. Для одиночной покупки employee note Veeqo получает `📅 SHIP ON YYYY-MM-DD`, а папка PDF в Google Drive выбирается по `physicalShipDate`. У групп отдельный маршрут (§5.7 канона).
 
 ## Связанные файлы
 - `ss-control-center/src/lib/shipping/rate-selection.ts` — `chooseTodayOrMonday`, `FROZEN_SPEED_TOLERANCE_USD`, `MONDAY_SHIFT_MIN_SAVING_PCT`

@@ -48,7 +48,7 @@ export function frozenMaxCalDays(riskLevel: string | null | undefined): number {
 
 ### 3. Применение при выборе ставки
 - **В `Live` (`selectTempAwareRate`):** передаётся `summerCapDays: frozenMaxCalDays(frozenRiskLevel)` как для сегодняшней котировки, так и для понедельника в Monday-shift.
-- **В `Summer` / `Shadow` и `merge/rates` (`selectBestRate`):** фильтрует пул `r.calDays <= maxCalDays`, затем выбирает среди валидных ставок с порогом `≤ +$3` за более быстрый транзит. *(Старые запреты «Среда без Ground» и «Пятница без FedEx Express» отменены в v3.5 и больше не применяются.)*
+- **В `Summer` / `Shadow` и `merge/rates` (`selectBestRate`):** фильтрует пул `r.calDays <= maxCalDays`, затем выбирает среди валидных ставок с порогом `≤ +$3` за более быстрый транзит.
 
 ### 4. Отображение в UI
 - На карточке показывается `FrozenRiskBadge` с уровнем риска.
@@ -59,7 +59,7 @@ export function frozenMaxCalDays(riskLevel: string | null | undefined): number {
 ## 🤔 Что НЕ изменилось
 - Если `alert.status !== "pending"` (`applied` / `ignored` / `resolved`) — алерт не учитывается, действует стандартный пол/кап `3` дня.
 - Если `FrozenRiskAlert` отсутствует — действует стандартный пол/кап `3` дня.
-- Для `DRY` и не-Amazon (включая Walmart) правило не применяется.
+- Для `DRY` холодового лимита нет. Погодный селектор применяется только к холодовым Amazon-заказам. Если другой Veeqo-канал доходит до `selectBestRate` с `productType = "Frozen"`, он тоже получает лимит v3.5.
 
 ---
 
