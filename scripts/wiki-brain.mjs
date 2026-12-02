@@ -338,6 +338,26 @@ function hookPostEdit() {
  * пока вся вики не идеальна. Глобальную гигиену показывает hook-session + ручной аудит.
  * Loop-safe: при stop_hook_active=true выходим тихо (один блок на завершение).
  */
+/** true, если про этот же набор файлов (те же пути и времена правки) уже напоминали. */
+function driftAlreadyReported(files) {
+  try {
+    const sig = files
+      .map((f) => {
+        let m = 0;
+        try { m = fs.statSync(path.join(REPO_ROOT, f)).mtimeMs; } catch { /* удалён */ }
+        return `${f}:${m}`;
+      })
+      .sort()
+      .join('|');
+    const mark = path.join(REPO_ROOT, '.git', 'wiki-brain-drift-reported');
+    if (exists(mark) && read(mark) === sig) return true;
+    fs.writeFileSync(mark, sig);
+    return false;
+  } catch {
+    return false; // не смогли запомнить — лучше напомнить лишний раз
+  }
+}
+
 function hookStop() {
   const p = parsePayload();
   if (p?.stop_hook_active) process.exit(0);
@@ -363,7 +383,11 @@ function hookStop() {
   if (newBroken.length) msgs.push(`битые ссылки: ${newBroken.map((b) => `${b.from}→${b.target}`).join(', ')}`);
 
   // Дрейф код↔доки
-  if (git.drift) {
+  // Об одном и том же наборе изменённых файлов напоминаем ОДИН раз. Дерево общее
+  // для нескольких агентов: чужой незакоммиченный файл раньше заставлял каждого
+  // агента после каждого ответа писать владельцу «вики обновлять не нужно», и
+  // эта отписка закрывала собой настоящий ответ (жалоба владельца 2026-12-01).
+  if (git.drift && !driftAlreadyReported(git.codeChanged)) {
     msgs.push(`код менялся (${git.codeChanged.length} файл(ов) в src/), но docs/ не тронут — обнови вики или подтверди, что не нужно`);
   }
 
