@@ -214,6 +214,24 @@ def _ledger_path(order_number):
     return os.path.join(STATE_DIR, order_number.lstrip("#") + ".json")
 
 
+def write_ledger(order_number, data):
+    """Replace the ledger in one step, so a crash never leaves half a file."""
+    path = _ledger_path(order_number)
+    with open(path + ".tmp", "w") as fh:
+        json.dump(data, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(path + ".tmp", path)
+
+
+def read_ledger(order_number):
+    try:
+        with open(_ledger_path(order_number)) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
 def import_order(order_number, shop, veeqo_key, dry_run=False):
     """Returns {"status": "exists"|"created"|"would_create", "veeqoOrderId": int|None, ...}.
     Raises ImportRefused for a safe refusal, RuntimeError when the outcome is unknown."""
@@ -225,22 +243,29 @@ def import_order(order_number, shop, veeqo_key, dry_run=False):
         with requests.Session() as session:
             session.headers["x-api-key"] = veeqo_key
             existing = _find_in_veeqo(session, order_number)
+            ledger = read_ledger(order_number)
             if existing:
+                ours = [o for o in existing if (o.get("channel") or {}).get("id") == DIRECT_CHANNEL_ID
+                        and str(o.get("status") or "") != "cancelled"]
+                if ours and not dry_run and (ledger or {}).get("state") != "created":
+                    # Our copy exists but the ledger does not say so (an earlier POST
+                    # whose answer was lost, or a copy made by hand): adopt it, so
+                    # the tracking step can find it.
+                    write_ledger(order_number, {
+                        "state": "created", "at": time.time(), "veeqoOrderId": ours[0]["id"],
+                        "shopifyOrderId": _read_shopify(order_number, shop).get("legacyResourceId")})
                 return {"status": "exists", "veeqoOrderId": existing[0]["id"],
-                        "veeqoStatus": existing[0].get("status"), "copies": len(existing)}
-            ledger = None
-            if os.path.exists(_ledger_path(order_number)):
-                with open(_ledger_path(order_number)) as fh:
-                    ledger = json.load(fh)
+                        "veeqoStatus": existing[0].get("status"), "copies": len(existing),
+                        "live": sum(1 for o in existing if str(o.get("status") or "") != "cancelled")}
             if ledger and ledger.get("state") == "created":
                 # We created it and Veeqo no longer lists it: never create it again.
                 raise ImportRefused("ALREADY_IMPORTED", "This order was imported earlier and is no longer listed in Veeqo")
             if ledger and ledger.get("state") == "posting":
-                # A POST went out earlier and its result was never confirmed. Veeqo's
-                # search above does not show the order; indexing can lag, so wait a
-                # safe interval before allowing a new attempt.
-                if time.time() - float(ledger.get("at") or 0) < 15 * 60:
-                    raise RuntimeError("An earlier import attempt is unconfirmed; retry later")
+                # A POST went out and its result was never confirmed. Veeqo does not
+                # list the order now, but that proves nothing: a second POST could
+                # make a duplicate. Only a person may clear this (delete the ledger
+                # file after checking Veeqo).
+                raise ImportRefused("UNCONFIRMED_ATTEMPT", "An earlier import attempt has no confirmed outcome; check Veeqo by hand")
             order = _read_shopify(order_number, shop)
             plan = _plan(order, session)
             if dry_run:
@@ -267,8 +292,8 @@ def import_order(order_number, shop, veeqo_key, dry_run=False):
             }}
             # No dispatch_date: Veeqo's own Shopify import leaves it empty too, and
             # the Command Center takes the ship day from the Shopify order itself.
-            with open(_ledger_path(order_number), "w") as fh:
-                json.dump({"state": "posting", "at": time.time()}, fh)
+            write_ledger(order_number, {"state": "posting", "at": time.time(),
+                                        "shopifyOrderId": order.get("legacyResourceId")})
             try:
                 response = _veeqo(session, "POST", "/orders", json=body)
             except requests.RequestException as error:
@@ -281,9 +306,9 @@ def import_order(order_number, shop, veeqo_key, dry_run=False):
                     detail = json.dumps(created)[:300] if created else ""
                     raise ImportRefused("VEEQO_REJECTED", f"Veeqo rejected the order (HTTP {response.status_code}) {detail}")
                 raise RuntimeError(f"Veeqo order create HTTP {response.status_code}; outcome unknown")
-            with open(_ledger_path(order_number), "w") as fh:
-                json.dump({"state": "created", "at": time.time(), "veeqoOrderId": created["id"],
-                           "shopifyOrderId": order.get("legacyResourceId")}, fh)
+            write_ledger(order_number, {"state": "created", "at": time.time(),
+                                        "veeqoOrderId": created["id"],
+                                        "shopifyOrderId": order.get("legacyResourceId")})
             try:
                 _veeqo(session, "PUT", f"/orders/{created['id']}",
                        json={"order": {"employee_notes_attributes": [{"text": NOTE}]}})

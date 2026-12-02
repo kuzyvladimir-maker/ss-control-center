@@ -151,8 +151,18 @@ export async function POST(request: NextRequest) {
     const picked = orderIds.map((id) => byId.get(id)).filter(Boolean) as VeeqoOrderLite[];
 
     for (const order of picked) {
-      const block = stillFrozenLabelBlock(await getStillFrozenOrder(order), true);
+      const stillFrozen = await getStillFrozenOrder(order);
+      const block = stillFrozenLabelBlock(stillFrozen, true);
       if (block) return NextResponse.json({ error: block }, { status: 409 });
+      // A merged group is rated by the Dry selector for every non-Amazon
+      // channel — no frozen transit cap, no arrival date. Until group rates
+      // carry the strictest member class, a Still Frozen order ships alone.
+      if (stillFrozen) {
+        return NextResponse.json(
+          { error: `Still Frozen order ${order.number} can't be merged: a merged label is rated without the frozen transit rules. Buy its label separately.` },
+          { status: 409 },
+        );
+      }
     }
 
     if (picked.length !== orderIds.length) {

@@ -629,7 +629,9 @@ export async function GET(request: NextRequest) {
           // (a mixed order with any cold item is cold chain), a manual DRY
           // makes it Dry, and an untagged SKU is FROZEN instead of a stop.
           // Shadow/summer keep the old first-line Frozen/Dry type untouched.
-          if (rateProfile === "live" && !isWalmart) {
+          // Still Frozen takes the strictest class in every profile: a dry
+          // item listed first must never ship a frozen box on a Dry rate.
+          if ((rateProfile === "live" || isStillFrozen) && !isWalmart) {
             productType = oc.tempClass === "DRY" ? "Dry" : "Frozen";
             if (missingTagStop) {
               stopReason = null;
@@ -641,6 +643,27 @@ export async function GET(request: NextRequest) {
             `[temp-class] ${order.number} class resolve failed:`,
             e instanceof Error ? e.message : e,
           );
+        }
+      }
+
+      // Engine off ("summer") reads only the first line. For a mixed Still
+      // Frozen order that is not enough: any other line that is not tagged dry
+      // makes the whole box cold chain.
+      if (isStillFrozen && !tempEngineOn && productType === "Dry") {
+        for (const li of (classLineItems ?? []).slice(1)) {
+          const pid = li?.sellable?.product?.id ?? li?.sellable?.product_id ?? null;
+          let dry = false;
+          try {
+            const p = pid != null ? await timed("veeqo_product", getProduct(pid)) : null;
+            dry = (p?.tags || []).some((t: { name?: string } | string) =>
+              parseTempClass(typeof t === "string" ? t : t.name || "") === "DRY");
+          } catch {
+            /* unknown → cold chain */
+          }
+          if (!dry) {
+            productType = "Frozen";
+            break;
+          }
         }
       }
 
@@ -866,7 +889,9 @@ export async function GET(request: NextRequest) {
       if (isStillFrozen && !stopReason) {
         try {
           const arrival = (await timed("still_frozen_order", getStillFrozenOrder(order)))?.arrivalDate;
-          if (arrival && arrival >= actualShipDay) deliveryBy = arrival;
+          // Kept even when it can no longer be met: no rate then passes and
+          // the card says so, instead of quietly recommending a late one.
+          if (arrival) deliveryBy = arrival;
         } catch (e) {
           console.warn(
             `[plan] ${order.number} Still Frozen arrival date unavailable:`,
