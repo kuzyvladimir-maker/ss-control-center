@@ -136,3 +136,7 @@ Walmart. Деньги списываются один раз.
 - [Merge Orders — Phase A1](merge-orders.md)
 - [Merge Orders — design notes](merge-orders-design.md)
 - [Shipping Labels — модуль](shipping-labels.md)
+
+## 2026-12-02 — "Merge does nothing" = the Bought gate, shown off-screen
+
+The owner ticked Kathleen Grey's two orders (112-9104565-5237858, 112-2181048-3926659), pressed Merge three times and saw nothing. Prod logs: three POSTs, all 409. Neither order was marked Bought in Procurement, so the procurement gate refused them, as designed. The page printed the reason only at the top, out of view. Fix `a199abcae`: the page checks the Bought gate before the call and shows the reason in red next to the Merge button, naming the orders to mark Bought.
