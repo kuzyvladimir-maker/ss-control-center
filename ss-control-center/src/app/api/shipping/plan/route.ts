@@ -373,7 +373,9 @@ export async function GET(request: NextRequest) {
         if (orderIdFilter && !orderIdFilter.has(String(order.id))) continue;
         const ct = (order.channel?.type_code || "").toLowerCase();
         if (ct === "walmart") continue; // Walmart quotes via its own path
-        const placed = isProcurementPlaced(order) || ct === "shopify";
+        const placed =
+          isProcurementPlaced(order) ||
+          (ct === "shopify" && !isStillFrozenChannelOrder(order));
         if (!placed) continue;
         if (
           !orderIdFilter &&
@@ -417,7 +419,10 @@ export async function GET(request: NextRequest) {
       // and the dashboard treats them as Placed implicitly. Mirror that
       // here so /api/shipping/plan also rate-quotes them without the gate.
       const planChannelType = (order.channel?.type_code || "").toLowerCase();
-      const planIsShopify = planChannelType === "shopify";
+      // Still Frozen is bought per order, so it keeps the Placed gate
+      // (owner, 2026-12-01); NAN Health stock already sits in our warehouse.
+      const planIsShopify =
+        planChannelType === "shopify" && !isStillFrozenChannelOrder(order);
       // Tag OR all-lines-bought notes block — same rule as the dashboard
       // and Procurement (src/lib/procurement/placed.ts).
       const hasPlaced = isProcurementPlaced(order);

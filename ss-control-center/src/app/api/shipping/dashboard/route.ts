@@ -664,7 +664,10 @@ export async function GET(request?: NextRequest) {
         ?.toLowerCase() ?? "";
       // Unchanged on purpose: every Shopify channel (NAN Health and Still
       // Frozen) keeps skipping the gate, same as /api/shipping/plan.
-      const skipPlacedGate = orderTypeCodeForGate === "shopify";
+      // Still Frozen is the exception (owner, 2026-12-01): its goods are never
+      // in stock and are bought per order, so it waits for Placed like Amazon.
+      const skipPlacedGate =
+        orderTypeCodeForGate === "shopify" && channelKey !== "still-frozen";
 
       if (isBought(o)) {
         state = "bought";

@@ -111,6 +111,26 @@ function aliasStillFrozenDirectChannel(o: Record<string, any>): void {
   if (o.channel_id != null) o.channel_id = STILL_FROZEN_SHOPIFY_CHANNEL_ID;
 }
 
+// The Still Frozen delivery line `SF-DLV-<state>-<code>` ("Insulated cooler &
+// gel ice") is how the storefront charges for delivery. It is not a product:
+// nothing is bought for it and the cooler is the box every order ships in
+// (owner, 2026-12-01: "этот кулер… не нужен. Мы его и так туда включим").
+// Veeqo carries it only on orders it imported itself (7 of 49 regions), which
+// made those cards look different and keyed their packaging on a one-off
+// code. It is taken out of `line_items` for every reader and kept aside.
+function dropStillFrozenDeliveryLines(o: Record<string, any>): void {
+  const channel = isObj(o.channel) ? (o.channel as Record<string, any>) : null;
+  if (String(channel?.id ?? o.channel_id ?? "") !== String(STILL_FROZEN_SHOPIFY_CHANNEL_ID)) return;
+  if (!Array.isArray(o.line_items)) return;
+  const isDelivery = (li: any) =>
+    /^SF-DLV-/i.test(String(li?.sellable?.sku_code ?? li?.sellable?.sku ?? li?.sku ?? "").trim());
+  const products = o.line_items.filter((li: any) => !isDelivery(li));
+  // An order made only of delivery lines is left as it is: never show it empty.
+  if (products.length === 0 || products.length === o.line_items.length) return;
+  o.still_frozen_delivery_lines = o.line_items.filter(isDelivery);
+  o.line_items = products;
+}
+
 /** Normalise one order in place; returns it. */
 export function normalizeVeeqoOrder<T>(order: T): T {
   if (!isObj(order)) return order;
@@ -122,6 +142,7 @@ export function normalizeVeeqoOrder<T>(order: T): T {
     markMalformed(o, field, v);
     o[field] = [];
   }
+  dropStillFrozenDeliveryLines(o);
   // Each allocation carries its own line_items.
   if (Array.isArray(o.allocations)) {
     for (const a of o.allocations) {

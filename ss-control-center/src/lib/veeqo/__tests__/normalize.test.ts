@@ -140,3 +140,18 @@ test("Still Frozen Direct store is presented as the Still Frozen channel", () =>
   assert.equal(list[0].channel.id, 1212612);
   assert.deepEqual(list[1].channel, { id: 698758, name: "Phone", type_code: "direct" });
 });
+
+test("Still Frozen delivery line is taken out of line_items and kept aside", () => {
+  const sf = (lines: unknown[]) => ({
+    id: 1, number: "#1004", channel: { id: 1212612, name: "Still Frozen", type_code: "shopify" }, line_items: lines,
+  });
+  const o = normalizeVeeqoResponse("/orders/1", sf([li(1, "SF-DLV-NY-0091"), li(2, "SF-14653909-S")]));
+  assert.deepEqual(o.line_items.map((l: { id: number }) => l.id), [2]);
+  assert.deepEqual(o.still_frozen_delivery_lines.map((l: { id: number }) => l.id), [1]);
+  // Delivery-only order: left intact, never shown empty.
+  const only = normalizeVeeqoResponse("/orders/1", sf([li(1, "SF-DLV-NY-0091")]));
+  assert.equal(only.line_items.length, 1);
+  // Another channel is never touched.
+  const amz = normalizeVeeqoResponse("/orders/1", { id: 3, channel: { id: 698782, type_code: "amazon" }, line_items: [li(1, "SF-DLV-NY-0091"), li(2)] });
+  assert.equal(amz.line_items.length, 2);
+});
