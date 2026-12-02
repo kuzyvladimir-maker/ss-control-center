@@ -1064,6 +1064,10 @@ export default function ShippingLabelsPage() {
   const [mergeMode, setMergeMode] = useState(false);
   const [merging, setMerging] = useState(false);
   const [mergeMsg, setMergeMsg] = useState<string | null>(null);
+  // True when mergeMsg is a refusal, so it renders red next to the button.
+  // The owner pressed Merge three times and "nothing happened": the 409 reason
+  // was only printed at the top of the page, scrolled out of view.
+  const [mergeMsgIsError, setMergeMsgIsError] = useState(false);
   // Groups whose label was bought in THIS session. A merged group follows the
   // same rule as an ordinary bought row: it holds its place so the operator
   // can print the label and see the tracking, and a deliberate Refresh is what
@@ -3046,11 +3050,30 @@ export default function ShippingLabelsPage() {
 
   async function mergeSelected() {
     if (selected.size < 2) {
+      setMergeMsgIsError(true);
       setMergeMsg("Tick at least two orders to merge");
+      return;
+    }
+    // Same procurement gate the server enforces, answered before the round
+    // trip and in plain words: which ticked orders still need Bought.
+    const blockedNumbers = new Set(
+      (merge?.candidates ?? []).flatMap((c) => c.blockedOrderNumbers ?? []),
+    );
+    const notBought = (merge?.candidates ?? [])
+      .flatMap((c) => c.orders)
+      .filter((o) => selected.has(o.id) && blockedNumbers.has(o.orderNumber))
+      .map((o) => o.orderNumber);
+    if (notBought.length > 0) {
+      setMergeMsgIsError(true);
+      setMergeMsg(
+        `Can't merge yet — not marked Bought in Procurement: ${[...new Set(notBought)].join(", ")}. ` +
+          "Mark them Bought there first, then merge.",
+      );
       return;
     }
     setMerging(true);
     setMergeMsg(null);
+    setMergeMsgIsError(false);
     try {
       const res = await fetch("/api/shipping/merge", {
         method: "POST",
@@ -3071,6 +3094,7 @@ export default function ShippingLabelsPage() {
             : "Merged. Set the type, weight and box on the group, then buy."),
       );
     } catch (e) {
+      setMergeMsgIsError(true);
       setMergeMsg(errMsg(e));
     } finally {
       setMerging(false);
@@ -4432,7 +4456,14 @@ export default function ShippingLabelsPage() {
       )}
 
       {mergeMsg && (
-        <div className="rounded border border-rule bg-surface-tint px-3 py-2 text-[length:var(--ship-meta)] text-ink-2">
+        <div
+          className={cn(
+            "rounded border px-3 py-2 text-[length:var(--ship-meta)]",
+            mergeMsgIsError
+              ? "border-danger bg-danger-tint text-danger"
+              : "border-rule bg-surface-tint text-ink-2",
+          )}
+        >
           {mergeMsg}
         </div>
       )}
@@ -4881,6 +4912,19 @@ export default function ShippingLabelsPage() {
           </label>
           {buyMsg && (
             <span className="text-[11px] text-ink-3">{buyMsg}</span>
+          )}
+          {/* The merge result belongs next to the Merge button too — the
+              banner copy at the top of the page is off-screen when the
+              operator is down here pressing it. */}
+          {mergeMode && mergeMsg && (
+            <span
+              className={cn(
+                "max-w-[420px] text-[11px]",
+                mergeMsgIsError ? "font-medium text-danger" : "text-ink-3",
+              )}
+            >
+              {mergeMsg}
+            </span>
           )}
           {/* Print mode toggle. When ON, every successful Buy opens the
               PDF in a new browser tab (so the operator can Cmd+P → DYMO
