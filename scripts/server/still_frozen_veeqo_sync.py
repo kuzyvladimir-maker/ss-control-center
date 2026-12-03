@@ -132,12 +132,16 @@ def _shipment(veeqo_order):
     return None
 
 
+def _is_cancelled_or_refunded(state):
+    return bool(state.get("cancelledAt")) or \
+        str(state.get("displayFinancialStatus") or "").upper() in ("REFUNDED", "VOIDED")
+
+
 def _mirror_shopify_cancellation(shop, session, number, ledger, veeqo_order, state, dry_run):
     """The customer's order was cancelled or fully refunded in Shopify after we
     imported it: cancel our Veeqo copy too, exactly as Veeqo's own Shopify
     connection does, so nobody buys a label for it."""
-    refunded = str(state.get("displayFinancialStatus") or "").upper() in ("REFUNDED", "VOIDED")
-    if not (state.get("cancelledAt") or refunded):
+    if not _is_cancelled_or_refunded(state):
         if str(state.get("displayFinancialStatus") or "").upper() != "PAID" and not ledger.get("warnedPayment"):
             log("stale", number, "Shopify payment status is now", state.get("displayFinancialStatus"),
                 "- check the order before buying a label")
@@ -155,7 +159,7 @@ def _mirror_shopify_cancellation(shop, session, number, ledger, veeqo_order, sta
     return True
 
 
-def _push_one(shop, session, number, ledger, dry_run):
+def _push_one(shop, session, number, ledger, dry_run, *, allow_fulfillment=True):
     response = session.get(f"{VEEQO}/orders/{ledger['veeqoOrderId']}", timeout=(5, 40))
     if response.status_code != 200:
         log("tracking", number, "Veeqo read failed", response.status_code)
@@ -177,15 +181,20 @@ def _push_one(shop, session, number, ledger, dry_run):
         log("tracking", number, "Shopify order missing or renamed; skipped")
         return
     if not shipment:
-        if status == "awaiting_fulfillment":
+        if status in ("awaiting_fulfillment", "awaiting_payment", "awaiting_stock", "on_hold"):
             _mirror_shopify_cancellation(shop, session, number, ledger, veeqo_order, state, dry_run)
+        return
+    if _is_cancelled_or_refunded(state):
+        log("tracking", number, "label exists but the Shopify order is cancelled/refunded; nothing sent")
+        return
+    if not allow_fulfillment:
         return
     state = shopify(shop, FULFILLMENT_STATE, order_gid)["order"]
     if not state or state["name"] != number:
         log("tracking", number, "Shopify order missing or renamed; skipped")
         return
-    if state.get("cancelledAt"):
-        log("tracking", number, "label exists but the Shopify order is cancelled; nothing sent")
+    if _is_cancelled_or_refunded(state):
+        log("tracking", number, "label exists but the Shopify order is cancelled/refunded; nothing sent")
         return
     tracking, carrier, url, created = shipment
     if not created:
@@ -246,16 +255,25 @@ def _push_one(shop, session, number, ledger, dry_run):
 def push_tracking(shop, veeqo_key, dry_run):
     session = requests.Session()
     session.headers["x-api-key"] = veeqo_key
+    permission_error = None
     for number, ledger in _ledgers():
         if ledger.get("state") != "created" or not ledger.get("shopifyOrderId") \
                 or not ledger.get("veeqoOrderId"):
             continue
         try:
-            _push_one(shop, session, number, ledger, dry_run)
-        except PermissionError:
-            raise
+            _push_one(
+                shop, session, number, ledger, dry_run,
+                allow_fulfillment=permission_error is None,
+            )
+        except PermissionError as error:
+            # Missing fulfillment permission only blocks tracking writes; keep
+            # walking the remaining ledgers so cancellation mirroring still runs.
+            if permission_error is None:
+                permission_error = error
         except Exception as error:  # one bad order must not stop the others
             log("tracking", number, "failed:", type(error).__name__, str(error))
+    if permission_error is not None:
+        raise permission_error
 
 
 def main():

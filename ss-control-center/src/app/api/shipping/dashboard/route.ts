@@ -9,8 +9,8 @@ import {
   buildMissingStillFrozenOrders,
   nonCancelledStillFrozenOrderNumbers,
   normalizeOrderNumKey,
+  recomputeStoreBreakdown,
   recomputeTimeBuckets,
-  STILL_FROZEN_STORE_ID,
 } from "@/lib/shipping/still-frozen-reconcile";
 /**
  * GET /api/shipping/dashboard
@@ -251,6 +251,7 @@ export async function GET(request?: NextRequest) {
     const mark = (k: string, since: number) => (timing[k] = Date.now() - since);
     const tStores = Date.now();
     const tSfOpen = Date.now();
+    let stillFrozenOpenOrdersOk = false;
     const [stores, veeqoOrders, stillFrozenOpenOrders] = await Promise.all([
       prisma.store.findMany({
         where: { active: true },
@@ -258,13 +259,19 @@ export async function GET(request?: NextRequest) {
       }).then(rows => { mark("db_stores", tStores); return rows; }),
       fetchAllOrders("awaiting_fulfillment").then(rows => { mark("veeqo_orders", t0); return rows; }),
       readStillFrozenOpenOrders()
-        .then(rows => { mark("sf_open_orders", tSfOpen); return rows; })
+        .then(rows => { stillFrozenOpenOrdersOk = true; mark("sf_open_orders", tSfOpen); return rows; })
         .catch((e) => {
           console.warn("[dashboard] Still Frozen open orders lookup skipped:", e instanceof Error ? e.message : e);
           mark("sf_open_orders", tSfOpen);
           return [];
         }),
     ]);
+    const openSfOrderKeys = new Set(
+      stillFrozenOpenOrders
+        .filter((sf) => !sf.details.cancelled)
+        .map((sf) => normalizeOrderNumKey(sf.name))
+        .filter(Boolean),
+    );
     // Map Veeqo channel name → our internal Store.
     const channelToStore = (channelName: string | undefined) => {
       if (!channelName) return null;
@@ -281,8 +288,27 @@ export async function GET(request?: NextRequest) {
 
     if (request?.nextUrl.searchParams.get("view") === "overview") {
       const { walmartShippedCustomerIds } = await walmartShippingState(veeqoOrders, mark);
-      const overview = fulfilmentOverview(veeqoOrders, walmartShippedCustomerIds, channelToStore);
-      await fillOverviewTypes(overview, veeqoOrders);
+      let activeOrders = veeqoOrders;
+      // Check every Still Frozen order not confirmed in the live open-orders
+      // list (or all of them if the open-orders list itself failed), so a
+      // Shopify outage on one endpoint never disables cancellation filtering.
+      const suspectedCancelled = veeqoOrders.filter((o) =>
+        salesChannelKey(o.channel, o.channel_id) === "still-frozen" &&
+        (!stillFrozenOpenOrdersOk ||
+          !openSfOrderKeys.has(normalizeOrderNumKey(String(o.number ?? o.id)))),
+      );
+      if (suspectedCancelled.length > 0) {
+        const cancelledIds = new Set<string>();
+        await Promise.all(suspectedCancelled.map(async (o) => {
+          const { stillFrozenCancelled } = await shippingGiftDetails(o, { skipCache: true });
+          if (stillFrozenCancelled) cancelledIds.add(String(o.id));
+        }));
+        if (cancelledIds.size > 0) {
+          activeOrders = veeqoOrders.filter((o) => !cancelledIds.has(String(o.id)));
+        }
+      }
+      const overview = fulfilmentOverview(activeOrders, walmartShippedCustomerIds, channelToStore);
+      await fillOverviewTypes(overview, activeOrders);
       return NextResponse.json(overview, {
         headers: { "Cache-Control": "private, no-store" },
       });
@@ -455,49 +481,6 @@ export async function GET(request?: NextRequest) {
     mark("db_sku", tSku);
 
     // ── Per-order classification + assembly ─────────────────────────────
-    const storeTotals = new Map<
-      string,
-      {
-        storeId: string;
-        storeName: string;
-        channel: string;
-        all: number;
-        readyToBuy: number;
-        needAttention: number;
-        waitingPlaced: number;
-        boughtToday: number;
-      }
-    >();
-    const ensureTotals = (
-      storeId: string,
-      storeName: string,
-      channel: string
-    ) => {
-      let row = storeTotals.get(storeId);
-      if (!row) {
-        row = {
-          storeId,
-          storeName,
-          channel,
-          all: 0,
-          readyToBuy: 0,
-          needAttention: 0,
-          waitingPlaced: 0,
-          boughtToday: 0,
-        };
-        storeTotals.set(storeId, row);
-      }
-      return row;
-    };
-
-    const timeBuckets: Record<ShipByBucket, number> = {
-      overdue: 0,
-      today: 0,
-      tomorrow: 0,
-      dayafter: 0,
-      later: 0,
-    };
-
     const { walmartPoByCustomer, walmartShippedCustomerIds } = await walmartShippingState(veeqoOrders, mark);
     // Ensure the Veeqo product-type probe (kicked off above, overlapping the
     // DB + Walmart work) has finished before the loop reads veeqoProductType.
@@ -586,7 +569,6 @@ export async function GET(request?: NextRequest) {
         : estimatedShipBy
           ? bucketForYmd(estimatedShipBy, todayPacific())
           : null;
-      if (bucket) timeBuckets[bucket]++;
 
       // Walmart-channel orders are always treated as Dry — Vladimir's
       // Walmart catalog has no frozen SKUs, the plan endpoint mirrors
@@ -633,9 +615,6 @@ export async function GET(request?: NextRequest) {
         | "no_items"
         | null = null;
 
-      const totals = ensureTotals(storeId, storeName, channelName || "");
-      totals.all++;
-
       const reqsProfile = requiresPackingProfile(
         items.map((i) => ({ sku: i.sku, quantity: i.quantity }))
       );
@@ -673,10 +652,8 @@ export async function GET(request?: NextRequest) {
 
       if (isBought(o)) {
         state = "bought";
-        totals.boughtToday++;
       } else if (!isPlaced(o) && !skipPlacedGate) {
         state = "waiting_placed";
-        totals.waitingPlaced++;
       } else {
         // Has Placed — needs to pass several gates.
         // `noType` is the "missing Frozen/Dry classification" gate. We
@@ -748,8 +725,6 @@ export async function GET(request?: NextRequest) {
         } else {
           state = "ready_to_buy";
         }
-        if (state === "need_attention") totals.needAttention++;
-        if (state === "ready_to_buy") totals.readyToBuy++;
       }
 
       // Money fields Veeqo already gave us on each order. Cheap, no extra
@@ -861,16 +836,40 @@ export async function GET(request?: NextRequest) {
 
     const todayYmd = todayPacific();
     const rawOrdersById = new Map(veeqoOrders.map((order) => [String(order.id), order]));
-    const enrichedOrders = await Promise.all(orders.map(async (order) => {
-      const { stillFrozenLines, ...gift } = await shippingGiftDetails(rawOrdersById.get(order.orderId));
+    const enrichedWithCancelled = await Promise.all(orders.map(async (order) => {
+      const skipCache =
+        order.channelKind === "still-frozen" &&
+        (!stillFrozenOpenOrdersOk || !openSfOrderKeys.has(normalizeOrderNumKey(order.orderNumber)));
+      const { stillFrozenLines, stillFrozenCancelled, ...gift } = await shippingGiftDetails(
+        rawOrdersById.get(order.orderId),
+        { skipCache },
+      );
+      if (stillFrozenCancelled) return null;
+      // Fail closed: if Shopify cannot confirm a Still Frozen order's live
+      // state, hold it out of ready_to_buy until Shopify is reachable.
+      const heldForLookup =
+        order.channelKind === "still-frozen" &&
+        gift.stillFrozenUnavailable &&
+        order.state === "ready_to_buy";
       // Untagged Still Frozen lines take their class from the product's
       // canon temp (Shopify custom.temp; the catalog has frozen AND chilled); SF-DLV is a service
       // line. Channel membership alone never sets a temperature.
       const items = order.channelKind === "still-frozen" && stillFrozenLines
         ? applyStillFrozenLineClasses(order.items, stillFrozenLines)
         : order.items;
-      return applyStillFrozenSchedule({ ...order, ...gift, items }, todayYmd);
+      return applyStillFrozenSchedule(
+        {
+          ...order,
+          ...gift,
+          items,
+          ...(heldForLookup ? { state: "need_attention" as const } : {}),
+        },
+        todayYmd,
+      );
     }));
+    const enrichedOrders = enrichedWithCancelled.filter(
+      (order): order is NonNullable<typeof order> => order !== null,
+    );
 
     // Reconcile open Still Frozen Shopify orders missing from Veeqo without
     // duplicating orders already present in Veeqo — including orders already
@@ -910,17 +909,10 @@ export async function GET(request?: NextRequest) {
         mark("sf_veeqo_all_status", tSfVeeqo);
       }
     }
-    if (missingSfOrders.length > 0) {
-      const sfTotals = ensureTotals(STILL_FROZEN_STORE_ID, "Still Frozen", "Still Frozen");
-      sfTotals.all += missingSfOrders.length;
-      sfTotals.needAttention += missingSfOrders.length;
-    }
 
     const allOrders = [...missingSfOrders, ...enrichedOrders];
     const finalTimeBuckets = recomputeTimeBuckets(allOrders);
-    const storeBreakdown = [...storeTotals.values()].sort((a, b) =>
-      a.storeName.localeCompare(b.storeName)
-    );
+    const storeBreakdown = recomputeStoreBreakdown(allOrders);
 
     mark("total", t0);
     console.log(`[timing] /api/shipping/dashboard ${JSON.stringify(timing)} orders=${allOrders.length} sfMissing=${missingSfOrders.length}`);

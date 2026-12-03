@@ -780,6 +780,20 @@ export async function POST(request: NextRequest) {
             ? parseFloat(String(fr.total_net_charge))
             : item.price;
 
+        // Final fail-closed Shopify check for Still Frozen right before the
+        // paid carrier POST, so an order cancelled/refunded during the rate
+        // re-quote window is never charged.
+        if (stillFrozenOrders.length > 0) {
+          for (const order of originals) {
+            const freshDetails = await getStillFrozenOrder(order);
+            const block = stillFrozenLabelBlock(freshDetails, nativeMerge);
+            if (block) {
+              await restoreDispatch();
+              throw new Error(block);
+            }
+          }
+        }
+
         // Single-shot buy. Veeqo's contract:
         //   • shipping_service_options=null  → don't send any VAS keys.
         //     extractVasFromRate returns {} in this case.

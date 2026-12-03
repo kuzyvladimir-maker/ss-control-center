@@ -481,9 +481,28 @@ export async function GET(request: NextRequest) {
       if (orderStatus === "shipped") return;
       debug.filters.afterDuplicateCheck++;
 
+      // Skip Still Frozen orders already cancelled/refunded in Shopify even if
+      // Veeqo's copy is still awaiting_fulfillment. Fail closed if Shopify
+      // cannot be reached so a cancelled order is never rated as ready to buy.
+      let stillFrozenDetails: Awaited<ReturnType<typeof getStillFrozenOrder>> = null;
+      let stillFrozenLookupError: string | null = null;
+      if (isStillFrozen) {
+        try {
+          stillFrozenDetails = await timed("still_frozen_order", getStillFrozenOrder(order));
+          if (stillFrozenDetails?.cancelled) return;
+        } catch (e) {
+          console.warn(
+            `[plan] ${order.number} Still Frozen order lookup failed:`,
+            e instanceof Error ? e.message : e,
+          );
+          stillFrozenLookupError =
+            "Could not verify Still Frozen order status in Shopify. Refresh and try again.";
+        }
+      }
+
       // ── Product type ──
       let productType = "Unknown";
-      let stopReason: string | null = null;
+      let stopReason: string | null = stillFrozenLookupError;
       // Veeqo tags of the first line's product (re-used by the class resolver)
       // and whether the only problem is "no Frozen/Dry tag" — live mode
       // resolves that to FROZEN instead of stopping (owner, 2026-10-23).
@@ -892,17 +911,10 @@ export async function GET(request: NextRequest) {
       // delivery deadline. Without one there is no promise date, and the frozen
       // transit cap alone limits the pick.
       if (isStillFrozen && !stopReason) {
-        try {
-          const arrival = (await timed("still_frozen_order", getStillFrozenOrder(order)))?.arrivalDate;
-          // Kept even when it can no longer be met: no rate then passes and
-          // the card says so, instead of quietly recommending a late one.
-          if (arrival) deliveryBy = arrival;
-        } catch (e) {
-          console.warn(
-            `[plan] ${order.number} Still Frozen arrival date unavailable:`,
-            e instanceof Error ? e.message : e,
-          );
-        }
+        const arrival = stillFrozenDetails?.arrivalDate;
+        // Kept even when it can no longer be met: no rate then passes and
+        // the card says so, instead of quietly recommending a late one.
+        if (arrival) deliveryBy = arrival;
       }
       const allocationId = order.allocations?.[0]?.id;
 

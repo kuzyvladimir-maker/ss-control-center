@@ -10,7 +10,8 @@ import requests
 SALES = """query SalesOrders($search: String!, $after: String) {
   orders(first: 100, sortKey: CREATED_AT, query: $search, after: $after) {
     nodes { legacyResourceId name createdAt cancelledAt test
-            displayFulfillmentStatus totalPriceSet { shopMoney { amount currencyCode } }
+            displayFinancialStatus displayFulfillmentStatus
+            totalPriceSet { shopMoney { amount currencyCode } }
             lineItems(first: 100) { nodes { sku quantity product { productType } }
                                     pageInfo { hasNextPage } } }
     pageInfo { endCursor hasNextPage }
@@ -50,9 +51,10 @@ def project(order):
     state = order["displayFulfillmentStatus"]
     status = {"FULFILLED": "Shipped", "UNFULFILLED": "Unshipped",
               "PARTIALLY_FULFILLED": "Partially shipped"}.get(state, state.replace("_", " ").capitalize())
+    refunded = str(order.get("displayFinancialStatus") or "").upper() in ("REFUNDED", "VOIDED")
     return {"id": str(order["legacyResourceId"]), "number": order["name"],
             "date": order["createdAt"], "total": float(total),
-            "status": "Cancelled" if order["cancelledAt"] else status,
+            "status": "Cancelled" if (order["cancelledAt"] or refunded) else status,
             "units": product_units(order)}
 
 

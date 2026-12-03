@@ -22,6 +22,7 @@ const IMPORT_GRACE_MS = 30 * 60_000;
 /** Paid, unfulfilled Shopify orders older than the import grace. */
 export function missingImportCandidates(orders: StillFrozenOpenOrder[], now: Date): StillFrozenOpenOrder[] {
   return orders.filter(o =>
+    !o.details.cancelled &&
     o.displayFinancialStatus === "PAID" &&
     o.displayFulfillmentStatus === "UNFULFILLED" &&
     o.createdAt !== null &&

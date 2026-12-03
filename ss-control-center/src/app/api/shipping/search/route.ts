@@ -521,10 +521,18 @@ export async function GET(request: NextRequest) {
 
   // Veeqo first — richest record, so it seeds identity for each order.
   if (veeqoRes.status === "fulfilled") {
-    const enriched = await Promise.all(veeqoRes.value.map(async (order) => ({
-      ...fromVeeqo(order),
-      ...await shippingGiftDetails(order),
-    })));
+    const enriched = await Promise.all(veeqoRes.value.map(async (order) => {
+      const hit = fromVeeqo(order);
+      const { stillFrozen, stillFrozenUnavailable, stillFrozenCancelled } =
+        await shippingGiftDetails(order, { skipCache: true });
+      if (stillFrozenCancelled) {
+        const meta = statusMeta("cancelled");
+        hit.status = "cancelled";
+        hit.statusLabel = meta.label;
+        hit.statusTone = meta.tone;
+      }
+      return { ...hit, stillFrozen, stillFrozenUnavailable };
+    }));
     for (const hit of enriched) mergeHit(acc, hit);
   } else {
     degraded.push("veeqo");

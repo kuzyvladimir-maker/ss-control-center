@@ -48,6 +48,17 @@ class Sales(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "currency"):
             read_sales(START, END, SHOP)
 
+    @patch("still_frozen_sales.requests.Session")
+    def test_refunded_or_voided_orders_count_as_cancelled_even_without_cancelled_at(self, session):
+        post = session.return_value.__enter__.return_value.post
+        post.side_effect = [page([
+            order(10, START.isoformat(), displayFinancialStatus="REFUNDED"),
+            order(11, START.isoformat(), displayFinancialStatus="VOIDED"),
+        ])]
+        rows = read_sales(START, END, SHOP)
+        self.assertEqual([(o["id"], o["status"]) for o in rows],
+                         [("10", "Cancelled"), ("11", "Cancelled")])
+
 
 if __name__ == "__main__":
     unittest.main()

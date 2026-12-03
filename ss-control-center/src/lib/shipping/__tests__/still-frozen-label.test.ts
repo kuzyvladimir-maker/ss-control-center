@@ -30,6 +30,14 @@ test("a gift requires an individual shipping label after its ship date opens", (
   assert.equal(stillFrozenLabelBlock({ ...gift, gift: false }, true, after), null);
 });
 
+test("a Still Frozen order cancelled in Shopify is always blocked from buying a label", () => {
+  const after = new Date("2026-12-09T06:00:00Z");
+  assert.match(
+    stillFrozenLabelBlock({ ...gift, gift: false, cancelled: true }, false, after)!,
+    /cancelled in Shopify/i,
+  );
+});
+
 test("a Direct merge parent must reconcile every child by parent ID, channel, checksum and quantities", () => {
   const details = {
     channel: { id: 8, type_code: "shopify" },

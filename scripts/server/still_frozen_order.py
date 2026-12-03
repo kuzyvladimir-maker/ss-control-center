@@ -13,7 +13,7 @@ LINE_PAGE = """lineItems(first: 40, after: $after) {
   pageInfo { hasNextPage endCursor }
 }"""
 SEARCH = """query FindPackingOrder($search: String!, $after: String) {
-  orders(first: 2, query: $search) { nodes { id name customAttributes { key value } """ + LINE_PAGE + """ } }
+  orders(first: 2, query: $search) { nodes { id name cancelledAt displayFinancialStatus customAttributes { key value } """ + LINE_PAGE + """ } }
 }"""
 MORE = """query MorePackingLines($id: ID!, $after: String!) {
   order(id: $id) { id """ + LINE_PAGE + """ }
@@ -105,6 +105,8 @@ def _read_order(order_number, url, token):
             page = next_order["lineItems"]
     return {
         "id": order["id"], "name": order_number,
+        "cancelledAt": order.get("cancelledAt"),
+        "displayFinancialStatus": order.get("displayFinancialStatus"),
         "customAttributes": [a for a in order["customAttributes"] if a["key"] in ORDER_ATTRIBUTES],
         "lineItems": {"nodes": lines},
     }
@@ -161,6 +163,8 @@ def _read_open_orders(url, token):
             page = query(OPEN_ORDERS, {"after": cursor, "lineAfter": None})["orders"]
             for order in page["nodes"]:
                 if order.get("test") or order.get("cancelledAt") or order.get("closedAt"):
+                    continue
+                if str(order.get("displayFinancialStatus") or "").upper() in ("REFUNDED", "VOIDED"):
                     continue
                 if str(order.get("displayFulfillmentStatus") or "").upper() == "FULFILLED":
                     continue

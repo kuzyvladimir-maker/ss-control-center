@@ -20,6 +20,8 @@ export interface StillFrozenOrderDetails {
   shipDate: string | null;
   arrivalDate: string | null;
   arrivalDay: string | null;
+  cancelled?: boolean;
+  cancelledAt?: string | null;
   lines: StillFrozenLine[];
 }
 
@@ -90,12 +92,23 @@ export function parseStillFrozenOrder(raw: unknown): StillFrozenOrderDetails {
     };
   });
   const arrivalDay = attrs.get("Arrival day") || null;
+  const cancelledAtRaw = string(order.cancelledAt ?? order.cancelled_at).trim();
+  const cancelledAt = cancelledAtRaw || null;
+  const financialStatus = string(
+    order.displayFinancialStatus ?? order.financial_status,
+  )
+    .trim()
+    .toUpperCase();
+  const cancelled =
+    Boolean(cancelledAt) ||
+    financialStatus === "REFUNDED" ||
+    financialStatus === "VOIDED";
   return {
     gift, hidePrices: yes(attrs.get("Hide prices on packing slip")),
     giftNote: attrs.get("Gift note") ?? "", from: attrs.get("From") ?? "",
     shipDate: isoDate(attrs.get("Ship date")),
     arrivalDate: isoDate(attrs.get("Arrival date")) ?? dateFromArrivalDay(arrivalDay),
-    arrivalDay, lines,
+    arrivalDay, cancelled, cancelledAt, lines,
   };
 }
 
@@ -261,6 +274,7 @@ export async function getStillFrozenOrder(rawVeeqoOrder: unknown): Promise<Still
     pending.set(number, task);
   }
   const details = await task;
+  if (details.cancelled) return details;
   const lines = Array.isArray(raw.line_items) ? raw.line_items : [];
   for (const line of lines) {
     if (!findStillFrozenLine(details, line)) {

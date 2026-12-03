@@ -8,6 +8,7 @@ import {
   buildMissingStillFrozenOrders,
   nonCancelledStillFrozenOrderNumbers,
   normalizeOrderNumKey,
+  recomputeStoreBreakdown,
   recomputeTimeBuckets,
 } from "../still-frozen-reconcile";
 
@@ -246,4 +247,57 @@ test("shipped Still Frozen order in Veeqo does not bounce back as Awaiting Veeqo
     missing.map((m) => m.orderNumber),
     ["#1007"],
   );
+
+  // An open REFUNDED order must never appear as missing_in_veeqo either.
+  const refundedOpen = parseStillFrozenOpenOrders({
+    orders: [
+      {
+        id: "gid://shopify/Order/7399999999998",
+        legacyResourceId: "7399999999998",
+        name: "#1008",
+        createdAt: "2026-12-02T20:00:00Z",
+        displayFinancialStatus: "REFUNDED",
+        displayFulfillmentStatus: "UNFULFILLED",
+        totalPrice: 0,
+        currencyCode: "USD",
+        shippingService: "Frozen 2-day delivery",
+        shippingPrice: 0,
+        riskLevel: "LOW",
+        dest: { city: "Austin", state: "TX", country: "US" },
+        customAttributes: [],
+        lineItems: { nodes: [] },
+      },
+    ],
+  });
+  assert.deepEqual(buildMissingStillFrozenOrders(refundedOpen, new Set(), "2026-12-02"), []);
+});
+
+test("recomputeStoreBreakdown drops cancelled orders cleanly from every store bucket", () => {
+  const breakdown = recomputeStoreBreakdown([
+    { storeId: "still-frozen", storeName: "Still Frozen", channel: "Still Frozen", state: "ready_to_buy" },
+    { storeId: "nan-health", storeName: "NAN Health", channel: "NAN health", state: "need_attention" },
+    { storeId: "nan-health", storeName: "NAN Health", channel: "NAN health", state: "waiting_placed" },
+  ]);
+  assert.deepEqual(breakdown, [
+    {
+      storeId: "nan-health",
+      storeName: "NAN Health",
+      channel: "NAN health",
+      all: 2,
+      readyToBuy: 0,
+      needAttention: 1,
+      waitingPlaced: 1,
+      boughtToday: 0,
+    },
+    {
+      storeId: "still-frozen",
+      storeName: "Still Frozen",
+      channel: "Still Frozen",
+      all: 1,
+      readyToBuy: 1,
+      needAttention: 0,
+      waitingPlaced: 0,
+      boughtToday: 0,
+    },
+  ]);
 });

@@ -69,3 +69,35 @@ test("only the correct channel is read; a lookup or identity failure holds the o
   read.mock.mockImplementation(async () => new Response(null, { status: 502 }));
   await assert.rejects(getStillFrozenOrder(veeqo), /502/);
 });
+
+test("cancelled and refunded Still Frozen orders are flagged in both GraphQL and REST shapes", async (t) => {
+  const fromGraph = parseStillFrozenOrder({
+    ...graph,
+    cancelledAt: "2026-12-03T02:39:17Z",
+    displayFinancialStatus: "PAID",
+  });
+  assert.equal(fromGraph.cancelled, true);
+  assert.equal(fromGraph.cancelledAt, "2026-12-03T02:39:17Z");
+
+  const fromRest = parseStillFrozenOrder({
+    note_attributes: [],
+    line_items: [],
+    cancelled_at: null,
+    financial_status: "refunded",
+  });
+  assert.equal(fromRest.cancelled, true);
+  assert.equal(fromRest.cancelledAt, null);
+
+  const previous = process.env.JACKIE_API_TOKEN;
+  process.env.JACKIE_API_TOKEN = "fixture";
+  t.after(() => {
+    if (previous === undefined) delete process.env.JACKIE_API_TOKEN;
+    else process.env.JACKIE_API_TOKEN = previous;
+  });
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ ...graph, cancelledAt: "2026-12-03T02:39:17Z", lineItems: { nodes: [] } }),
+  );
+  // Even if Shopify line items changed on cancellation, getStillFrozenOrder returns cancelled=true instead of throwing line mismatch.
+  const details = await getStillFrozenOrder(veeqo);
+  assert.equal(details?.cancelled, true);
+});

@@ -19,6 +19,9 @@ export async function GET(request: NextRequest) {
   try {
     const order = await loadShippingOrder(orderId);
     const details = await getStillFrozenOrder(order);
+    if (details?.cancelled) {
+      return NextResponse.json({ error: "This Still Frozen order was cancelled in Shopify." }, { status: 409 });
+    }
     if (!details?.gift) {
       return NextResponse.json({ error: "Gift label not found." }, { status: 404 });
     }

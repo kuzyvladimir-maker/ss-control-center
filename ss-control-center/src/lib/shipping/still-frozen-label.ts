@@ -12,6 +12,9 @@ export function stillFrozenLabelBlock(
   merged = false,
   now?: Date,
 ): string | null {
+  if (details?.cancelled) {
+    return "This Still Frozen order was cancelled in Shopify.";
+  }
   if (isDeferredShipDate(details?.shipDate ?? null, now)) {
     return `Label purchase opens on ${details?.shipDate} (ET).`;
   }
@@ -24,16 +27,22 @@ export type ShippingGiftSummary = Pick<StillFrozenOrderDetails, "gift" | "hidePr
 // `lines` (SKU + Shopify product type) is server-side only: /api/shipping/dashboard
 // uses it to classify untagged Still Frozen lines and never sends it to the page.
 type LineType = Pick<StillFrozenOrderDetails["lines"][number], "sku" | "productType" | "temp">;
-const summaries = new Map<string, { details: ShippingGiftSummary; lines: LineType[]; expires: number }>();
+const summaries = new Map<string, { details: ShippingGiftSummary; lines: LineType[]; cancelled: boolean; expires: number }>();
 
-export async function shippingGiftDetails(order: unknown) {
+export async function shippingGiftDetails(order: unknown, options?: { skipCache?: boolean }) {
   const id = order && typeof order === "object" && "id" in order ? String(order.id) : "";
-  const cached = id && summaries.get(id);
+  const cached = !options?.skipCache && id ? summaries.get(id) : undefined;
   if (cached && cached.expires > Date.now()) {
-    return { stillFrozen: cached.details, stillFrozenUnavailable: false, stillFrozenLines: cached.lines };
+    return {
+      stillFrozen: cached.details,
+      stillFrozenUnavailable: false,
+      stillFrozenLines: cached.lines,
+      stillFrozenCancelled: cached.cancelled,
+    };
   }
   try {
     const details = await getStillFrozenOrder(order);
+    const cancelled = Boolean(details?.cancelled);
     const stillFrozen: ShippingGiftSummary | null = details && {
       gift: details.gift,
       hidePrices: details.hidePrices,
@@ -43,11 +52,21 @@ export async function shippingGiftDetails(order: unknown) {
     const lines: LineType[] = (details?.lines ?? []).map((l) => ({ sku: l.sku, productType: l.productType, temp: l.temp }));
     if (id && stillFrozen) {
       if (summaries.size >= 200) summaries.delete(summaries.keys().next().value!);
-      summaries.set(id, { details: stillFrozen, lines, expires: Date.now() + 30_000 });
+      summaries.set(id, { details: stillFrozen, lines, cancelled, expires: Date.now() + 30_000 });
     }
-    return { stillFrozen, stillFrozenUnavailable: false, stillFrozenLines: details ? lines : null };
+    return {
+      stillFrozen,
+      stillFrozenUnavailable: false,
+      stillFrozenLines: details ? lines : null,
+      stillFrozenCancelled: cancelled,
+    };
   } catch {
-    return { stillFrozen: null, stillFrozenUnavailable: true, stillFrozenLines: null };
+    return {
+      stillFrozen: null,
+      stillFrozenUnavailable: true,
+      stillFrozenLines: null,
+      stillFrozenCancelled: false,
+    };
   }
 }
 

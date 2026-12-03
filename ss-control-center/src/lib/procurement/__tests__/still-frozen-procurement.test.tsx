@@ -842,3 +842,19 @@ test("deferred vs same-day shipDate bucketing & ET calendar formatting avoid UTC
   assert.doesNotMatch(html, /Deferred/);
   assert.match(html, /Arrival:\s*Tuesday \(2026-12-01\)/);
 });
+
+test("Still Frozen order cancelled in Shopify disappears immediately from Procurement with zero cards and zero warnings", async () => {
+  const cancelledDetails = makeStillFrozen1004Details({
+    cancelled: true,
+    cancelledAt: "2026-12-03T02:39:17Z",
+  });
+  const { cards, warnings } = await buildProcurementCardsFromOrders(
+    [makeStillFrozen1004VeeqoOrder()],
+    {
+      loadStillFrozenOrder: async () => cancelledDetails,
+      now: NOW_NOV_29_ET,
+    },
+  );
+  assert.equal(cards.length, 0);
+  assert.equal(warnings.length, 0);
+});

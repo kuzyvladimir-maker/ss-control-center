@@ -177,6 +177,7 @@ export function buildMissingStillFrozenOrders(
 ): MissingStillFrozenDashboardOrder[] {
   const result: MissingStillFrozenDashboardOrder[] = [];
   for (const sf of openShopifyOrders) {
+    if (sf.details.cancelled) continue;
     const key = normalizeOrderNumKey(sf.name);
     if (!key || existingStillFrozenOrderNumbers.has(key)) continue;
 
@@ -263,4 +264,48 @@ export function recomputeTimeBuckets(
     if (o.timeBucket) buckets[o.timeBucket]++;
   }
   return buckets;
+}
+
+export interface StoreBreakdownRow {
+  storeId: string;
+  storeName: string;
+  channel: string;
+  all: number;
+  readyToBuy: number;
+  needAttention: number;
+  waitingPlaced: number;
+  boughtToday: number;
+}
+
+export function recomputeStoreBreakdown(
+  orders: ReadonlyArray<{
+    storeId: string;
+    storeName: string;
+    channel: string | null;
+    state: "bought" | "waiting_placed" | "need_attention" | "ready_to_buy";
+  }>,
+): StoreBreakdownRow[] {
+  const map = new Map<string, StoreBreakdownRow>();
+  for (const o of orders) {
+    let row = map.get(o.storeId);
+    if (!row) {
+      row = {
+        storeId: o.storeId,
+        storeName: o.storeName,
+        channel: o.channel || "",
+        all: 0,
+        readyToBuy: 0,
+        needAttention: 0,
+        waitingPlaced: 0,
+        boughtToday: 0,
+      };
+      map.set(o.storeId, row);
+    }
+    row.all++;
+    if (o.state === "bought") row.boughtToday++;
+    else if (o.state === "waiting_placed") row.waitingPlaced++;
+    else if (o.state === "need_attention") row.needAttention++;
+    else if (o.state === "ready_to_buy") row.readyToBuy++;
+  }
+  return [...map.values()].sort((a, b) => a.storeName.localeCompare(b.storeName));
 }

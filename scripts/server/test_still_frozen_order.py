@@ -26,12 +26,16 @@ class PackingOrderTests(unittest.TestCase):
             return {"nodes": [{"id": line_id, "sku": "item", "customAttributes": [
                 {"key": "_sf_gift", "value": "yes"}, {"key": "Private", "value": "fixture"}]}],
                 "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor}}
-        first = {"id": "gid1", "name": "#17", "customAttributes": [
+        first = {"id": "gid1", "name": "#17",
+                 "cancelledAt": "2026-12-03T02:39:17Z", "displayFinancialStatus": "PAID",
+                 "customAttributes": [
             {"key": "Gift", "value": "Yes"}, {"key": "Private", "value": "fixture"}],
             "lineItems": page("line1", "next")}
         result, calls = self.run_read({"orders": {"nodes": [{"name": "#170"}, first]}},
                                      {"order": {"id": "gid1", "lineItems": page("line2")}})
         self.assertEqual(calls, [{"search": "name:#17", "after": None}, {"id": "gid1", "after": "next"}])
+        self.assertEqual(result["cancelledAt"], "2026-12-03T02:39:17Z")
+        self.assertEqual(result["displayFinancialStatus"], "PAID")
         self.assertEqual(result["customAttributes"], [{"key": "Gift", "value": "Yes"}])
         self.assertEqual([l["id"] for l in result["lineItems"]["nodes"]], ["line1", "line2"])
         self.assertNotIn("Private", repr(result))
@@ -113,6 +117,17 @@ class PackingOrderTests(unittest.TestCase):
                             "test": False,
                             "cancelledAt": "2026-11-23T14:43:46Z",
                             "closedAt": None,
+                            "displayFulfillmentStatus": "UNFULFILLED",
+                            "lineItems": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                        },
+                        {
+                            "id": "gid://shopify/Order/4",
+                            "legacyResourceId": "4",
+                            "name": "#1008",
+                            "test": False,
+                            "cancelledAt": None,
+                            "closedAt": None,
+                            "displayFinancialStatus": "REFUNDED",
                             "displayFulfillmentStatus": "UNFULFILLED",
                             "lineItems": {"nodes": [], "pageInfo": {"hasNextPage": False}},
                         },

@@ -266,3 +266,43 @@ Veeqo не отдаёт — вывод сделан по совпадению 4 
   `2335025460` оставался видимым).
 - `src/app/shipping/page.tsx`: кнопки `Rollback Purchase` и `Discard Label`
   скрыты для `shopify_only`-карточек.
+
+## Синхронизация отмен Shopify (инцидент #1006, 2026-12-02)
+
+После отмены заказа #1006 в Shopify он остался висеть в Procurement и Shipping
+Labels, потому что:
+
+1. В `scripts/server/still_frozen_veeqo_sync.py` цикл `push_tracking()` шёл
+   по реестру по порядку (`#1005`, затем `#1006`). На уже отгруженном `#1005`
+   Shopify возвращал `PermissionError` (нет права `fulfillment_orders`), и
+   исключение обрывало цикл до проверки отмены `#1006`.
+2. Модули Procurement и Shipping Labels не отфильтровывали живой статус отмены
+   Shopify у заказов, чья копия в Veeqo ещё не успела перейти в `cancelled`.
+
+Что исправлено:
+
+- **`scripts/server/still_frozen_veeqo_sync.py`:** `PermissionError` на отправке
+  трека больше не прерывает обход остальных заказов; зеркалирование отмен и
+  полных возвратов (`cancelledAt`, `REFUNDED`, `VOIDED`) отрабатывает на каждом
+  заказе, а при наличии этикетки трек по отменённому/возвращённому заказу в
+  Shopify не отправляется. Крон переведён на запуск каждые 5 минут (`*/5 * * * *`).
+  Копия `#1006` (`2335025959`) переведена в `cancelled` в Veeqo.
+- **`scripts/server/still_frozen_order.py` и `still_frozen_sales.py`:**
+  `/still-frozen-order` возвращает `cancelledAt` и `displayFinancialStatus`;
+  `list_open_orders` и `read_sales` учитывают `REFUNDED` и `VOIDED` наравне с
+  `cancelledAt` (такие заказы не попадают в продажи и в открытые заказы).
+- **Command Center (мгновенная защита без ожидания Veeqo):**
+  - `src/lib/still-frozen/order.ts`: выставляет `cancelled: boolean` и не падает
+    на расхождении строк отменённого заказа.
+  - `src/lib/veeqo/orders-procurement.ts` и `src/lib/procurement/still-frozen-missing.ts`:
+    отменённые/возвращённые заказы Still Frozen сразу скрываются из Procurement
+    и счётчика сайдбара.
+  - `src/app/api/shipping/dashboard/route.ts`, `src/lib/shipping/still-frozen-reconcile.ts`,
+    `src/lib/shipping/still-frozen-label.ts`, `src/app/api/shipping/plan/route.ts`,
+    `src/app/api/shipping/buy/route.ts`, `src/app/api/shipping/search/route.ts`,
+    `src/app/api/shipping/gift-label/route.ts`: отменённые заказы сразу
+    исключаются из Shipping Labels, счётчиков сайдбара/дашборда и плана отгрузки,
+    блокируются перед платной покупкой этикетки (включая повторную проверку прямо
+    перед POST перевозчику) и перед печатью подарочного вкладыша; при недоступности
+    Shopify план и дашборд переходят в безопасный режим (`fail-closed`).
+

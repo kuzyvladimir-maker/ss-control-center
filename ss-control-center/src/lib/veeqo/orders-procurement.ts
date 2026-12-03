@@ -503,6 +503,12 @@ export function buildProcurementCards(
       isStillFrozenChannelOrder(order) || sfResolution !== undefined;
 
     if (isStillFrozen) {
+      // Cancelled or fully refunded in Shopify: hide immediately without
+      // waiting for Veeqo's copy to flip to `cancelled`.
+      if (sfResolution?.ok && sfResolution.details.cancelled) {
+        continue;
+      }
+
       // Notes-only Placed: every procurable non-SF-DLV line is already bought
       // in [PROCUREMENT] notes; virtual cooler does not require `bought`.
       if (
