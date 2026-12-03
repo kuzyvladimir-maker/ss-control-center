@@ -4,7 +4,7 @@ type: follow-up
 source: /shipping lane, 2026-12-01
 privacy: internal (no customer PII)
 status: mitigated
-updated: 2026-12-01
+updated: 2026-12-02
 ---
 
 # Still Frozen: пропуск импорта Shopify → Veeqo
@@ -232,3 +232,37 @@ Veeqo не отдаёт — вывод сделан по совпадению 4 
 
 Проверено на проде: #1004 — один товар, ready to buy; #1005 — ready to buy
 (отмечен купленным); #1006 — waiting placed, пока не отмечен в Procurement.
+
+## Три карточки #1005 после покупки этикетки (2026-12-02)
+
+После покупки этикетки UPS для #1005 (`2335025460`, трек `1Z29K3E40223820835`)
+в `/shipping` при поиске `1005` отображались сразу три версии:
+
+1. **Очередь — `Awaiting Veeqo sync` (Overdue):** `/api/shipping/dashboard`
+   сверял открытые заказы Shopify только с `awaiting_fulfillment` в Veeqo.
+   После покупки этикетки #1005 перешёл в Veeqo в `shipped`, а в Shopify остался
+   `UNFULFILLED` — поэтому дашборд вернул его в очередь как «не синхронизирован
+   с Veeqo». Плюс на `shopify_only` карточке отображались кнопки
+   `Rollback Purchase` и `Discard Label`.
+2. **Архив — `CANCELLED`:** технический дубль `2335026088`, созданный и сразу
+   отменённый при запуске импортёра 01.12.2026.
+3. **Архив — `SHIPPED`:** настоящий отправленный заказ `2335025460`.
+4. **Shopify остался `Unfulfilled`:** крон `still_frozen_veeqo_sync.py` каждый
+   час (с 15:07 ET) упирается в `ACCESS_DENIED` (`Shopify app lacks the
+   fulfillment permission`) — у приложения «Jackie Admin» по-прежнему нет
+   прав `read_merchant_managed_fulfillment_orders` /
+   `write_merchant_managed_fulfillment_orders`.
+
+Что исправлено в Command Center:
+
+- `src/lib/veeqo/client.ts` (`fetchStillFrozenVeeqoOrders`) +
+  `src/lib/shipping/still-frozen-reconcile.ts` (`nonCancelledStillFrozenOrderNumbers`) +
+  `src/app/api/shipping/dashboard/route.ts`: если открытый заказ Shopify не
+  найден среди `awaiting_fulfillment`, дашборд проверяет оба канала Still Frozen
+  в Veeqo (1212612 и 1281567) по всем статусам. Уже отправленный в Veeqo заказ
+  больше не возвращается в очередь как `Awaiting Veeqo sync`.
+- `src/lib/veeqo/hidden-orders.ts`: отменённый технический дубль `2335026088`
+  скрыт строго по `id` (без скрытия номера `#1005`, чтобы настоящий заказ
+  `2335025460` оставался видимым).
+- `src/app/shipping/page.tsx`: кнопки `Rollback Purchase` и `Discard Label`
+  скрыты для `shopify_only`-карточек.

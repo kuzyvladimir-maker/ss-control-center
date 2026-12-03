@@ -6,6 +6,7 @@ import {
   applyStillFrozenLineClasses,
   applyStillFrozenSchedule,
   buildMissingStillFrozenOrders,
+  nonCancelledStillFrozenOrderNumbers,
   normalizeOrderNumKey,
   recomputeTimeBuckets,
 } from "../still-frozen-reconcile";
@@ -176,4 +177,73 @@ test("Still Frozen lines take temperature from the product canon, never from the
     [{ sku: "SF-Y", productType: "Desserts", temp: "frozen" }],
   );
   assert.equal(d[0].knownType, "Dry");
+});
+
+test("shipped Still Frozen order in Veeqo does not bounce back as Awaiting Veeqo sync while Shopify is still unfulfilled", () => {
+  const open = parseStillFrozenOpenOrders({
+    orders: [
+      {
+        id: "gid://shopify/Order/7339170726132",
+        legacyResourceId: "7339170726132",
+        name: "#1005",
+        createdAt: "2026-11-30T19:32:33Z",
+        displayFinancialStatus: "PAID",
+        displayFulfillmentStatus: "UNFULFILLED",
+        totalPrice: 150.44,
+        currencyCode: "USD",
+        shippingService: "Frozen 2-day delivery",
+        shippingPrice: 90.5,
+        riskLevel: "MEDIUM",
+        dest: { city: "Fort Collins", state: "CO", country: "US" },
+        customAttributes: [],
+        lineItems: {
+          nodes: [
+            {
+              id: "gid://shopify/LineItem/17261664567540",
+              sku: "SF-15973710215-M",
+              title: "bettergoods Frozen Sweet Potato and Praline Casserole, 20 oz",
+              variantTitle: "Multipack of 6",
+              quantity: 1,
+              imageUrl: null,
+              product: { productType: "Sides & Potatoes", temp: { value: "frozen" } },
+              customAttributes: [],
+            },
+          ],
+        },
+      },
+      {
+        id: "gid://shopify/Order/7399999999999",
+        legacyResourceId: "7399999999999",
+        name: "#1007",
+        createdAt: "2026-12-02T20:00:00Z",
+        displayFinancialStatus: "PAID",
+        displayFulfillmentStatus: "UNFULFILLED",
+        totalPrice: 80.0,
+        currencyCode: "USD",
+        shippingService: "Frozen 2-day delivery",
+        shippingPrice: 30.0,
+        riskLevel: "LOW",
+        dest: { city: "Austin", state: "TX", country: "US" },
+        customAttributes: [],
+        lineItems: { nodes: [] },
+      },
+    ],
+  });
+
+  // Veeqo has #1005 as shipped (plus an old cancelled duplicate) and only a
+  // cancelled copy of #1007: #1005 must NOT reappear as missing_in_veeqo,
+  // while #1007 (no live/shipped Veeqo copy) still surfaces.
+  const existing = nonCancelledStillFrozenOrderNumbers([
+    { number: "#1005", status: "cancelled" },
+    { number: "#1005", status: "shipped" },
+    { number: "#1007", status: "cancelled" },
+  ]);
+  assert.equal(existing.has("1005"), true);
+  assert.equal(existing.has("1007"), false);
+
+  const missing = buildMissingStillFrozenOrders(open, existing, "2026-12-02");
+  assert.deepEqual(
+    missing.map((m) => m.orderNumber),
+    ["#1007"],
+  );
 });

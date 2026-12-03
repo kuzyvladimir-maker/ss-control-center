@@ -7737,7 +7737,7 @@ function OrderRow({
           (the group bought ONE), and rolling a single member back would
           leave the others pointing at a parcel that no longer exists. Both
           actions belong to the group — un-merge first, then act. */}
-      {!inGroup && (
+      {!inGroup && !isShopifyOnly(order) && (
       <div className="mt-3 ml-6 flex flex-wrap items-center gap-2 border-t border-rule pt-2">
         <Button
           size="sm"

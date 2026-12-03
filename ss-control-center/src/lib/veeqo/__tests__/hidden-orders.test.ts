@@ -15,3 +15,11 @@ test("real orders pass through untouched", () => {
   assert.equal(isHiddenVeeqoOrder(null), false);
   assert.equal(isHiddenVeeqoOrder({}), false);
 });
+
+test("cancelled duplicate #1005 (id 2335026088) is hidden without hiding real #1005 (id 2335025460)", () => {
+  assert.equal(isHiddenVeeqoOrder({ id: 2335026088, number: "#1005" }), true);
+  assert.equal(isHiddenVeeqoOrder({ id: "2335026088", number: "#1005" }), true);
+  assert.equal(isHiddenVeeqoOrder({ id: 2335025460, number: "#1005" }), false);
+  assert.equal(isHiddenVeeqoOrder({ id: "2335025460", number: "#1005" }), false);
+  assert.equal(isHiddenVeeqoOrder({ number: "#1005" }), false);
+});

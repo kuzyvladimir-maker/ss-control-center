@@ -7,7 +7,12 @@ import {
 } from "@/lib/shipping/dates";
 import { normTitle } from "@/lib/shipping/requote-match";
 import { withoutHiddenOrders } from "./hidden-orders";
-import { normalizeVeeqoResponse, repairMalformedOrders } from "./normalize";
+import {
+  normalizeVeeqoResponse,
+  repairMalformedOrders,
+  STILL_FROZEN_DIRECT_CHANNEL_ID,
+  STILL_FROZEN_SHOPIFY_CHANNEL_ID,
+} from "./normalize";
 
 const VEEQO_API_KEY = process.env.VEEQO_API_KEY!;
 const VEEQO_BASE_URL = process.env.VEEQO_BASE_URL || "https://api.veeqo.com";
@@ -276,6 +281,57 @@ export async function fetchOrdersInRange(opts: {
     page += batch;
   }
   return withoutHiddenOrders(all).slice(0, cap);
+}
+
+/**
+ * Fetch all Still Frozen orders across BOTH Veeqo stores (native Shopify store
+ * 1212612 and internal direct store 1281567) in EVERY status (awaiting,
+ * shipped, delivered, cancelled, etc.).
+ *
+ * Used by /api/shipping/dashboard when an open Shopify Still Frozen order is
+ * absent from `awaiting_fulfillment` — e.g. already shipped in Veeqo while
+ * Shopify tracking sync is pending — so it is never resurrected as a phantom
+ * "Awaiting Veeqo sync" card.
+ */
+export async function fetchStillFrozenVeeqoOrders(): Promise<
+  Array<Record<string, unknown>>
+> {
+  const PAGE_SIZE = 100;
+  const MAX_PAGES = 200;
+  const channels = [
+    STILL_FROZEN_SHOPIFY_CHANNEL_ID,
+    STILL_FROZEN_DIRECT_CHANNEL_ID,
+  ];
+  const perChannel = await Promise.all(
+    channels.map(async (channelId) => {
+      const collected: Array<Record<string, unknown>> = [];
+      let page = 1;
+      while (page <= MAX_PAGES) {
+        const res = await veeqoFetchWithRetry(
+          `/orders?channel_ids[]=${channelId}&page_size=${PAGE_SIZE}&page=${page}`,
+        );
+        if (!Array.isArray(res)) {
+          throw new Error("Veeqo Still Frozen order list unavailable");
+        }
+        const rows = res as Array<Record<string, unknown>>;
+        // After normalizeVeeqoResponse, both Still Frozen channels carry the
+        // canonical Shopify channel id (1212612). Guard against Veeqo ignoring
+        // the channel_ids[] filter.
+        for (const row of rows) {
+          const ch = row?.channel as Record<string, unknown> | undefined;
+          const normalizedId = String(ch?.id ?? row?.channel_id ?? "");
+          if (normalizedId !== String(STILL_FROZEN_SHOPIFY_CHANNEL_ID)) {
+            throw new Error("Veeqo ignored the Still Frozen channel filter");
+          }
+          collected.push(row);
+        }
+        if (rows.length < PAGE_SIZE) break;
+        page++;
+      }
+      return collected;
+    }),
+  );
+  return withoutHiddenOrders(perChannel.flat());
 }
 
 // Get product details (for tags)

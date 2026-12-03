@@ -10,6 +10,27 @@ export function normalizeOrderNumKey(num: string | null | undefined): string {
 }
 
 /**
+ * Order numbers of Still Frozen orders that exist in Veeqo in any non-cancelled
+ * status (awaiting_fulfillment, shipped, delivered, on_hold, etc.).
+ *
+ * Checking only awaiting_fulfillment orders causes an already-shipped Still
+ * Frozen order (e.g. #1005 before tracking reaches Shopify) to reappear in the
+ * active Shipping queue as a phantom "Awaiting Veeqo sync" card.
+ */
+export function nonCancelledStillFrozenOrderNumbers(
+  veeqoOrders: ReadonlyArray<{ number?: unknown; orderNumber?: unknown; status?: unknown }>,
+): Set<string> {
+  const out = new Set<string>();
+  for (const o of veeqoOrders) {
+    const status = String(o.status ?? "").trim().toLowerCase();
+    if (status === "cancelled" || status === "canceled") continue;
+    const key = normalizeOrderNumKey(String(o.number ?? o.orderNumber ?? ""));
+    if (key) out.add(key);
+  }
+  return out;
+}
+
+/**
  * When a Still Frozen order carries an explicit customer-selected `shipDate`
  * (e.g. #1004 scheduled for 2026-12-09), that date — not our +2-day fallback —
  * is its real ship-by deadline and bucket.

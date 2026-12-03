@@ -7,6 +7,7 @@ import {
   applyStillFrozenLineClasses,
   applyStillFrozenSchedule,
   buildMissingStillFrozenOrders,
+  nonCancelledStillFrozenOrderNumbers,
   normalizeOrderNumKey,
   recomputeTimeBuckets,
   STILL_FROZEN_STORE_ID,
@@ -30,6 +31,7 @@ import { type NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
   fetchAllOrders,
+  fetchStillFrozenVeeqoOrders,
   getProduct,
   isVeeqoAuthError,
   VEEQO_KEY_REJECTED_MESSAGE,
@@ -870,18 +872,44 @@ export async function GET(request?: NextRequest) {
       return applyStillFrozenSchedule({ ...order, ...gift, items }, todayYmd);
     }));
 
-    // Reconcile open Still Frozen Shopify orders missing from Veeqo (e.g. #1005)
-    // without duplicating orders already present in Veeqo (e.g. #1004).
+    // Reconcile open Still Frozen Shopify orders missing from Veeqo without
+    // duplicating orders already present in Veeqo — including orders already
+    // shipped in Veeqo whose tracking has not yet synced back to Shopify
+    // (e.g. #1005 when Shopify fulfillment permissions are pending).
     const existingSfOrderNumbers = new Set(
       enrichedOrders
         .filter((o) => o.channelKind === "still-frozen")
         .map((o) => normalizeOrderNumKey(o.orderNumber)),
     );
-    const missingSfOrders = buildMissingStillFrozenOrders(
-      stillFrozenOpenOrders,
-      existingSfOrderNumbers,
-      todayYmd,
-    );
+    let missingSfOrders: ReturnType<typeof buildMissingStillFrozenOrders> = [];
+    const unconfirmedSfOpen = stillFrozenOpenOrders.filter((sf) => {
+      const key = normalizeOrderNumKey(sf.name);
+      return Boolean(key) && !existingSfOrderNumbers.has(key);
+    });
+    if (unconfirmedSfOpen.length > 0) {
+      const tSfVeeqo = Date.now();
+      try {
+        const allSfVeeqo = await fetchStillFrozenVeeqoOrders();
+        for (const key of nonCancelledStillFrozenOrderNumbers(allSfVeeqo)) {
+          existingSfOrderNumbers.add(key);
+        }
+        missingSfOrders = buildMissingStillFrozenOrders(
+          stillFrozenOpenOrders,
+          existingSfOrderNumbers,
+          todayYmd,
+        );
+      } catch (e) {
+        // Fail safe: if we cannot verify non-awaiting Veeqo statuses, skip
+        // injecting shopify_only cards so already-shipped orders never bounce
+        // back into the active Shipping queue as Awaiting Veeqo sync.
+        console.warn(
+          "[dashboard] Still Frozen all-status Veeqo check failed; skipping missing_in_veeqo reconciliation:",
+          e instanceof Error ? e.message : e,
+        );
+      } finally {
+        mark("sf_veeqo_all_status", tSfVeeqo);
+      }
+    }
     if (missingSfOrders.length > 0) {
       const sfTotals = ensureTotals(STILL_FROZEN_STORE_ID, "Still Frozen", "Still Frozen");
       sfTotals.all += missingSfOrders.length;
