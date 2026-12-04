@@ -560,7 +560,14 @@ export async function processCase(
   // one. The claim is atomic; a run that died leaves COLLECTING behind and the
   // claim frees itself after PROCESS_LOCK_MIN.
   const claimed = await prisma.buyerMessage.updateMany({
-    where: { id: m.id, NOT: { caseStage: "COLLECTING", updatedAt: { gt: new Date(Date.now() - PROCESS_LOCK_MIN * 60_000) } } },
+    where: {
+      id: m.id,
+      OR: [
+        { caseStage: null }, // Imported messages may already have a card before their first pipeline run.
+        { caseStage: { not: "COLLECTING" } },
+        { updatedAt: { lte: new Date(Date.now() - PROCESS_LOCK_MIN * 60_000) } },
+      ],
+    },
     data: { caseStage: "COLLECTING" },
   });
   if (claimed.count !== 1) return { stage: "BUSY" };
