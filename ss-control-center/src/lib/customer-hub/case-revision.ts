@@ -1,9 +1,10 @@
-import { buildOffer, wantsTwoOptions } from "./two-options";
+import { buildOffer, FUTURE_DISCOUNT_RE, wantsTwoOptions } from "./two-options";
 
 /** Feedback is bound to the draft the owner was reading. It authorizes drafting only. */
 export interface CaseRevision {
   fromVersion: number;
   comment: string;
+  previousComments?: string[];
   draft: string;
   scope: "case" | "similar";
 }
@@ -22,14 +23,25 @@ const QUOTED = /(?:покупатель|клиент|он|она)\s+(?:прос�
 const NEGATED = /(?:не\s+(?:надо|нужно|давай|предлаг|возвращ|верн|дела|повыш)|никакого возврата|do not|don't|never offer)/iu;
 const NO_RETURN = /без возврата товара|только частичный|убер[а-я]*.{0,30}(?:полн|возврат товара)|only (?:the )?partial|remove.{0,25}(?:full refund|return option)|no return (?:option|required)/iu;
 
+// Declining the keep offer introduces the return alternative. Only consume a complete
+// choice clause, so a qualification such as "if they decline to send photos" stays intact.
+const DECLINES_FIRST_OPTION = /(?:либо|или|а|но|or|otherwise)[,\s]+(?:если\s+(?:(?:он|она|они|покупатель)\s+)?(?:не\s+(?:хочет|хотят|захочет|захотят)(?:\s+этого)?|не\s+соглас(?:ится|ятся)|откаж(?:ется|утся))|if\s+(?:they|he|she|the buyer)\s+(?:declines?|(?:doesn['’]t|don['’]t|does not|do not)\s+(?:want|accept)\s+(?:it|that|this(?: option)?)))(?=\s*[,.:;—–-])/giu;
+const CHOOSES_OPTION = /(?:если (?:он|она|они|покупатель) (?:оставит|оставят|согласится|согласятся|верн[её]т|вернут)|if (?:he|she|they|the buyer) (?:keeps?|returns?|agrees?|accepts?))\s*(?:the (?:order|items)|it|them|everything|заказ|товар)?(?=\s*(?:[,.:;—–-]|$|\bor\b|или|либо))/giu;
+
+// The fixed offer already requires the returned goods before a full refund.
+const REFUND_ON_RECEIPT = /(?:полн[а-я]*\s+возврат[а-я]*(?:\s+(?:денег|средств))?\s*[,—-]?\s+(?:после\s+(?:получения(?:\s+(?:товара|заказа|посылки))?|возврата\s+(?:товара|заказа))|когда\s+(?:мы\s+)?получим\s+(?:товар|заказ|посылку))|full refund\s*,?\s*(?:(?:once|when|after)\s+we\s+(?:receive|get)\s+(?:it|them|the (?:return|items|order))|upon receipt(?: of the (?:return|goods|order))?))(?=\s*(?:[.!?,;]|$))/giu;
+
 function hasExtraCondition(text: string): boolean {
-  // Keeping the items and sending them back are the ordinary alternatives.
-  const remaining = text.replace(/(?:если (?:он|она|покупатель) (?:оставит|согласится|верн[её]т)[а-я]*|if (?:he|she|they|the buyer) (?:keeps?|returns?|agrees?|accepts?))\s*(?:the (?:order|items)|it|them|everything|заказ|товар)?/giu, "");
-  return /при условии|если|после (?:фото|проверки|того)|только после|only (?:when|after)|\bif\b|provided that|(?:and|и) (?:sends?|provides?|пришл[её]т|предоставит)/iu.test(remaining);
+  let remaining = text.replace(CHOOSES_OPTION, "");
+  if (wantsTwoOptions(text)) {
+    remaining = remaining.replace(DECLINES_FIRST_OPTION, "").replace(REFUND_ON_RECEIPT, "");
+  }
+  // An unrecognized condition must not be dropped from the priced paragraph.
+  return /при условии|в случае|если|когда|после|при (?:получении|предоставлении|наличии)|только при|\b(?:if|unless|when|once|after|upon)\b|only with|provided that|(?:and|и) (?:sends?|provides?|пришл[её]т|предоставит)/iu.test(remaining);
 }
 
 function targetPercent(text: string): number | null {
-  if (hasExtraCondition(text) || /(?:up to|не более|не меньше|should we|можно ли)|%\s*(?:или|or|[-–])\s*\d/iu.test(text)) return null;
+  if (/(?:up to|не более|не меньше|should we|можно ли)|%\s*(?:или|or|[-–])\s*\d/iu.test(text)) return null;
   const rates = new Set<number>();
   const bothOptions = wantsTwoOptions(text);
   for (const match of text.matchAll(RATE)) {
@@ -64,7 +76,7 @@ export function sameOfferTerms(original: string, edited: string): boolean {
 
 export function revisedRefund(revision: CaseRevision, total: number | null, lastSent = "", previous?: RevisedRefund): RevisedRefund | null {
   const text = revision.comment.toLowerCase().replace(/ё/g, "е").replace(/пятьдесят|fifty/g, "50").replace(/тридцать|thirty/g, "30");
-  if (hasExtraCondition(text)) return null;
+  if (hasExtraCondition(text) || FUTURE_DISCOUNT_RE.test(text)) return null;
   const fullAmount = total !== null && Number.isFinite(total) && total >= 1 && total <= 100_000 ? total : null;
   const percent = targetPercent(text);
   const removesReturn = NO_RETURN.test(text);
@@ -81,7 +93,7 @@ export function revisedRefund(revision: CaseRevision, total: number | null, last
     return previous && !asksForMoney && !changesDecision ? previous : null;
   }
   const amount = fullAmount === null ? null : Math.round(Math.round(fullAmount * 100) * Math.round(percent * 100) / 10_000) / 100;
-  const keepReturnOption = !removesReturn && (offeredReturn(revision.draft) || offeredReturn(lastSent) || Boolean(wantsTwoOptions(text)));
+  const keepReturnOption = !removesReturn && (Boolean(wantsTwoOptions(text)) || (previous?.keepReturnOption ?? (offeredReturn(revision.draft) || offeredReturn(lastSent))));
   return { percent, amount, fullAmount, keepReturnOption };
 }
 

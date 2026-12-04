@@ -20,7 +20,7 @@
  * above was given on a frozen order, so the return option stays as he said —
  * with a warning and a ready variant without the return.
  */
-import { offersRefund, withoutNegatedClaims } from "./refund-rule";
+import { offersRefund, UNWANTED_SUBSTITUTE_RE, withoutNegatedClaims } from "./refund-rule";
 
 /** The owner said "30 %"; a card may offer less, never more. */
 export const TWO_OPTIONS_MAX_PERCENT = 30;
@@ -68,13 +68,14 @@ const PARTIAL_RE = rx(
   `частичн${RU}\\s+(?:возврат|компенсац)|частично\\s+верн|partial\\s+refund|part\\s+of\\s+the\\s+(?:money|amount|total)|\\d{1,3}\\s*%\\s*(?:возврат|refund|back|назад|от\\s+суммы)|(?:возврат${RU}|возвраща${RU}|верн${RU}|refund)\\s+\\d{1,3}\\s*%`
 );
 const KEEP_RE = rx(
-  `оставля${RU}\\s+(?:товар|себе|заказ|все)|остав${RU}\\s+(?:товар|себе|заказ|все)|товар\\s+остается|keeps?\\s+(?:the|it|everything)|let\\s+(?:him|her|them)\\s+keep`
+  `оставля${RU}\\s+(?:товар|себе|заказ|все)|остав${RU}\\s+(?:(?:этот|весь)\\s+)?(?:товар|себе|заказ|все)|товар\\s+остается|keeps?\\s+(?:the|it|everything)|let\\s+(?:him|her|them)\\s+keep`
 );
 const RETURN_RE = rx(
   `возвраща${RU}\\s+(?:нам\\s+)?(?:товар|заказ)|верн${RU}\\s+(?:нам\\s+)?(?:товар|заказ)|возврат${RU}\\s+товар|returns?\\s+(?:the|it|them)|sends?\\s+(?:it|them)\\s+back`
 );
 const FULL_RE = rx(`полн${RU}\\s+возврат|вс[юе]\\s+сумму|full\\s+refund`);
 const TWO_WAYS_RE = rx(`(?:два|2|две)\\s+вариант|two\\s+options|либо[^.]{3,120}либо`);
+export const FUTURE_DISCOUNT_RE = /купон|промокод|на (?:следующ|будущ)|\b(?:coupon|voucher|promo code)|(?:next|future) (?:order|purchase)/iu;
 /** "Do not offer…", "без возврата", "only photos": the owner is ruling the offer OUT. */
 const NEGATED_RE = rx(
   `не\\s+(?:предлага|дела|надо|нужно|стоит|будем|возвраща|давай)|без\\s+(?:частичн|возврат|денег)|только\\s+(?:фото|попроси|спроси|уточни)|никак${RU}\\s+(?:возврат|денег)|do\\s+not|don.t|never|not\\s+offer|no\\s+(?:partial|refund|money)|refund\\s+only|only\\s+(?:ask|photos)|instead\\s+of\\s+(?:a\\s+)?refund`
@@ -100,16 +101,19 @@ function namedPercent(t: string): number | undefined {
  */
 export function wantsTwoOptions(instruction: string | null | undefined): { percent: number } | null {
   const t = (instruction || "").toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
-  if (!t.trim() || NEGATED_RE.test(t)) return null;
-  if (!PARTIAL_RE.test(t)) return null;
+  if (!t.trim() || NEGATED_RE.test(t) || FUTURE_DISCOUNT_RE.test(t)) return null;
+  // Dictated feedback also calls the partial refund a discount on the items kept.
+  const keepDiscount = KEEP_RE.test(t) ? /(\d+(?:[.,]\d+)?)\s*(?:%|процент[а-я]*|percent)\s*(?:скидк[а-я]*|дисконт[а-я]*|discount|off)(?!\p{L})/iu.exec(t) : null;
+  if (!PARTIAL_RE.test(t) && !keepDiscount) return null;
   const other = FULL_RE.test(t) || RETURN_RE.test(t);
   if (!other || !(TWO_WAYS_RE.test(t) || KEEP_RE.test(t))) return null;
-  return { percent: clampPercent(namedPercent(t)) };
+  return { percent: clampPercent(namedPercent(t) ?? (keepDiscount ? Number(keepDiscount[1].replace(",", ".")) : undefined)) };
 }
 
 /** What follows "different / wrong" when the buyer is NOT talking about the goods. */
 const NOT_THE_GOODS = "(?:delivery|date|day|time|address|carrier|tracking|price|charge|amount|estimate|window)";
 const OUR_ERROR_RES = [
+  UNWANTED_SUBSTITUTE_RE,
   /\b(?:wrong|incorrect) (?:item|items|product|products|order|flavou?r|flavou?rs|size|thing|one|package|food|brand|kind|type)\b/i,
   new RegExp(`\\b(?:sent|shipped|received|got|gave|given)(?: me| us)? (?:the |a |an )?(?:wrong|incorrect|different) (?!${NOT_THE_GOODS}\\b)`, "i"),
   /\bnot (?:the |what )(?:item |product )?(?:i|we) ordered\b|\bnot what (?:i|we) (?:ordered|asked for|bought|paid for)\b|\bsomeone else.s order\b/i,

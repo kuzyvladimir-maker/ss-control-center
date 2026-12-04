@@ -151,6 +151,7 @@ test("an instruction that rules money out, or names only one way, never brings t
 });
 
 test("natural phrasings of the instruction are recognised; the percent is the one next to the refund", () => {
+  assert.deepEqual(wantsTwoOptions("Предложим 20% дисконта, если они оставят этот товар, либо полный возврат денег."), { percent: 20 });
   assert.deepEqual(wantsTwoOptions("Два варианта: частичный возврат до 20% или полный возврат"), { percent: 20 });
   assert.deepEqual(wantsTwoOptions("Либо он оставляет товар себе и мы возвращаем 25%, либо возвращает товар и получает всю сумму"), { percent: 25 });
   assert.deepEqual(wantsTwoOptions("5% of orders were late anyway. Two options: partial refund of 20% and he keeps it, or he returns it for a full refund"), { percent: 20 });

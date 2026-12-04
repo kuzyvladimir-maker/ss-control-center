@@ -56,6 +56,29 @@ test("revising an already priced offer retains its cents and can remove just the
   }
 });
 
+test("dictated feedback prices both alternatives on the first revision and keeps them on a wording edit", () => {
+  const initial = { ...revision, draft: "Thank you. We are reviewing the flavors and packaging." };
+  const comment = "Извинись за пересорт. Объясни, как мы упаковали заказ. Предлагаем оставить этот товар им, но мы им предложим 50% дисконта и ждём подтверждения. Либо, если они не хотят этого, тогда мы ждём полного возврата и сделаем полный возврат денег. Два варианта мы предлагаем.";
+  const terms = revisedRefund({ ...initial, comment }, 110.15);
+  assert.deepEqual(terms, { percent: 50, amount: 55.08, fullAmount: 110.15, keepReturnOption: true });
+  const next = { ...initial, fromVersion: 2, draft: refundParagraph(terms!, "en"), comment: "Сократи приветствие" };
+  assert.deepEqual(revisedRefund(next, 110.15, "", terms!), terms);
+  for (const condition of [
+    "Но только после фото.", "Только если пришлют фото.", "Only if they send pictures.",
+    "Only if they agree to provide proof.", "Только на следующий заказ.",
+  ]) assert.equal(revisedRefund({ ...initial, comment: comment + " " + condition }, 110.15), null, condition);
+  assert.equal(revisedRefund({ ...initial, comment: comment.replace("не хотят этого,", "не хотят этого и пришлют фото,") }, 110.15), null);
+  const english = "Offer them 50% off if they keep it. Or, if they decline, they can return it for a full refund.";
+  assert.deepEqual(revisedRefund({ ...initial, comment: english }, 110.15), terms);
+  const timing = "Предложим 50% дисконта, они могут оставить этот товар; либо, если не захотят, полный возврат после получения.";
+  assert.deepEqual(revisedRefund({ ...initial, comment: timing }, 110.15), terms);
+  for (const qualifier of ["после получения фото", "когда пришлют фото", "в случае фото"]) {
+    assert.equal(revisedRefund({ ...initial, comment: timing.replace("50% дисконта", "50% дисконта " + qualifier) }, 110.15), null);
+  }
+  assert.equal(revisedRefund({ ...initial, comment: timing.replace("после получения.", "после получения фото.") }, 110.15), null);
+  assert.equal(revisedRefund({ ...initial, comment: english.replace("full refund.", "full refund upon receipt of photos.") }, 110.15), null);
+});
+
 test("the writer applies additional feedback and both languages receive identical financial terms", () => {
   const terms = revisedRefund(revision, 115.69)!;
   const input = { revision, revisedRefund: terms, decisionPlan: { pattern: "OWNER_CASE_OFFER", ready: true, action: "partial_refund", issues: [] },

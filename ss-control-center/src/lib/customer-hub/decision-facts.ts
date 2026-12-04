@@ -52,6 +52,7 @@ import {
   THREAT_RE,
   TRANSIT_DAMAGE_RE,
   WRONG_ITEM_CLAIM_RE,
+  UNWANTED_SUBSTITUTE_RE,
   damageInsideIntactPackaging,
   withoutNegatedClaims,
 } from "./refund-rule";
@@ -400,7 +401,7 @@ export function decideFromFacts(input: {
   const quantityClaim = QUANTITY_CLAIM_RE.test(text);
   const parcelNotWithBuyer = PARCEL_NOT_WITH_BUYER_RE.test(text) && !PARTIAL_RE.test(text);
   // Claims that would be OUR error if confirmed (matrix Table C): never a carrier delay.
-  const wrongItem = WRONG_ITEM_CLAIM_RE.test(text);
+  const wrongItem = WRONG_ITEM_CLAIM_RE.test(text) || UNWANTED_SUBSTITUTE_RE.test(text);
   const missingItem = quantityClaim || MISSING_ITEM_CLAIM_RE.test(text);
   const ourErrorClaim = wrongItem || missingItem;
   const satisfied = buyerClearlySatisfied(text);

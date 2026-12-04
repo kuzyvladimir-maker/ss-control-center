@@ -142,6 +142,7 @@ export const QUANTITY_CLAIM_RE =
  * carrier's delay: with a late delivery in the same message the case is mixed
  * and goes to the owner.
  */
+export const UNWANTED_SUBSTITUTE_RE = /\b(?:unacceptable|unwanted|incorrect|unauthori[sz]ed)\s+(?:substitut(?:e|ion)|replacement)\s+for\b/i;
 export const WRONG_ITEM_CLAIM_RE =
   /\b(?:wrong (?:item|items|product|products|order|flavou?r|size|thing|one|package|food|brand|kind|type)|(?:sent|shipped|received|got|gave|given)(?: me| us)? (?:the |a |an )?(?:wrong|incorrect|different)|incorrect (?:item|product|order)|not (?:the |what )(?:item |product )?(?:i|we) ordered|not what (?:i|we) (?:ordered|asked for)|(?:different|another) (?:item|product|flavou?r|brand) (?:than|from)|someone else.s order)\b/i;
 export const MISSING_ITEM_CLAIM_RE =

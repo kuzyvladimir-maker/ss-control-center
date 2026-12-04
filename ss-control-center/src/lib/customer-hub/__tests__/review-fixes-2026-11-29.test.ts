@@ -156,6 +156,7 @@ const BRANCH_TABLE: Array<{ name: string; message: string; e: () => DecisionEvid
     want: "CARRIER_DELAY_OWNER",
   },
   { name: "F2a wrong item + late delivery", message: "I got the wrong item. Please refund", e: LATE_CARRIER, want: "MIXED_COMPLAINT_OWNER" },
+  { name: "rejected flavor substitution with late delivery", message: "I ordered blackberry. Received grape. The grape is an unacceptable replacement for the blackberry.", e: LATE_CARRIER, want: "MIXED_COMPLAINT_OWNER" },
   { name: "F2b damage inside intact packaging + late delivery", message: "The cooler was intact. The product was crushed", e: LATE_CARRIER, want: "MIXED_COMPLAINT_OWNER" },
   { name: "F2c threat + late delivery", message: "It arrived late. I will dispute the charge", e: LATE_CARRIER, want: "MIXED_COMPLAINT_OWNER" },
   { name: "F3 not received, late hand-over AND late delivery", message: "I did not receive my order", e: LATE_BOTH, want: "CARRIER_DELAY_OWNER" },

@@ -606,7 +606,7 @@ export async function processCase(
   let previousTerms: RevisedRefund | undefined;
   if (sourceCard) {
     const source = JSON.parse(sourceCard.cardJson) as Partial<CardPayload> & { feedbackDraftEn?: string };
-    revision = { fromVersion: sourceCard.version, comment: latestInstruction, scope: latestRule?.kind === "correction" ? "similar" : "case", draft: source.feedbackDraftEn ?? source.draftEn ?? "" };
+    revision = { fromVersion: sourceCard.version, comment: latestInstruction, previousComments: earlierNotes, scope: latestRule?.kind === "correction" ? "similar" : "case", draft: source.feedbackDraftEn ?? source.draftEn ?? "" };
     const baseDraft = revision.draft;
     const chosen = source.variants?.find(v => sameOfferTerms(v.draftEn, baseDraft));
     const terms = chosen ?? (sameOfferTerms(source.draftEn || "", baseDraft) ? source.mainOffer : null);
@@ -664,7 +664,7 @@ export async function processCase(
   const input = analysisInput(
       m,
       thread,
-      factsForPrompt(snapshot),
+      factsForPrompt(snapshot, Boolean(revision)),
       [
         snapshot.decision && !revisedTerms ? decisionPrompt(snapshot.decision) : null,
         ownerInstruction ? `OWNER'S CORRECTIONS FOR THIS CASE (follow them, they are facts from the owner): ${ownerInstruction}` : null,

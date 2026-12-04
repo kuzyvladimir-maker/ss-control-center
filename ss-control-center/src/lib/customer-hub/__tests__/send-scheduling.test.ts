@@ -283,7 +283,7 @@ test("re-enabling auto-send wakes the sender only when approved automatic replie
   assert.equal(wakeCalls, 0);
 
   const queuedDb = multiRowDb(
-    [makeTask(1)],
+    [makeTask(1, { approvedAt: new Date() })],
     [{ id: "m-01", receivedAt: new Date("2026-11-30T19:00:00Z"), createdAt: new Date("2026-11-30T19:00:00Z") }],
   );
   assert.equal(await hasQueuedAutoSendTasks(queuedDb), true);

@@ -28,6 +28,7 @@ import { actionLabel, countdown, formatEt, formatScan, money, payerLabel } from 
 interface CardPayload {
   kind?: "info" | "alert";
   revision?: { fromVersion: number; comment: string };
+  feedbackDraftEn?: string;
   alertRu?: string | null;
   orderId?: string | null;
   store?: string;
@@ -568,12 +569,19 @@ export default function DecisionCard({
               <div className="space-y-3 lg:col-start-1 lg:row-start-2">
                 {missing.length > 0 && (
                   <Callout tone="warn">
-                    <div className="font-semibold">Facts are missing — no reply is proposed</div>
+                    <div className="font-semibold">{p?.revision ? "The revised reply needs your attention" : "Facts are missing — no reply is proposed"}</div>
                     <ul className="mt-1 space-y-0.5 font-normal">
                       {missing.map((line, i) => (
                         <li key={i} className="whitespace-pre-wrap">{line}</li>
                       ))}
                     </ul>
+                    {p?.revision && (
+                      <details className="mt-2 font-normal">
+                        <summary className="cursor-pointer">Your saved feedback on v{p.revision.fromVersion}</summary>
+                        <p className="mt-2 whitespace-pre-wrap">{p.revision.comment}</p>
+                        {p.feedbackDraftEn && <p className="mt-2 whitespace-pre-wrap"><strong>Previous draft</strong>{"\n"}{p.feedbackDraftEn}</p>}
+                      </details>
+                    )}
                   </Callout>
                 )}
 

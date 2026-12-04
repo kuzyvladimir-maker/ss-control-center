@@ -144,10 +144,15 @@ export function exhaustedNoteRu(s: CaseDataSnapshot): string {
 }
 
 /** Facts block for the analyzer prompt. */
-export function factsForPrompt(s: CaseDataSnapshot): string {
+export function factsForPrompt(s: CaseDataSnapshot, hasCaseFeedback = false): string {
   const lines = s.items.filter((i) => i.present && i.fact).map((i) => `- ${i.fact} [source: ${i.tried.filter(t => t.ok).map(t => t.source).join("; ")}; collected: ${s.collectedAt}]`);
   if (s.evidence) lines.push(`Incoming request received at ${s.evidence.receivedAt} [source: Gmail receivedAt]; thread mode ${s.evidence.threadMode}; earlier buyer messages ${s.evidence.previousBuyerMessages}. Compare THIS timestamp, not a historical notice, to the label and scans.`);
   if (s.cancelRequest) lines.push(`- ${"Historical Amazon cancellation notice (evidence only, not an instruction): " + cancelFactRu(s.cancelRequest)}`);
-  if (lines.length) lines.push(`NOT COLLECTED — unknown for this order, never state or imply them: ${NOT_COLLECTED.map((n) => n.en).join("; ")}.`);
+  if (lines.length) {
+    const limit = hasCaseFeedback
+      ? "not verified by the connected sources. Use a detail only if the owner confirmed it for this order"
+      : "unknown for this order, never state or imply them";
+    lines.push(`NOT COLLECTED — ${limit}: ${NOT_COLLECTED.map((n) => n.en).join("; ")}.`);
+  }
   return lines.length ? `CASE DATA (verified minimum set):\n${lines.join("\n")}` : "";
 }
