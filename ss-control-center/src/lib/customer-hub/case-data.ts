@@ -4,7 +4,12 @@
  * Read-only towards marketplaces: SP-API GETs, Veeqo GETs, carrier GETs.
  */
 import { prisma } from "@/lib/prisma";
-import { spApiGet } from "@/lib/amazon-sp-api/client";
+import { MARKETPLACE_ID, spApiGet } from "@/lib/amazon-sp-api/client";
+import { getMerchantToken } from "@/lib/amazon-sp-api/sellers";
+import { getCatalogContent } from "@/lib/amazon/growth/catalog";
+import { getGmailAccountByEmail, readMessage } from "@/lib/gmail-api";
+import { parseAmazonBuyerEmail } from "./gmail-parser";
+import { inquiryDecision, isListingShippingQuestion, ownListingOffer, reportedShipping, type ListingInquiry } from "./listing-inquiry";
 import { getOrderFinancialEvents } from "@/lib/amazon-sp-api/finances";
 import { veeqoShipments } from "@/lib/veeqo/tracking";
 import { decideFromFacts, type DecisionEvidence } from "./decision-facts";
@@ -39,7 +44,7 @@ export interface CollectResult {
   snapshot: CaseDataSnapshot;
   thread: ThreadEntry[];
   /** Fields worth persisting on the message (fresh tracking, product type). */
-  patch: { trackingEvents?: string; productType?: string; trackingNumber?: string; carrier?: string; service?: string; orderTotal?: number; orderDate?: string; product?: string; promisedEdd?: string; actualDelivery?: string | null; trackingStatus?: string; carrierEstimatedDelivery?: string | null };
+  patch: { asin?: string; trackingEvents?: string; productType?: string; trackingNumber?: string; carrier?: string; service?: string; orderTotal?: number; orderDate?: string; product?: string; promisedEdd?: string; actualDelivery?: string | null; trackingStatus?: string; carrierEstimatedDelivery?: string | null };
 }
 
 // Minimal shape of a Veeqo order line, enough to resolve product id + SKU for
@@ -104,6 +109,40 @@ async function carrierEvents(carrier: string | null, tracking: string): Promise<
   return { events: info?.events?.length ? info.events : null, estimate };
 }
 
+// Older ingests missed the labelled ASIN. Recover only from the exact message in its store mailbox.
+async function inquiryListing(m: Msg, buyerText: string, previous?: ListingInquiry): Promise<ListingInquiry | null> {
+  let asin = previous?.asin === m.asin ? m.asin : null;
+  let title = asin ? previous?.title ?? null : null;
+  if (!asin && m.gmailMessageId && m.gmailThreadId && m.storeEmail) {
+    const mailbox = m.storeEmail.toLowerCase();
+    const account = await getGmailAccountByEmail(mailbox).catch(() => null);
+    if (account) {
+      const raw = await readMessage(account.refreshToken, m.gmailMessageId).catch(() => null);
+      if (raw && raw.id === m.gmailMessageId && raw.threadId === m.gmailThreadId) {
+        const parsed = parseAmazonBuyerEmail(raw, new Map([[mailbox, { storeName: m.storeName, storeIndex: m.storeIndex }]]));
+        if (parsed?.storeEmail === mailbox && parsed.storeName === m.storeName) {
+          if (parsed.amazonOrderId) return null;
+          asin = parsed.asin;
+        }
+      }
+    }
+  }
+  let offer: ListingInquiry["offer"] = null;
+  if (asin) {
+    const [catalog, pricing, seller] = await Promise.all([
+      getCatalogContent(m.storeIndex, asin, AbortSignal.timeout(8000)),
+      spApiGet(`/products/pricing/v0/items/${encodeURIComponent(asin)}/offers`, {
+        storeId: `store${m.storeIndex}`, params: { MarketplaceId: MARKETPLACE_ID, ItemCondition: "New", CustomerType: "Consumer" },
+        retries: 1, signal: AbortSignal.timeout(8000),
+      }).catch(() => null),
+      getMerchantToken(m.storeIndex, AbortSignal.timeout(8000)).catch(() => null),
+    ]);
+    title = catalog?.title || title;
+    offer = ownListingOffer(pricing?.payload, asin, MARKETPLACE_ID, seller);
+  }
+  return { asin, title, buyerText, quotedShippingUsd: reportedShipping(buyerText), asksAboutPrime: /\bprime\b/i.test(buyerText), offer };
+}
+
 export async function collectCaseData(
   m: Msg,
   prev?: CaseDataSnapshot | null
@@ -125,16 +164,23 @@ export async function collectCaseData(
   const thread: ThreadEntry[] = [];
   const m2tried: SourceAttempt[] = [];
   let cancelRequest: CancelRequestFact | null = null;
+  let orderlessMail = !orderId && m.channel === "Amazon" && m.source === "gmail" && !!m.gmailThreadId &&
+    !m.orderDate && m.orderTotal == null && !m.trackingNumber && !m.actualDelivery;
+  let previousListingQuestion = false;
   try {
-    const rows = orderId
+    const rows = orderId || orderlessMail
       ? await prisma.buyerMessage.findMany({
           // A row read off the Seller Central screen is the hub's own
           // cross-check of a message already in this list, never a turn of the conversation.
-          where: { amazonOrderId: orderId, storeIndex: m.storeIndex, id: { not: m.id }, createdAt: { lte: m.createdAt }, NOT: { source: "screenshot" } },
+          where: { ...(orderId ? { amazonOrderId: orderId } : { gmailThreadId: m.gmailThreadId, channel: "Amazon" }), storeIndex: m.storeIndex, id: { not: m.id }, createdAt: { lte: m.createdAt }, NOT: { source: "screenshot" } },
           orderBy: { createdAt: "asc" },
         })
       : [];
     for (const r of rows) {
+      if (r.amazonOrderId || r.trackingNumber || r.orderDate) orderlessMail = false;
+      if (orderlessMail && r.direction === "incoming") {
+        previousListingQuestion = isListingShippingQuestion(r.customerMessage || "", previousListingQuestion);
+      }
       const amazonCs = /This is Amazon.s Customer Service/i.test(r.customerMessage || "");
       thread.push({
         at: (r.receivedAt || r.createdAt).toISOString(),
@@ -183,11 +229,24 @@ export async function collectCaseData(
         ? `Earlier on this order: ${thread.length} message(s) — ${thread
             .map((t) => `[${t.at.slice(0, 10)}] ${t.who.toUpperCase()}: ${t.text.replace(/\s+/g, " ").slice(0, 160)}`)
             .join(" | ")}`
-        : "No earlier messages on this order.",
+        : "No earlier messages in this conversation.",
       `по доступной истории: ${thread.filter(t => !t.notice).length} сообщ., ${thread.filter(t => t.notice).length} уведомлений Amazon; ${thread.some(t => t.who === "us") ? "ответ после нашего сообщения" : "новое обращение"}`,
       m2tried
     )
   );
+
+  if (orderlessMail && isListingShippingQuestion(text, previousListingQuestion)) {
+    const listing = await inquiryListing(m, text, prev?.listingInquiry);
+    if (listing) {
+      if (listing.asin) patch.asin = listing.asin;
+      if (listing.title) patch.product = listing.title;
+      return {
+        snapshot: { collectedAt: new Date().toISOString(), items, listingInquiry: listing,
+          decision: inquiryDecision(listing, thread.some(t => t.who === "us")) },
+        patch, thread,
+      };
+    }
+  }
 
   // ── M3 order + M4 dates ─────────────────────────────────────────────
   const m3tried: SourceAttempt[] = [];

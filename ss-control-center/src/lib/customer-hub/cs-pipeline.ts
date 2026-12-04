@@ -42,6 +42,7 @@ import { buildOffer, offerBriefRu, ourErrorClaimed, wantsTwoOptions, type Offer 
 import { splitDecision } from "./card-summary";
 import { productPhoto } from "./product-photo";
 import { requestsPhotos } from "./reply-policy";
+import { inquiryDraft } from "./listing-inquiry";
 import { STALE_EVIDENCE, evidenceOnlyStale, factsFingerprint } from "./decision-send-gate";
 export { enqueueSendTask } from "./cs-tasks";
 
@@ -524,7 +525,7 @@ export async function refreshCardEvidence(messageId: string, cardId: string): Pr
 /** How many facts a collection holds — the structured evidence and the delivery assessment. */
 function factCount(s: CaseDataSnapshot): number {
   const count = (v: unknown): number => (Array.isArray(v) ? v.reduce<number>((n, x) => n + count(x), 0) : v && typeof v === "object" ? Object.values(v as object).reduce<number>((n, x) => n + count(x), 0) : v === null || v === undefined || v === "" ? 0 : 1);
-  return count(s.evidence) + count(s.decision?.delivery);
+  return count(s.evidence) + count(s.decision?.delivery) + count(s.listingInquiry);
 }
 export { STALE_EVIDENCE };
 
@@ -674,12 +675,14 @@ export async function processCase(
       factsForPrompt(snapshot, Boolean(revision)),
       [
         snapshot.decision && !revisedTerms ? decisionPrompt(snapshot.decision) : null,
+        snapshot.listingInquiry ? `Suggested wording from the current listing evidence (adapt to the conversation and applicable owner rules): ${JSON.stringify(inquiryDraft(snapshot.listingInquiry))}` : null,
         ownerInstruction ? `OWNER'S CORRECTIONS FOR THIS CASE (follow them, they are facts from the owner): ${ownerInstruction}` : null,
       ]
         .filter(Boolean)
         .join("\n") || undefined
     );
   input.cancelRequest = snapshot.cancelRequest ?? null;
+  if (snapshot.listingInquiry) input.product = snapshot.listingInquiry.title;
   input.revision = revision;
   input.revisedRefund = revisedTerms ?? undefined;
   input.decisionPlan = revisedTerms && snapshot.decision

@@ -17,6 +17,7 @@
  *     scan stamps, ISO instants) — the screen formats them.
  */
 import type { CaseDataSnapshot } from "./case-data-gate";
+import type { ListingInquiry } from "./listing-inquiry";
 import type { OrderLine } from "./decision-facts";
 import { pacificDay, serviceClass, type ServiceClass } from "./service-promise";
 import { instantWithOffset, lastMile, transitFacts, type TransitEvent } from "./transit";
@@ -41,6 +42,7 @@ export interface TimelineStep {
 }
 
 export interface CardSummary {
+  listingInquiry?: ListingInquiry | null;
   /** When the hub collected these facts (ISO). */
   collectedAt: string | null;
   buyer: {
@@ -402,9 +404,14 @@ export function splitFactLine(line: string): DetailFact {
 
 function detailFacts(snap: CaseDataSnapshot | null, payload: SummaryPayload | null): DetailFact[] {
   if (snap?.items?.length) {
-    return snap.items
+    const facts: DetailFact[] = snap.items
       .filter((i) => i.present && i.factRu && i.key !== "M1")
       .map((i) => ({ label: DETAIL_LABEL[i.key] || i.key, value: i.factRu, sources: i.tried.filter((t) => t.ok).map((t) => t.source) }));
+    const listing = snap.listingInquiry;
+    if (listing?.asin) facts.push({ label: "Товар в обращении", value: listing.asin, sources: ["Уведомление Amazon"] });
+    if (listing?.quotedShippingUsd != null) facts.push({ label: "Сумма со слов покупателя", value: `$${listing.quotedShippingUsd.toFixed(2)}`, sources: ["Сообщение покупателя"] });
+    if (listing?.offer?.shippingUsd != null) facts.push({ label: "Доставка в предложении магазина", value: `$${listing.offer.shippingUsd.toFixed(2)}`, sources: ["Amazon Product Pricing"] });
+    return facts;
   }
   return (payload?.dataRu || []).filter((l) => typeof l === "string" && l.trim()).map(splitFactLine);
 }
@@ -547,6 +554,7 @@ export function buildCardSummary(
 
   return {
     collectedAt: iso(snap?.collectedAt),
+    listingInquiry: snap?.listingInquiry ?? null,
     buyer: {
       name: text(opts.buyerName) || text(message.customerName),
       viaAmazonSupport: Boolean(plan?.priority?.amazonRelay ?? payload?.priority?.amazonRelay ?? AMAZON_RELAY_RE.test(message.customerMessage || "")),

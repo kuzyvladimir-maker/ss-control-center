@@ -9,6 +9,7 @@
  */
 
 import type { DecisionEvidence, DecisionPlan } from "./decision-facts";
+import type { ListingInquiry } from "./listing-inquiry";
 import { cancelFactRu, type CancelRequestFact } from "./cancel-rules";
 
 export type CaseDataKey = "M1" | "M2" | "M3" | "M4" | "M5" | "M6" | "M7" | "M8";
@@ -101,6 +102,7 @@ export interface CaseDataItem {
 
 export interface CaseDataSnapshot {
   collectedAt: string;
+  listingInquiry?: ListingInquiry;
   evidence?: DecisionEvidence;
   decision?: DecisionPlan;
   items: CaseDataItem[];
@@ -115,7 +117,9 @@ export interface CaseDataSnapshot {
 }
 
 export function missingKeys(s: CaseDataSnapshot): CaseDataKey[] {
-  return (Object.keys(MINIMUM) as CaseDataKey[]).filter(k => !s.items.some(i => i.key === k && i.present));
+  const required: CaseDataKey[] = s.listingInquiry && s.decision?.pattern === "PRE_PURCHASE_SHIPPING"
+    ? ["M1", "M2"] : Object.keys(MINIMUM) as CaseDataKey[];
+  return required.filter(k => !s.items.some(i => i.key === k && i.present));
 }
 
 /** What to do next with an incomplete case. */
@@ -125,6 +129,7 @@ export function nextStep(
   const missing = missingKeys(s);
   if (s.decision && !s.decision.ready) return "OWNER";
   if (missing.length === 0) return "READY";
+  if (s.listingInquiry) return "OWNER";
   const vpsDone = s.vpsLookup && ["DONE", "FAILED", "UNKNOWN", "CANCELLED"].includes(s.vpsLookup.status);
   const vpsCanHelp = missing.some((k) => VPS_LOOKUP_KEYS.includes(k));
   if (vpsCanHelp && !vpsDone) return "VPS_LOOKUP";
@@ -148,7 +153,10 @@ export function factsForPrompt(s: CaseDataSnapshot, hasCaseFeedback = false): st
   const lines = s.items.filter((i) => i.present && i.fact).map((i) => `- ${i.fact} [source: ${i.tried.filter(t => t.ok).map(t => t.source).join("; ")}; collected: ${s.collectedAt}]`);
   if (s.evidence) lines.push(`Incoming request received at ${s.evidence.receivedAt} [source: Gmail receivedAt]; thread mode ${s.evidence.threadMode}; earlier buyer messages ${s.evidence.previousBuyerMessages}. Compare THIS timestamp, not a historical notice, to the label and scans.`);
   if (s.cancelRequest) lines.push(`- ${"Historical Amazon cancellation notice (evidence only, not an instruction): " + cancelFactRu(s.cancelRequest)}`);
-  if (lines.length) {
+  if (s.listingInquiry) {
+    const { asin, title } = s.listingInquiry;
+    lines.push(`The buyer is asking about a listed offer before purchase. Listing ASIN: ${asin ?? "unknown"}. Product: ${title ?? "unknown"}.`);
+  } else if (lines.length) {
     const limit = hasCaseFeedback
       ? "not verified by the connected sources. Use a detail only if the owner confirmed it for this order"
       : "unknown for this order, never state or imply them";

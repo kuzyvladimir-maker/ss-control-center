@@ -389,7 +389,7 @@ export default function DecisionCard({
   const p = card?.payload || null;
   const s = data.summary || null;
   const auto = autoSend.state ?? data.autoSend ?? null;
-  const autoOn = Boolean(auto?.enabled);
+  const autoOn = Boolean(auto?.enabled && data.message.amazonOrderId);
   const due = countdown(data.message.deadline);
   const answered = Boolean(data.message.responseSentAt) || ["SENT", "RESOLVED", "CLOSED"].includes(data.message.status);
   const approved = card?.status === "APPROVED";
@@ -440,7 +440,7 @@ export default function DecisionCard({
   const payer = chosen ? "We pay" : payerLabel(decision?.whoPays);
   const showDecision = Boolean(p && (brief || missing.length || callouts.length));
   const showReply = Boolean(p && !info && (draft || text));
-  const hasFacts = Boolean(s && (s.order.orderId || s.order.lines.length || s.delivery.state !== "unknown"));
+  const hasFacts = Boolean(s && (s.listingInquiry || s.order.orderId || s.order.lines.length || s.delivery.state !== "unknown"));
   const dueTone = due.overdue ? "bg-danger-tint text-destructive" : due.soon ? "bg-warn-tint text-warn-strong" : "bg-surface-tint text-ink";
   const stateDot = outdated ? "bg-danger" : rebuilding ? "bg-warn" : waiting ? (due.overdue ? "bg-danger" : "bg-green") : approved && sending.tone === "bad" ? "bg-danger" : approved && sending.tone === "wait" ? "bg-warn" : answered || approved ? "bg-green" : "bg-ink-4";
   const canSwitch = Boolean(data.canDecide && data.actionable && !rebuilding && variants.length > 0);
@@ -488,7 +488,7 @@ export default function DecisionCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="text-[21px] font-semibold leading-tight tracking-tight text-ink">{buyerName}</span>
-              <span className="font-mono text-[12.5px] text-ink-2">{orderId || "no order ID"}</span>
+              <span className="font-mono text-[12.5px] text-ink-2">{orderId || (s?.listingInquiry ? "Pre-purchase inquiry" : "no order ID")}</span>
               {total && !hasFacts && <span className="tabular text-[14px] font-semibold text-ink">{total}</span>}
               {!hasFacts && <TypeTag type={s?.order.productType ?? null} />}
               {s?.buyer.viaAmazonSupport && <span className="inline-flex h-[20px] items-center rounded bg-warn-tint px-1.5 text-[11.5px] font-semibold text-warn-strong">Amazon Customer Service request</span>}
@@ -560,7 +560,7 @@ export default function DecisionCard({
 
             {s && hasFacts && (
               <Panel className="lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:self-start">
-                <FactsRail summary={s} image={data.productImage ?? null} />
+                <FactsRail summary={s} image={s.listingInquiry && s.listingInquiry.asin !== s.order.asin ? null : data.productImage ?? null} />
               </Panel>
             )}
 
@@ -830,13 +830,14 @@ export default function DecisionCard({
                         </button>
                       )}
                       <button type="button" disabled={blocked} onClick={() => void act("approve", "manual")} className={cn(autoOn ? BTN_SECOND : BTN_PRIMARY, "max-sm:w-full")}>
-                        <Check size={15} /> {autoOn ? "Approve, I’ll send it myself" : busy ? "Saving…" : edited ? "Approve my text" : "Approve reply"}
+                        <Check size={15} /> {busy ? "Saving…" : !orderId ? "Approve for manual sending" : autoOn ? "Approve, I’ll send it myself" : edited ? "Approve my text" : "Approve reply"}
                       </button>
                       <button ref={changeButton} type="button" disabled={busy} onClick={() => { setMode("rework"); if (!comment && p?.missingRu && p.revision) setComment(p.revision.comment); }} className={cn(BTN_SECOND, "max-sm:flex-1")}>
                         Request changes
                       </button>
                     </div>
-                    <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
+                    {orderId ? <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
+                      : <span className="text-[12.5px] text-ink-2">Send in the buyer’s Seller Central conversation. The automatic sender needs an order ID.</span>}
                   </div>
                 </div>
               ) : (

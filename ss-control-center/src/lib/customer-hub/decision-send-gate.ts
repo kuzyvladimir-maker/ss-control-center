@@ -49,6 +49,7 @@ export function factsFingerprint(s: CaseDataSnapshot): string {
     Array.isArray(v) ? v.map(strip) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).filter(([k]) => !VOLATILE.has(k)).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, strip(x)])) : v;
   const d = (s.decision || {}) as unknown as Record<string, unknown>;
   const facts = {
+    listingInquiry: s.listingInquiry ?? null,
     evidence: s.evidence ?? null,
     decision: Object.fromEntries(DECISION_FACTS.map((k) => [k, d[k] ?? null])),
     cancelRequest: s.cancelRequest ?? null,

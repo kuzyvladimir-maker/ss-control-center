@@ -76,7 +76,7 @@ export function BuyerBlock({
     .filter(Boolean);
   const meta = [
     received ? `Received ${received} ET` : null,
-    typeof b?.previousMessages === "number" ? (b.previousMessages === 0 ? "first message on this order" : `${b.previousMessages} earlier message${b.previousMessages === 1 ? "" : "s"}`) : null,
+    typeof b?.previousMessages === "number" ? (b.previousMessages === 0 ? "first message in this conversation" : `${b.previousMessages} earlier message${b.previousMessages === 1 ? "" : "s"}`) : null,
   ].filter(Boolean);
   return (
     <div>
@@ -156,6 +156,25 @@ function DateCell({ label, value, strong }: { label: string; value: string | nul
 }
 
 export function FactsRail({ summary, image }: { summary: CardSummary; image?: string | null }) {
+  const listing = summary.listingInquiry;
+  if (listing) return (
+    <div>
+      <BlockLabel>Listing in the buyer’s inquiry</BlockLabel>
+      <div className="mt-2 flex items-start gap-3">
+        {image && (
+          // eslint-disable-next-line @next/next/no-img-element -- the Amazon catalog photo
+          <img src={image} alt="" loading="lazy" className="size-16 shrink-0 rounded-lg border border-rule object-contain" />
+        )}
+        <div className="min-w-0 space-y-1 text-[13.5px] text-ink">
+          {listing.title && <p className="font-medium">{listing.title}</p>}
+          <p>{listing.asin ? `ASIN ${listing.asin}` : "Product identifier unavailable"}</p>
+          {listing.quotedShippingUsd != null && <p>Shipping shown to the buyer · {money(listing.quotedShippingUsd)}</p>}
+          {listing.offer?.prime != null && <p>Our offer · {listing.offer.prime ? "Prime eligible" : "No Prime badge"}</p>}
+          {listing.offer?.shippingUsd != null && <p>Shipping on our current offer · {money(listing.offer.shippingUsd)}</p>}
+        </div>
+      </div>
+    </div>
+  );
   const o = summary.order;
   const d = summary.delivery;
   const eastern = timelineIsEastern(d.timeline);

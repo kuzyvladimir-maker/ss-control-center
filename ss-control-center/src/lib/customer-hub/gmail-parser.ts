@@ -160,7 +160,15 @@ function extractCustomerName(
   return null;
 }
 
-function extractAsin(html: string): string | null {
+function extractAsin(html: string, plainText: string): string | null {
+  // Product inquiries can name the ASIN above the buyer's words with no product link.
+  const intro = /you have received a (?:new )?message\s*[:.]/gi;
+  const boundary = /\b(?:Begin\s+)?Message\s*:/i;
+  const [header, buyer] = plainText.replace(intro, "").split(boundary, 2);
+  if (buyer !== undefined) {
+    const asins = new Set(Array.from(header.matchAll(/\bASIN\s*:\s*([A-Z0-9]{10})\b/gi), m => m[1].toUpperCase()));
+    if (asins.size) return asins.size === 1 ? [...asins][0] : null;
+  }
   // Try all /dp/<ASIN> and /gp/product/<ASIN> patterns, pick the first that
   // looks like a valid ASIN (starts with B, length 10, alphanumeric).
   const patterns = [
@@ -168,8 +176,9 @@ function extractAsin(html: string): string | null {
     /\/gp\/product\/([A-Z0-9]{10})(?:[/?#"]|$)/g,
     /[?&]asin=([A-Z0-9]{10})(?:[&"]|$)/gi,
   ];
+  const envelopeHtml = html.replace(intro, "").split(boundary, 1)[0];
   for (const re of patterns) {
-    const matches = [...html.matchAll(re)];
+    const matches = [...envelopeHtml.matchAll(re)];
     for (const m of matches) {
       const asin = m[1].toUpperCase();
       if (/^B[A-Z0-9]{9}$/.test(asin)) return asin;
@@ -277,7 +286,7 @@ export function parseAmazonBuyerEmail(
   const amazonOrderId = extractOrderId(subject, plainText);
   const customerName = extractCustomerName(subject, from);
   const customerEmail = from.match(/<(.+?)>/)?.[1] || from;
-  const asin = extractAsin(rawHtml);
+  const asin = extractAsin(rawHtml, plainText);
   const productName = extractProductName(rawHtml);
   const customerMessage = extractCustomerMessage(rawHtml, plainText);
   const language = detectLanguage(customerMessage);

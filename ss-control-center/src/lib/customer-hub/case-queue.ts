@@ -177,13 +177,13 @@ export function caseEvidence(m: CaseMessage, src: QueueSources): CaseEvidence {
  * order), oldest first, `m` included. Amazon's 24-hour clock runs from the
  * oldest of them; a card and a reply always belong to the newest.
  */
-export async function openSiblings(m: Pick<CaseMessage, "id" | "storeIndex" | "amazonOrderId" | "receivedAt" | "createdAt">) {
+export async function openSiblings(m: Pick<CaseMessage, "id" | "storeIndex" | "amazonOrderId" | "receivedAt" | "createdAt"> & { gmailThreadId?: string | null }) {
   const self = { id: m.id, at: m.receivedAt || m.createdAt };
-  if (!m.amazonOrderId) return [self];
+  if (!m.amazonOrderId && !m.gmailThreadId) return [self];
   const rows = await prisma.buyerMessage.findMany({
     // A row read off the Seller Central screen is a cross-check of a message,
     // not a message: it neither starts Amazon's clock nor retires a card.
-    where: { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId, direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null, NOT: { source: "screenshot" } },
+    where: { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId, ...(!m.amazonOrderId ? { gmailThreadId: m.gmailThreadId, channel: "Amazon" } : {}), direction: "incoming", status: { in: ["NEW", "ANALYZED"] }, responseSentAt: null, NOT: { source: "screenshot" } },
     select: { id: true, receivedAt: true, createdAt: true },
   });
   const all = rows.map((r) => ({ id: r.id, at: r.receivedAt || r.createdAt, key: arrivalKey(r) }));

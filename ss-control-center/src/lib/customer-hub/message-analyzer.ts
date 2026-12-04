@@ -1577,7 +1577,9 @@ ${notAccepted}- First carrier scan: ${tf.firstCarrierScan || "None"}
   }
 
   if (input.caseFacts) {
-    msg += `\n\n${input.caseFacts}\nThese facts were collected from Amazon, Veeqo and the carrier for THIS order — they win over anything else.\n`;
+    msg += "\n\n" + input.caseFacts + (input.decisionPlan?.pattern === "PRE_PURCHASE_SHIPPING"
+      ? "\nThis is a listing inquiry. Only the facts above describe the offer. The buyer's personal checkout is not visible.\n"
+      : "\nThese facts were collected from Amazon, Veeqo and the carrier for THIS order — they win over anything else.\n");
   }
 
   if (ownerRules.length > 0) {

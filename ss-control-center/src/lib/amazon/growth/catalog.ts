@@ -16,10 +16,11 @@ export interface CatalogContent {
   productType: string | null;
 }
 
-export async function getCatalogContent(storeIndex: number, asin: string): Promise<CatalogContent | null> {
+export async function getCatalogContent(storeIndex: number, asin: string, signal?: AbortSignal): Promise<CatalogContent | null> {
   try {
     const res = (await spApiGet(`/catalog/2022-04-01/items/${encodeURIComponent(asin)}`, {
       storeId: `store${storeIndex}`,
+      signal,
       params: { marketplaceIds: MARKETPLACE_ID, includedData: "attributes,images,summaries,productTypes" },
     })) as {
       summaries?: Array<{ marketplaceId?: string; itemName?: string; brand?: string }>;

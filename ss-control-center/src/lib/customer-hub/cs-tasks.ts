@@ -41,6 +41,9 @@ type Task = NonNullable<Awaited<ReturnType<typeof prisma.csTask.findUnique>>>;
 const sha = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 16);
 
 export type SendMode = "auto" | "manual";
+export function assertSendTarget(mode: SendMode, orderId: string | null) {
+  if (mode === "auto" && !orderId) throw new Error("This conversation has no order ID. Approve for manual sending in Seller Central.");
+}
 const STATUS_OF: Record<SendMode, "QUEUED" | "MANUAL"> = { auto: "QUEUED", manual: "MANUAL" };
 /** The owner's approval made in the command center, as `approvedBy` records it. */
 const HUB_APPROVAL = "owner via hub:";
@@ -122,6 +125,7 @@ export async function enqueueSendTask(
   }
 ) {
   const mode: SendMode = opts.sendMode ?? "manual";
+  assertSendTarget(mode, m.amazonOrderId);
   const status = STATUS_OF[mode];
   assertActiveCsStore(m.storeIndex);
   if (opts.cardId) assertCardDecisionEvidence(m, await prisma.csCard.findUnique({ where: { id: opts.cardId } }));
@@ -160,13 +164,14 @@ export async function enqueueSendTask(
   }
   // A new reply for the order waits while an earlier send is live or its
   // result is unknown. An attempt that provably sent nothing does not block.
-  const prior=await prisma.csTask.findMany({where:{kind:"SEND",storeIndex:m.storeIndex,amazonOrderId:m.amazonOrderId,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
+  const caseScope = m.amazonOrderId ? { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId } : { buyerMessageId: m.id };
+  const prior=await prisma.csTask.findMany({where:{kind:"SEND",...caseScope,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
   const unresolved=prior.find((t)=>t.status==="CLAIMED"||t.status==="UNKNOWN"||(t.status!=="QUEUED"&&!nothingSent(t)));
   if(unresolved)throw Error(`Prior send ${unresolved.id} is ${unresolved.status==="CLAIMED"?"being sent right now":"unresolved"}; verify the thread before any new attempt`);
   // Earlier texts approved for this case (this message, or an earlier one of
   // the same order) are replaced by this one.
   await prisma.csTask.updateMany({
-    where: { kind: "SEND", status: { in: ["QUEUED", "MANUAL"] }, ...(m.amazonOrderId ? { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId } : { buyerMessageId: m.id }) },
+    where: { kind: "SEND", status: { in: ["QUEUED", "MANUAL"] }, ...caseScope },
     data: { status: "CANCELLED", error: "Replaced by a newer approved reply" },
   });
   const task = await prisma.csTask.create({
@@ -438,6 +443,7 @@ export async function issueSendPermit(taskId: string, claimToken: string, orderI
 export async function setSendMode(taskId: string, mode: SendMode, actor: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
   const t = await db.csTask.findUnique({ where: { id: taskId } });
   if (!t || t.kind !== "SEND") throw new Error("Send task not found");
+  assertSendTarget(mode, t.amazonOrderId);
   if (t.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
   if (t.status === "UNKNOWN") throw new Error("The result of the last send attempt is unknown — check the thread in Seller Central first");
   const current = sendModeOf(t);

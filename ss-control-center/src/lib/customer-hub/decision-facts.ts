@@ -115,6 +115,7 @@ export type DecisionPattern =
   | "FOOD_CHANGE_OF_MIND"
   | "BUYER_SATISFIED"
   | "OWNER_CASE_OFFER"
+  | "PRE_PURCHASE_SHIPPING"
   | "MATRIX_PATTERN";
 
 export interface DecisionPlan {
