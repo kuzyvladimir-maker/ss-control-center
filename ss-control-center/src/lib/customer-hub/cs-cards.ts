@@ -10,7 +10,7 @@ import { ACTIVE_CS_STORES, assertActiveCsStore } from "./config";
  * in CsOwnerRule and injected into every later analysis.
  */
 import { prisma } from "@/lib/prisma";
-import { assertSendTarget, enqueueSendTask, normalizeBody, setSendMode, type SendMode } from "./cs-tasks";
+import { enqueueSendTask, normalizeBody, setSendMode, type SendMode } from "./cs-tasks";
 import { autoSendState, sendTransportEnabled } from "./send-verification";
 import { wakeCustomerHubSender } from "./send-wake";
 import { learnOwnerReply, ownerRuleId } from "./owner-learning";
@@ -203,7 +203,6 @@ export async function cardAction(
 
   if (action === "approve") {
     const mode: SendMode = sendMode ?? "manual";
-    assertSendTarget(mode, m.amazonOrderId);
     if (mode === "auto" && !(await sendTransportEnabled(prisma))) throw new Error("Auto-send is switched off — turn it on, or approve and send the reply yourself");
     // Facts older than the send gate allows are checked again here, so a card
     // read in the evening can still be approved: the same facts → it stands;

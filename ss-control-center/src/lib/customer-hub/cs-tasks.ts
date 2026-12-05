@@ -12,6 +12,8 @@ import {
 } from "./send-verification";
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
+import { approvedCaseKey } from "./send-target";
+import { isCaseKey } from "./gmail-parser";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
 import { assertReplyCurrent, caseEvidence, loadQueueSources, newerBuyerMessages, ReplyOutdated } from "./case-queue";
 /**
@@ -41,8 +43,8 @@ type Task = NonNullable<Awaited<ReturnType<typeof prisma.csTask.findUnique>>>;
 const sha = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 16);
 
 export type SendMode = "auto" | "manual";
-export function assertSendTarget(mode: SendMode, orderId: string | null) {
-  if (mode === "auto" && !orderId) throw new Error("This conversation has no order ID. Approve for manual sending in Seller Central.");
+export function assertSendTarget(mode: SendMode, orderId: string | null, caseKey?: unknown) {
+  if (mode === "auto" && !orderId && !isCaseKey(caseKey)) throw new Error("The Amazon conversation could not be identified. Refresh and try again, or choose manual sending.");
 }
 const STATUS_OF: Record<SendMode, "QUEUED" | "MANUAL"> = { auto: "QUEUED", manual: "MANUAL" };
 /** The owner's approval made in the command center, as `approvedBy` records it. */
@@ -88,9 +90,12 @@ async function buyerNameOf(m: Msg): Promise<string | null> {
   }
 }
 
-function sendPayload(m: Msg, body: string, mode: SendMode, attachments: string[] = [], buyerName: string | null = m.customerName) {
+async function sendPayload(m: Msg, body: string, mode: SendMode, attachments: string[] = [], buyerName: string | null = m.customerName) {
+  const caseKey = mode === "auto" && !m.amazonOrderId ? await approvedCaseKey(m) : undefined;
+  assertSendTarget(mode, m.amazonOrderId, caseKey);
   return JSON.stringify({
     body,
+    caseKey,
     attachments,
     buyerName,
     sendMode: mode,
@@ -98,8 +103,9 @@ function sendPayload(m: Msg, body: string, mode: SendMode, attachments: string[]
     // message it reads in the live thread: a follow-up the hub has not seen
     // yet stops the send at the screen.
     answers: { messageId: m.id, receivedAt: (m.receivedAt || m.createdAt).toISOString(), text: buyerWords(m.customerMessage) },
-    instructionsRu:
-      "Открыть Seller Central ТОЛЬКО на VPS этого аккаунта → Buyer-Seller Messaging → найти заказ по номеру. Сверить номер заказа и имя покупателя; убедиться, что после последнего сообщения покупателя нашего ответа ещё нет. Вставить текст как есть, приложить файлы, Send, скриншот отправленного сообщения. Если результат неясен — НЕ отправлять повторно, только проверить переписку.",
+    instructionsRu: m.amazonOrderId
+      ? "Открыть Seller Central ТОЛЬКО на VPS этого аккаунта → Buyer-Seller Messaging → найти заказ по номеру. Сверить номер заказа и имя покупателя; убедиться, что после последнего сообщения покупателя нашего ответа ещё нет. Вставить текст как есть, приложить файлы, Send, скриншот отправленного сообщения. Если результат неясен — НЕ отправлять повторно, только проверить переписку."
+      : "В Seller Central на VPS этого аккаунта сверьте идентификатор переписки из уведомления Amazon, покупателя и его последнее сообщение. Отправьте одобренный текст один раз и проверьте переписку.",
   });
 }
 
@@ -109,6 +115,31 @@ export function buyerWords(text: string | null | undefined): string {
     .replace(/\s*View Message\s*$/i, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+type SendStore = Pick<typeof prisma, "buyerMessage" | "csTask">;
+
+export async function replaceEarlierSends(m: Msg, payloadJson: string, keepId: string | undefined, db: SendStore) {
+  const caseKey = parseResult(payloadJson).caseKey;
+  const siblings = !m.amazonOrderId && m.gmailThreadId
+    ? await db.buyerMessage.findMany({where: {storeIndex: m.storeIndex, amazonOrderId: null, gmailThreadId: m.gmailThreadId}, select: {id: true}})
+    : [];
+  const scope = m.amazonOrderId ? {amazonOrderId: m.amazonOrderId} : {
+    amazonOrderId: null,
+    OR: [{buyerMessageId: {in: [m.id, ...siblings.map(s => s.id)]}},
+      ...(isCaseKey(caseKey) ? [{payloadJson: {contains: `"caseKey":"${caseKey}"`}}] : [])],
+  };
+  const where = {kind: "SEND", storeIndex: m.storeIndex, ...scope, ...(keepId ? {id: {not: keepId}} : {})};
+  const active = await db.csTask.findMany({where: {...where, status: {in: ["CLAIMED", "UNKNOWN", "FAILED", "BLOCKED", "QUEUED", "MANUAL"]}}});
+  const unresolved = active.find(t => !["QUEUED", "MANUAL"].includes(t.status) && !nothingSent(t));
+  if (unresolved) throw Error(`Prior send ${unresolved.id} is unresolved; verify the thread before any new attempt`);
+  const received = (m.receivedAt || m.createdAt).getTime();
+  if (active.some(t => {
+    const answers = payloadOf(t).answers as {receivedAt?: string} | undefined;
+    return t.buyerMessageId !== m.id && Date.parse(answers?.receivedAt || "") >= received;
+  })) throw new ReplyOutdated("A newer buyer message already has an approved reply in this conversation");
+  await db.csTask.updateMany({where: {...where, status: {in: ["QUEUED", "MANUAL"]}},
+    data: {status: "CANCELLED", error: "Replaced by a newer approved reply"}});
 }
 
 export async function enqueueSendTask(
@@ -125,7 +156,6 @@ export async function enqueueSendTask(
   }
 ) {
   const mode: SendMode = opts.sendMode ?? "manual";
-  assertSendTarget(mode, m.amazonOrderId);
   const status = STATUS_OF[mode];
   assertActiveCsStore(m.storeIndex);
   if (opts.cardId) assertCardDecisionEvidence(m, await prisma.csCard.findUnique({ where: { id: opts.cardId } }));
@@ -142,54 +172,45 @@ export async function enqueueSendTask(
   if (newer.length) throw new Error("The buyer wrote again after this card was written — the hub is preparing a new card for the new message; decide on that one");
   if (m.responseSentAt) throw new Error(`Already sent ${m.responseSentAt.toISOString()}`);
   const idempotencyKey = `send:${m.id}:${sha(body)}`;
-  const payloadJson = sendPayload(m, body, mode, opts.attachments, await buyerNameOf(m));
-  const existing = await prisma.csTask.findUnique({ where: { idempotencyKey } });
-  if (existing) {
-    // Approving the same text again renews the approval (it expires after
-    // SEND_APPROVAL_TTL_H), binds it to the card just approved and sets who
-    // sends. Not when an executor holds it, already sent it, or left an
-    // unknown result: saying "approved" there would promise a send that
-    // cannot happen.
-    if (existing.status === "SENT_VERIFIED") throw new Error("This exact reply was already sent");
-    if (existing.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
-    const renewable = ["QUEUED", "MANUAL", "CANCELLED"].includes(existing.status) || nothingSent(existing);
-    if (!renewable) throw new Error("The result of an earlier send of this text is unknown — check the thread in Seller Central first");
-    const renewed = await prisma.csTask.updateMany({
-      where: { id: existing.id, status: existing.status, updatedAt: existing.updatedAt },
-      data: { status, payloadJson, cardId: opts.cardId ?? existing.cardId, approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, completedAt: null, resultJson: null, error: null },
+  const payloadJson = await sendPayload(m, body, mode, opts.attachments, await buyerNameOf(m));
+  return prisma.$transaction(async tx => {
+    const existing = await tx.csTask.findUnique({ where: { idempotencyKey } });
+    await replaceEarlierSends(m, payloadJson, existing?.id, tx);
+    if (existing) {
+      // Approving the same text again renews the approval (it expires after
+      // SEND_APPROVAL_TTL_H), binds it to the card just approved and sets who
+      // sends. Not when an executor holds it, already sent it, or left an
+      // unknown result: saying "approved" there would promise a send that
+      // cannot happen.
+      if (existing.status === "SENT_VERIFIED") throw new Error("This exact reply was already sent");
+      if (existing.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
+      const renewable = ["QUEUED", "MANUAL", "CANCELLED"].includes(existing.status) || nothingSent(existing);
+      if (!renewable) throw new Error("The result of an earlier send of this text is unknown — check the thread in Seller Central first");
+      const renewed = await tx.csTask.updateMany({
+        where: { id: existing.id, status: existing.status, updatedAt: existing.updatedAt },
+        data: { status, payloadJson, cardId: opts.cardId ?? existing.cardId, approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, completedAt: null, resultJson: null, error: null },
+      });
+      if (renewed.count !== 1) throw new Error(`Send task ${existing.id} changed while it was being approved; check its state and approve again`);
+      await tx.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
+      return tx.csTask.findUniqueOrThrow({ where: { id: existing.id } });
+    }
+    const task = await tx.csTask.create({
+      data: {
+        kind: "SEND",
+        status,
+        storeIndex: m.storeIndex,
+        amazonOrderId: m.amazonOrderId,
+        buyerMessageId: m.id,
+        cardId: opts.cardId ?? null,
+        payloadJson,
+        idempotencyKey,
+        approvedBy: opts.approvedBy,
+        approvedAt: new Date(),
+      },
     });
-    if (renewed.count !== 1) throw new Error(`Send task ${existing.id} changed while it was being approved; check its state and approve again`);
-    await prisma.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
-    return prisma.csTask.findUniqueOrThrow({ where: { id: existing.id } });
-  }
-  // A new reply for the order waits while an earlier send is live or its
-  // result is unknown. An attempt that provably sent nothing does not block.
-  const caseScope = m.amazonOrderId ? { storeIndex: m.storeIndex, amazonOrderId: m.amazonOrderId } : { buyerMessageId: m.id };
-  const prior=await prisma.csTask.findMany({where:{kind:"SEND",...caseScope,status:{in:["QUEUED","CLAIMED","UNKNOWN","FAILED","BLOCKED"]}}});
-  const unresolved=prior.find((t)=>t.status==="CLAIMED"||t.status==="UNKNOWN"||(t.status!=="QUEUED"&&!nothingSent(t)));
-  if(unresolved)throw Error(`Prior send ${unresolved.id} is ${unresolved.status==="CLAIMED"?"being sent right now":"unresolved"}; verify the thread before any new attempt`);
-  // Earlier texts approved for this case (this message, or an earlier one of
-  // the same order) are replaced by this one.
-  await prisma.csTask.updateMany({
-    where: { kind: "SEND", status: { in: ["QUEUED", "MANUAL"] }, ...caseScope },
-    data: { status: "CANCELLED", error: "Replaced by a newer approved reply" },
+    await tx.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
+    return task;
   });
-  const task = await prisma.csTask.create({
-    data: {
-      kind: "SEND",
-      status,
-      storeIndex: m.storeIndex,
-      amazonOrderId: m.amazonOrderId,
-      buyerMessageId: m.id,
-      cardId: opts.cardId ?? null,
-      payloadJson,
-      idempotencyKey,
-      approvedBy: opts.approvedBy,
-      approvedAt: new Date(),
-    },
-  });
-  await prisma.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
-  return task;
 }
 
 /** Unclassified preflight failures eventually need investigation. Known temporary UI failures keep the original approval. */
@@ -320,6 +341,14 @@ export async function hasQueuedAutoSendTasks(db = prisma): Promise<boolean> {
  * the reply after the approval makes the task stale.
  */
 async function assertTaskCurrent(t: Task, m: Msg, db: typeof prisma) {
+  if (t.storeIndex !== m.storeIndex || (t.amazonOrderId ?? null) !== (m.amazonOrderId ?? null)) throw new ReplyOutdated("the case’s Amazon target changed after the approval");
+  if (!t.amazonOrderId) {
+    const payload = payloadOf(t);
+    const answers = payload.answers as {messageId?: string; text?: string} | undefined;
+    if (!isCaseKey(payload.caseKey) || payload.buyerName !== m.customerName || !m.customerName ||
+        answers?.messageId !== m.id || !answers.text || answers.text !== buyerWords(m.customerMessage))
+      throw new ReplyOutdated("the approved Amazon conversation no longer matches the buyer message");
+  }
   if (normalizeBody(m.editedResponse || m.suggestedResponse || "") !== String(payloadOf(t).body)) throw new ReplyOutdated("the reply text of the case changed after the approval");
   if (!t.cardId) throw new ReplyOutdated("the send task is not bound to an approved card");
   const latest = await db.csCard.findFirst({ where: { buyerMessageId: t.buyerMessageId }, orderBy: { version: "desc" }, select: { id: true, status: true } });
@@ -387,7 +416,7 @@ function permitOfClaim(task: { claimedBy: string | null; resultJson: string | nu
  * already handed out lives SEND_PERMIT_TTL_S — that is how long a Send can
  * outlive the switch.
  */
-export async function issueSendPermit(taskId: string, claimToken: string, orderId: string, bodySha256: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
+export async function issueSendPermit(taskId: string, claimToken: string, orderId: string | null, bodySha256: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent, caseKey?: string) {
   const refuse = (why: string) => new Error(`Permit refused: ${why}`);
   const t = await db.csTask.findUnique({ where: { id: taskId } });
   if (!t || t.kind !== "SEND") throw refuse("no such send task");
@@ -396,7 +425,11 @@ export async function issueSendPermit(taskId: string, claimToken: string, orderI
   if (!isAutoSend(t)) throw refuse("the owner did not approve this reply for automatic sending");
   if (!approvalFresh(t)) throw refuse(`the approval is older than ${SEND_APPROVAL_TTL_H} h`);
   if (!t.claimedAt || Date.now() - t.claimedAt.getTime() > SEND_CLAIM_MAX_MIN * 60_000) throw refuse(`the claim is older than ${SEND_CLAIM_MAX_MIN} min`);
-  if (!t.amazonOrderId || t.amazonOrderId !== orderId) throw refuse("the order is not the approved one");
+  if (t.amazonOrderId) {
+    if (t.amazonOrderId !== orderId || caseKey !== undefined) throw refuse("the order is not the approved one");
+  } else if (orderId !== null || !isCaseKey(caseKey) || payloadOf(t).caseKey !== caseKey) {
+    throw refuse("the conversation is not the approved one");
+  }
   if (bodyHash(String(payloadOf(t).body)) !== bodySha256) throw refuse("the text is not the approved one");
   if (permitOfClaim(t)) throw refuse("a permit was already issued for this claim");
   const m = await db.buyerMessage.findUnique({ where: { id: t.buyerMessageId } });
@@ -413,7 +446,7 @@ export async function issueSendPermit(taskId: string, claimToken: string, orderI
     claim: claimMark(claimToken),
     issuedAt: issuedAt.toISOString(),
     expiresAt: new Date(issuedAt.getTime() + SEND_PERMIT_TTL_S * 1000).toISOString(),
-    orderId,
+    ...(orderId ? { orderId } : { caseKey }),
     bodySha256,
   };
   // Conditional on the row being exactly as read: one permit per claim even
@@ -443,7 +476,6 @@ export async function issueSendPermit(taskId: string, claimToken: string, orderI
 export async function setSendMode(taskId: string, mode: SendMode, actor: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
   const t = await db.csTask.findUnique({ where: { id: taskId } });
   if (!t || t.kind !== "SEND") throw new Error("Send task not found");
-  assertSendTarget(mode, t.amazonOrderId);
   if (t.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
   if (t.status === "UNKNOWN") throw new Error("The result of the last send attempt is unknown — check the thread in Seller Central first");
   const current = sendModeOf(t);
@@ -457,24 +489,28 @@ export async function setSendMode(taskId: string, mode: SendMode, actor: string,
     if (!actor.startsWith("hub:")) throw new Error("Automatic sending is approved only in the command center, in the owner's own session");
     await assertOpen(m);
   }
-  const changed = await db.csTask.updateMany({
-    where: { id: taskId, status: t.status, updatedAt: t.updatedAt },
-    data: {
-      status: STATUS_OF[mode],
-      // Same text, one newline style, and the owner's choice written into the task.
-      payloadJson: sendPayload(m, normalizeBody(String(payloadOf(t).body)), mode, (payloadOf(t).attachments as string[] | undefined) ?? [], (payloadOf(t).buyerName as string | null | undefined) || (await buyerNameOf(m))),
-      claimedBy: null,
-      claimedAt: null,
-      completedAt: null,
-      resultJson: null,
-      error: null,
-      // Sending automatically is a fresh instruction of the owner for the same text.
-      ...(mode === "auto" ? { approvedBy: `owner via ${actor}`, approvedAt: new Date() } : {}),
-    },
+  const payloadJson = await sendPayload(m, normalizeBody(String(payloadOf(t).body)), mode, (payloadOf(t).attachments as string[] | undefined) ?? [], (payloadOf(t).buyerName as string | null | undefined) || (await buyerNameOf(m)));
+  return db.$transaction(async tx => {
+    if (mode === "auto" && !t.amazonOrderId) await replaceEarlierSends(m, payloadJson, t.id, tx);
+    const changed = await tx.csTask.updateMany({
+      where: { id: taskId, status: t.status, updatedAt: t.updatedAt },
+      data: {
+        status: STATUS_OF[mode],
+        // Same text, one newline style, and the owner's choice written into the task.
+        payloadJson,
+        claimedBy: null,
+        claimedAt: null,
+        completedAt: null,
+        resultJson: null,
+        error: null,
+        // Sending automatically is a fresh instruction of the owner for the same text.
+        ...(mode === "auto" ? { approvedBy: `owner via ${actor}`, approvedAt: new Date() } : {}),
+      },
+    });
+    if (changed.count !== 1) throw new Error("The send task changed meanwhile — refresh and try again");
+    await tx.buyerMessage.updateMany({ where: { id: t.buyerMessageId, caseStage: { in: ["QUEUED_SEND", "SEND_BLOCKED"] } }, data: { caseStage: "QUEUED_SEND" } });
+    return tx.csTask.findUniqueOrThrow({ where: { id: taskId } });
   });
-  if (changed.count !== 1) throw new Error("The send task changed meanwhile — refresh and try again");
-  await db.buyerMessage.updateMany({ where: { id: t.buyerMessageId, caseStage: { in: ["QUEUED_SEND", "SEND_BLOCKED"] } }, data: { caseStage: "QUEUED_SEND" } });
-  return db.csTask.findUniqueOrThrow({ where: { id: taskId } });
 }
 
 /**

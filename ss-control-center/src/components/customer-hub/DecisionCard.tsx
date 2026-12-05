@@ -389,7 +389,7 @@ export default function DecisionCard({
   const p = card?.payload || null;
   const s = data.summary || null;
   const auto = autoSend.state ?? data.autoSend ?? null;
-  const autoOn = Boolean(auto?.enabled && data.message.amazonOrderId);
+  const autoOn = Boolean(auto?.enabled);
   const due = countdown(data.message.deadline);
   const answered = Boolean(data.message.responseSentAt) || ["SENT", "RESOLVED", "CLOSED"].includes(data.message.status);
   const approved = card?.status === "APPROVED";
@@ -830,14 +830,13 @@ export default function DecisionCard({
                         </button>
                       )}
                       <button type="button" disabled={blocked} onClick={() => void act("approve", "manual")} className={cn(autoOn ? BTN_SECOND : BTN_PRIMARY, "max-sm:w-full")}>
-                        <Check size={15} /> {busy ? "Saving…" : !orderId ? "Approve for manual sending" : autoOn ? "Approve, I’ll send it myself" : edited ? "Approve my text" : "Approve reply"}
+                        <Check size={15} /> {busy ? "Saving…" : autoOn ? "Approve, I’ll send it myself" : !orderId ? "Approve for manual sending" : edited ? "Approve my text" : "Approve reply"}
                       </button>
                       <button ref={changeButton} type="button" disabled={busy} onClick={() => { setMode("rework"); if (!comment && p?.missingRu && p.revision) setComment(p.revision.comment); }} className={cn(BTN_SECOND, "max-sm:flex-1")}>
                         Request changes
                       </button>
                     </div>
-                    {orderId ? <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
-                      : <span className="text-[12.5px] text-ink-2">Send in the buyer’s Seller Central conversation. The automatic sender needs an order ID.</span>}
+                    <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
                   </div>
                 </div>
               ) : (

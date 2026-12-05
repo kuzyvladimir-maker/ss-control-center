@@ -17,13 +17,13 @@ import {
   readThread,
   loadEmailToStoreMap,
 } from "@/lib/gmail-api";
-import { parseAmazonBuyerEmail } from "@/lib/customer-hub/gmail-parser";
+import { parseAmazonBuyerEmail, parseOrderlessReceipt } from "@/lib/customer-hub/gmail-parser";
 import { enrichMessage } from "@/lib/customer-hub/message-enricher";
 import { translateText } from "@/lib/customer-hub/translator";
 import { seedKnowledgeBase } from "@/lib/customer-hub/knowledge-base";
 import { answeredAfter } from "@/lib/customer-hub/thread-state";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
-import { closeAnsweredByReply } from "@/lib/customer-hub/answered";
+import { closeAnsweredByReply, closeOrderlessReceipt } from "@/lib/customer-hub/answered";
 import { inboxStillNeedsReply } from "@/lib/customer-hub/inbox-watch";
 import { syncCancelNotices } from "@/lib/customer-hub/cancel-requests";
 
@@ -355,7 +355,11 @@ export async function syncBuyerMessagesFromGmail(
               const orderMatch =
                 subject.match(/(\d{3}-\d{7}-\d{7})/) ||
                 snippet.match(/(\d{3}-\d{7}-\d{7})/);
-              if (!orderMatch) continue;
+              if (!orderMatch) {
+                const receipt = parseOrderlessReceipt(fullCm, account.email.toLowerCase());
+                if (receipt && await closeOrderlessReceipt(account.storeIndex, account.email, receipt)) confirmationsSynced++;
+                continue;
+              }
               const orderId = orderMatch[1];
 
               // Parse confirmation email date for responseSentAt

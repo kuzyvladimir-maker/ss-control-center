@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isCaseKey } from "./gmail-parser";
 
 /**
  * Auto-send switch (owner, 2026-11-29). ON only while Setting
@@ -130,7 +131,8 @@ export interface IssuedPermit {
   claim: string;
   issuedAt: string;
   expiresAt: string;
-  orderId: string;
+  orderId?: string;
+  caseKey?: string;
   bodySha256: string;
 }
 
@@ -144,6 +146,7 @@ export interface SentVerification {
   method?: string;
   storeIndex?: number;
   orderId?: string;
+  caseKey?: string;
   bodySha256?: string;
   observedAt?: string;
   sentAt?: string;
@@ -179,7 +182,7 @@ export function verifySentEvidence(
   now = new Date(),
 ) {
   const p = result?.sentVerification as SentVerification | undefined;
-  const body = JSON.parse(task.payloadJson).body as string;
+  const {body, caseKey} = JSON.parse(task.payloadJson) as {body: string; caseKey?: string};
   const observedAt = Date.parse(p?.observedAt || "");
   const sentAt = Date.parse(p?.sentAt || "");
   const permit = readPermit(task.resultJson);
@@ -194,15 +197,15 @@ export function verifySentEvidence(
     p!.followsBuyerMessage === true &&
     p!.sellerMessageVisible === true &&
     p!.storeIndex === task.storeIndex &&
-    Boolean(task.amazonOrderId) &&
-    p!.orderId === task.amazonOrderId &&
+    (task.amazonOrderId
+      ? p!.orderId === task.amazonOrderId && permit?.orderId === task.amazonOrderId
+      : isCaseKey(caseKey) && p!.caseKey === caseKey && permit?.caseKey === caseKey && p!.orderId == null && permit?.orderId == null) &&
     Boolean(p!.evidenceRef?.trim()) &&
     p!.bodySha256 === bodyHash(body) &&
     // The permit: issued by the hub, for this claim, for this order and text.
     Boolean(permit && token) &&
     permit!.claim === claimMark(token) &&
     p!.permit === permit!.id &&
-    permit!.orderId === task.amazonOrderId &&
     permit!.bodySha256 === bodyHash(body) &&
     // The Send click: after the claim, inside the permit's life, before the observation.
     Number.isFinite(sentAt) &&

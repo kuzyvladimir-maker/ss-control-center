@@ -3,6 +3,61 @@
  */
 
 import type { EmailToStoreMap } from "@/lib/gmail-api";
+import type { gmail_v1 } from "googleapis";
+
+export const isCaseKey = (value: unknown): value is string =>
+  typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+
+function signedAmazonMail(headers: gmail_v1.Schema$MessagePartHeader[], mailbox: string) {
+  const auth = getHeader(headers, "Authentication-Results");
+  return getHeader(headers, "Delivered-To").trim().toLowerCase() === mailbox &&
+    /^mx\.google\.com\s*;/i.test(auth) &&
+    /\bdmarc=pass\b[^;]*\bheader\.from=(?:marketplace\.)?amazon\.com(?:[;\s]|$)/i.test(auth);
+}
+
+/** Only the signed Amazon notification's own View Message button, outside the buyer's text. */
+export function originalCaseKey(payload: gmail_v1.Schema$MessagePart | undefined, mailbox: string): string | null {
+  if (!payload) return null;
+  const headers = payload.headers || [];
+  const from = getHeader(headers, "From").trim();
+  if (!/(?:^|<)[^<>\s@]+@marketplace\.amazon\.com>?$/i.test(from) ||
+      !signedAmazonMail(headers, mailbox)) return null;
+  const html = extractBody(payload);
+  const buttons = [...html.matchAll(/<a\b([^>]{1,10000})>\s*View Message\s*<\/a>/gi)];
+  if (buttons.length !== 1) return null;
+  const button = buttons[0];
+  const before = html.slice(0, button.index);
+  // The template ends the buyer's preformatted message and opens its own action table.
+  if (!/<\/pre>\s*<\/th>\s*<\/tr>\s*(?:<\/tbody>\s*)?<\/table>\s*<table\b[^>]*>\s*(?:<tbody>\s*)?<tr\b[^>]*>\s*<td\b[^>]*>\s*$/i.test(before)) return null;
+  const href = button[1].match(/(?:^|\s)href=["']([^"']+)["']/i)?.[1];
+  if (!href) return null;
+  try {
+    const outer = new URL(href.replace(/&amp;/gi, "&"));
+    if (outer.origin !== "https://sellercentral.amazon.com" || outer.username || outer.password ||
+        !/^\/nms\/(?:sellermobile\/)?redirect\/[^/]+$/.test(outer.pathname)) return null;
+    const values = outer.searchParams.getAll("u");
+    if (values.length !== 1 || !/^[A-Za-z0-9_+/-]{1,2048}={0,2}$/.test(values[0])) return null;
+    const dest = new URL(Buffer.from(values[0], "base64url").toString("utf8"));
+    const keys = dest.searchParams.getAll("cc");
+    return dest.origin === "https://sellercentral.amazon.com" && !dest.username && !dest.password &&
+      ["/messaging/inbox", "/messaging/inbox-v3"].includes(dest.pathname) && keys.length === 1 &&
+      isCaseKey(keys[0].toLowerCase()) ? keys[0].toLowerCase() : null;
+  } catch { return null; }
+}
+
+export function parseOrderlessReceipt(raw: gmail_v1.Schema$Message, mailbox: string) {
+  const headers = raw.payload?.headers || [];
+  const buyer = /^Your e-mail to (.+)$/i.exec(getHeader(headers, "Subject").trim())?.[1]?.trim();
+  const sentAt = new Date(getHeader(headers, "Date"));
+  if (!raw.payload || !raw.id || !buyer || !Number.isFinite(sentAt.getTime()) ||
+      !signedAmazonMail(headers, mailbox) ||
+      !/(?:^|<)donotreply@amazon\.com>?$/i.test(getHeader(headers, "From").trim())) return null;
+  const text = stripHtml(extractBody(raw.payload));
+  const parts = [...text.matchAll(/-{3,}\s*Begin message\s*-{3,}([\s\S]*?)-{3,}\s*End message\s*-{3,}/gi)];
+  if (parts.length !== 1 || !parts[0][1].trim() ||
+      /\b\d{3}-\d{7}-\d{7}\b/.test(text.slice(0, parts[0].index))) return null;
+  return {buyer, body: parts[0][1], sentAt, gmailThreadId: raw.threadId || null, receiptId: raw.id};
+}
 
 export interface ParsedBuyerEmail {
   gmailMessageId: string;

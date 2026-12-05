@@ -182,12 +182,13 @@ const sendPermit: JackieTool = {
       task_id: { type: "string" },
       claim_token: { type: "string", description: "claimToken returned by cs_task_claim for this claim." },
       order_id: { type: "string", description: "The order number read from the open thread." },
+      case_key: { type: "string", description: "For a conversation without an order only, its cc UUID read in Seller Central." },
       body_sha256: { type: "string", description: "SHA-256 of the text read back from the reply field." },
     },
-    required: ["task_id", "claim_token", "order_id", "body_sha256"],
+    required: ["task_id", "claim_token", "body_sha256"],
     additionalProperties: false,
   },
-  handler: async (args) => issueSendPermit(requireString(args, "task_id"), requireString(args, "claim_token"), requireString(args, "order_id"), requireString(args, "body_sha256")),
+  handler: async (args) => issueSendPermit(requireString(args, "task_id"), requireString(args, "claim_token"), optionalString(args, "order_id") ?? null, requireString(args, "body_sha256"), undefined, undefined, optionalString(args, "case_key")),
 };
 
 const taskComplete: JackieTool = {

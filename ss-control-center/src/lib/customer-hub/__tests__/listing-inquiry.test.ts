@@ -75,7 +75,7 @@ test("a presale reply can be reviewed with verified mail and history; a missing 
   assert.ok(card.details.facts.some(x => x.value === "$21.00" && x.sources.includes("Сообщение покупателя")));
 });
 
-test("the draft distinguishes the buyer's quote from the seller's verified terms and remains a manual approval", () => {
+test("the draft distinguishes the buyer's quote from the seller's verified terms and requires an identified automatic target", () => {
   const unknown = inquiryDraft(listing);
   assert.match(unknown.en, /\$21\.00 delivery fee you see/);
   assert.doesNotMatch(unknown.en, /our offer for this item without the Prime badge|lists shipping for our offer at|order (ID|number)|refund/i);
@@ -83,5 +83,6 @@ test("the draft distinguishes the buyer's quote from the seller's verified terms
   assert.match(known.en, /currently lists shipping for our offer at \$18\.00/);
   for (const draft of [known, unknown]) { assert.match(draft.ru, /Prime/); assert.doesNotThrow(() => assertSendPolicy(draft.en, null)); }
   assert.throws(() => assertSendTarget("auto", null), /manual/);
+  assert.doesNotThrow(() => assertSendTarget("auto", null, "11111111-1111-1111-1111-111111111111"));
   assert.doesNotThrow(() => assertSendTarget("manual", null));
 });

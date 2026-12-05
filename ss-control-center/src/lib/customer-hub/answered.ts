@@ -9,6 +9,42 @@
  */
 import { prisma } from "@/lib/prisma";
 import { replyAnswers } from "./inbox-rules";
+import { isCaseKey, type parseOrderlessReceipt } from "./gmail-parser";
+import { createHash } from "node:crypto";
+
+type OrderlessReceipt = NonNullable<ReturnType<typeof parseOrderlessReceipt>>;
+
+export function matchesOrderlessReceipt(
+  receipt: OrderlessReceipt,
+  task: {payloadJson: string; resultJson: string | null; approvedAt: Date | null},
+  message: {gmailThreadId: string | null; customerName: string | null; receivedAt: Date | null; createdAt: Date},
+) {
+  if (!task.approvedAt || task.approvedAt > receipt.sentAt || (message.receivedAt || message.createdAt) >= receipt.sentAt ||
+      message.customerName !== receipt.buyer) return false;
+  try {
+    const payload = JSON.parse(task.payloadJson);
+    const normal = (value: string) => value.replace(/\s+/g, " ").trim();
+    if (typeof payload.body !== "string" || !normal(payload.body) || normal(payload.body) !== normal(receipt.body)) return false;
+    if (message.gmailThreadId && message.gmailThreadId === receipt.gmailThreadId) return true;
+    // Amazon can put the receipt in a new mail thread. Bind it to the single
+    // permitted click on this specific Seller Central conversation and exact text.
+    const report = JSON.parse(task.resultJson || "{}");
+    const permit = report.permitIssued;
+    return isCaseKey(payload.caseKey) && permit?.caseKey === payload.caseKey &&
+      permit.bodySha256 === createHash("sha256").update(payload.body).digest("hex") &&
+      agentClickedThis(task.resultJson, receipt.sentAt);
+  } catch { return false; }
+}
+
+export async function closeOrderlessReceipt(storeIndex: number, mailbox: string, receipt: OrderlessReceipt) {
+  const messages = await prisma.buyerMessage.findMany({where: {storeIndex, storeEmail: mailbox, amazonOrderId: null,
+    customerName: receipt.buyer, direction: "incoming", status: {in: OPEN_STATUS}, responseSentAt: null}});
+  if (!messages.length) return false;
+  const tasks = await prisma.csTask.findMany({where: {kind: "SEND", storeIndex, amazonOrderId: null,
+    buyerMessageId: {in: messages.map(m => m.id)}, approvedAt: {lte: receipt.sentAt}, status: {in: ["CLAIMED", "MANUAL", "QUEUED", "UNKNOWN", "FAILED", "BLOCKED"]}}});
+  const matches = messages.filter(m => tasks.some(t => t.buyerMessageId === m.id && matchesOrderlessReceipt(receipt, t, m)));
+  return matches.length === 1 && closeMessageAnswered(matches[0].id, receipt.sentAt, "SELLER_CENTRAL");
+}
 
 const OPEN_STATUS = ["NEW", "ANALYZED"];
 const LIVE_CARD = ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED", "SEND_FAILED"];

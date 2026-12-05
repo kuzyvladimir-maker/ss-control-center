@@ -37,7 +37,7 @@ type Row = Record<string, unknown>;
 /** An in-memory stand-in for the tables these rules touch. Every write moves `updatedAt`, as Prisma does. */
 function fakeDb(task: Row | null, settings: Record<string, string> = {}, opts: { message?: Row; card?: Row | null; beforeTaskWrite?: () => void } = {}) {
   const row = task;
-  const message: Row = { id: "m1", storeIndex: 1, customerName: "Jason", customerMessage: "Where is my order? View Message", receivedAt: new Date("2026-11-25T17:21:49Z"), createdAt: new Date("2026-11-25T17:30:53Z"), editedResponse: null, suggestedResponse: BODY, ...opts.message };
+  const message: Row = { id: "m1", storeIndex: 1, amazonOrderId: ORDER, customerName: "Jason", customerMessage: "Where is my order? View Message", receivedAt: new Date("2026-11-25T17:21:49Z"), createdAt: new Date("2026-11-25T17:30:53Z"), editedResponse: null, suggestedResponse: BODY, ...opts.message };
   const card = opts.card === undefined ? { id: "c1", status: "APPROVED" } : opts.card;
   const same = (have: unknown, want: unknown) => (have instanceof Date || want instanceof Date ? (have as Date | null)?.getTime?.() === (want as Date | null)?.getTime?.() : have === want);
   const matches = (where: Row) =>
