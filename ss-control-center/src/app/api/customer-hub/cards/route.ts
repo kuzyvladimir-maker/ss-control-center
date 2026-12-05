@@ -14,6 +14,7 @@ import { approvalExpired, nothingSent, sendModeOf } from "@/lib/customer-hub/cs-
 import { caseEvidence, loadQueueSources, newerBuyerMessages, openSiblings } from "@/lib/customer-hub/case-queue";
 import { buildCardSummary } from "@/lib/customer-hub/card-summary";
 import { productPhoto } from "@/lib/customer-hub/product-photo";
+import { approvalHistory, type ApprovalEvent } from "@/lib/customer-hub/approval-history";
 
 /** What the sender reported about the Send click itself. */
 function sendReport(resultJson: string | null) {
@@ -41,7 +42,7 @@ export async function GET(request: NextRequest) {
   if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
   // The relay email often hides the buyer's name; the mail history has it.
   const buyerName = message.customerName || caseEvidence(message, await loadQueueSources()).buyer;
-  const [cards, task, autoSend, siblings, newer, productImage] = await Promise.all([
+  const [cards, task, autoSend, siblings, newer, productImage, approvals] = await Promise.all([
     prisma.csCard.findMany({ where: { buyerMessageId: messageId }, orderBy: { version: "desc" }, take: 5 }),
     prisma.csTask.findFirst({ where: { buyerMessageId: messageId, kind: "SEND" }, orderBy: { createdAt: "desc" } }),
     autoSendState(prisma),
@@ -49,7 +50,18 @@ export async function GET(request: NextRequest) {
     newerBuyerMessages(message),
     // The listing's main photo, so the owner sees at a glance what was bought.
     productPhoto(message.asin, message.storeIndex).catch(() => null),
+    approvalHistory(messageId).catch(() => null),
   ]);
+  // Older approvals are backed by the SEND task. A bare card status could still
+  // be reverted while enqueueing, so it is insufficient to reconstruct an approval.
+  const approvedCard = task?.approvedAt && cards.find(c => c.id === task.cardId);
+  if (approvals && approvedCard && task?.approvedAt && !approvals.some(a => a.cardId === approvedCard.id && a.action === "approve" && a.outcome === "accepted")) {
+    // Changing sending mode renews task.approvedAt. The card keeps the time
+    // of the original decision, whose original mode may no longer be known.
+    const legacy: ApprovalEvent = { cardId: approvedCard.id, version: approvedCard.version, at: (approvedCard.decidedAt ?? task.approvedAt).toISOString(), action: "approve", mode: null, outcome: "accepted" };
+    approvals.push(legacy);
+    approvals.sort((a, b) => b.at.localeCompare(a.at));
+  }
   // The buyer wrote again after this message: its card and reply are out of date.
   const newerMessage = newer.length ? { id: newer[newer.length - 1].id, receivedAt: newer[newer.length - 1].at.toISOString(), count: newer.length } : null;
   const latest = cards[0] ?? null;
@@ -82,6 +94,7 @@ export async function GET(request: NextRequest) {
       // Only the signed-in owner (admin) decides; token clients never do.
       canDecide: user.role === "admin" && !request.headers.get("authorization"),
       actionable,
+      approvals,
       versions: cards.map((c) => ({ id: c.id, version: c.version, status: c.status, createdAt: c.createdAt })),
       // Who sends the approved reply and where that stands. `nothingSent` =
       // the last automatic attempt provably typed or sent nothing.

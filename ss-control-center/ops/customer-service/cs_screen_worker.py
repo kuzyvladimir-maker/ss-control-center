@@ -29,7 +29,7 @@ URL = 'https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
 QUEUE = ROOT / 'memory/vps_queue/tasks'
 RDP_UNIT = 'ss-hands-rdp.service'
 ACCOUNT_BOX = (190,120,380,160)
-FOCUS_ACCOUNT_BOX = (150,110,520,170)  # wide enough for 80% and 100% page zoom
+FOCUS_ACCOUNT_BOX = (100,110,520,170)  # covers left-shifted Seller Central nav and 75%-100% page zoom
 PAGE_ZOOM_STEPS_DOWN = 3  # Chrome zoom steps below the default: 100% -> 90% -> 80% -> 75%
 URL_BAR_BOX = (150,48,830,78)
 TAB_OPENED = False  # this process opened a Seller Central tab through the Run dialog
@@ -109,15 +109,19 @@ def frame_profile(path):
 
 def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3, *, normalize_zoom=True):
     """Bring the Default (Amazon) Chrome window to the front on `url`; never types credentials."""
-    hands_fn=hands_fn or hands; last='no attempt'; frame='unknown'
+    hands_fn=hands_fn or hands; last='no attempt'; frame='unknown'; opened=False
     for i in range(attempts):
-        if frame!='default':
+        if frame!='default' or not opened:
             hands_fn('key','super+r');time.sleep(2)
             probe=folder/f'focus-run-{i}.png';hands_fn('shot',probe)
+            run_text=ocr(probe,RUN_DIALOG_BOX)
+            if not run_text.strip():
+                time.sleep(2);hands_fn('shot',probe);run_text=ocr(probe,RUN_DIALOG_BOX)
             # Type only into a proven Run dialog; otherwise text could land in a page field.
-            if re.search(r'name of a program',ocr(probe,RUN_DIALOG_BOX),re.I):
+            if re.search(r'name of a program',run_text,re.I):
+                hands_fn('key','ctrl+a','BackSpace')
                 hands_fn('type','chrome --profile-directory=Default '+url);hands_fn('key','Return');time.sleep(12)
-                globals()['TAB_OPENED']=True
+                opened=True;globals()['TAB_OPENED']=True
             else:
                 hands_fn('key','alt+Tab');time.sleep(2)
         else:
@@ -134,7 +138,11 @@ def focus_default_profile(folder, url=URL, hands_fn=None, attempts=3, *, normali
             time.sleep(1)
         shot=folder/f'focus-{i}.png';hands_fn('shot',shot)
         frame=frame_profile(shot);account=ocr(shot,FOCUS_ACCOUNT_BOX)
-        if frame=='default' and 'Salutem Solutions' in account and 'United States' in account: return shot
+        if frame=='default' and 'Salutem Solutions' in account and 'United States' in account:
+            bar=ocr(shot,URL_BAR_BOX,7).replace(' ','') if not opened and 'messaging/inbox' in url else ''
+            if opened or ('messaging/inbox' in url and 'messaging/inbox' in bar): return shot
+            last=f'frame={frame}, url={bar.strip()[:60]!r}'
+            continue
         last=f'frame={frame}, account={account.strip()[:60]!r}'
         if frame=='default' and re.search(r'\bSign[ -]?in\b',ocr(shot,(500,140,870,320)),re.I):
             raise ValueError('Default profile shows Amazon sign-in; owner must sign in, credentials are never typed')

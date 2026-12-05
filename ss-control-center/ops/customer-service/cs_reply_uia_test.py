@@ -448,6 +448,31 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(result['result']['phase'], 'verify')
         self.assertTrue(result['result']['sendClickedAt'])
 
+    def test_empty_thread_after_click_releases_screen_for_next_buyer_and_requires_receipt(self):
+        self.desktop.sent = SELLER
+        original_read = self.desktop.read
+        refused = []
+
+        def read(mode):
+            if self.desktop.answered and not self.desktop.reloaded:
+                if mode in ('reply', 'composer'):
+                    refused.append(mode)
+                    raise ValueError('UIA refused: message_layout')
+                if mode == 'reply-inbox':
+                    snap = original_read(mode)
+                    snap.update(rows=[], counters=dict(responseNeeded=0))
+                    return snap
+            return original_read(mode)
+
+        self.desktop.read = read
+        result = self.execute()
+        self.assertEqual(refused, ['reply'])
+        self.assertTrue(self.desktop.reloaded)
+        self.assertEqual(self.desktop.events.count('Send'), 1)
+        self.assertEqual(result['outcome'], 'UNKNOWN')
+        self.assertTrue(result['result']['leftResponseNeeded'])
+        self.assertNotIn('sentVerification', result['result'])
+
     def test_reload_must_change_document(self):
         self.desktop.sent = SELLER
         self.desktop.keep_document = True
@@ -526,6 +551,20 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(result['result']['fit']['send'][-1]['method'], 'zoom out')
         self.assertTrue(result['result']['fit']['send'][-1]['after']['centerHitsRow'])
         self.assertEqual(self.desktop.events.count('Send'), 1)
+
+    def test_partly_visible_field_requires_a_proven_point_inside_its_own_rectangle(self):
+        field = element('Reply', 'Edit')
+        field['rect'] = dict(RECT, centerHitsRow=False)
+        field['hitPoint'] = {'x': 106, 'y': 134}
+        reader.control(field, ('Edit',))
+        self.assertEqual(sender.point(field), ('106', '134'))
+        for x, y, off in ((99, 134, False), (106, 140, False), (106, 134, True), (106, True, False)):
+            field['rect']['offscreen'] = off
+            field['hitPoint'] = {'x': x, 'y': y}
+            with self.assertRaises(ValueError):
+                reader.control(field, ('Edit',))
+            with self.assertRaises(sender.Refused):
+                sender.point(field)
 
     def test_send_still_covered_or_text_changed_after_zoom_never_gets_a_permit(self):
         for changed, reason in [(False, 'send_center_not_hit_tested'), (True, 'pre_send_hash_mismatch')]:
@@ -737,12 +776,13 @@ class ComposerEnvelopeTest(unittest.TestCase):
 
     def test_opening_saved_route_uses_only_navigation_and_hit_tested_ok(self):
         desktop = sender.Desktop(Path('/tmp'))
+        inbox = {'tabKey': '0,1', 'foreground': True}
         with patch.object(desktop, 'hands') as hands, patch.object(desktop, 'click') as click, \
              patch.object(desktop, 'read', side_effect=[
-                 dict(ready=True, open=element('OK')), {'tabKey': '0,1'}, 'inbox'
+                 dict(ready=True, open=element('OK')), {'tabKey': '0,1'}, inbox
              ]), patch.object(sender.worker, 'own_tab_in_front', return_value=True), \
              patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
-            self.assertEqual(desktop.open(no_typing=True), 'inbox')
+            self.assertEqual(desktop.open(no_typing=True), inbox)
         click.assert_called_once_with(element('OK'))
         self.assertEqual([call.args[0] for call in hands.call_args_list], ['key', 'shot'])
 
@@ -923,3 +963,172 @@ class OrderIdentityTaskTest(unittest.TestCase):
                                   Mock(), Mock(return_value='live')).run()
         self.assertEqual(result['error'], 'thread_identity_mismatch')
         self.assertNotIn('Write Message', desktop.events)
+
+
+class RunInboxOpenTest(unittest.TestCase):
+    def run_edit_control(self, **rect_overrides):
+        return dict(type='Edit', name='Open:', enabled=True, focused=True,
+                    rect=dict(RECT, **rect_overrides), hitTrace=[], patterns=[], **{'class': 'Edit'})
+
+    def ok_control(self, **rect_overrides):
+        return dict(type='Button', name='OK', enabled=True, focused=False,
+                    rect=dict(RECT, **rect_overrides), hitTrace=[], patterns=[], **{'class': 'Button'})
+
+    def inbox_snap(self, foreground=True):
+        return dict(tabKey='0,1', documentKey='0,4', foreground=foreground,
+                    counters=dict(attention=1, responseNeeded=1, reportedUnresolved=0, resolved=5, resolvedToday=0),
+                    rows=[dict(buyer='Fixture buyer', active=False, date='Dec 5, 2026', preview='fixture',
+                               overSla=False, unread=False, rect=RECT)],
+                    pagination=dict(page=1, hasPrevious=False, hasNext=False))
+
+    def test_wrong_saved_command_types_fixed_command_rereads_full_value_then_clicks_ok(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        edit = self.run_edit_control()
+        ok = self.ok_control()
+        inbox = self.inbox_snap(foreground=True)
+        events = []
+
+        def record_hands(*args):
+            events.append(('hands',) + args)
+
+        def record_click(control, **kwargs):
+            sender.point(control)
+            events.append(('click', control['name']))
+
+        with patch.object(desktop, 'hands', side_effect=record_hands), patch.object(desktop, 'guard'), \
+             patch.object(desktop, 'raw_hands', side_effect=record_hands), \
+             patch.object(desktop, 'click', side_effect=record_click), \
+             patch.object(desktop, 'read', side_effect=[
+                 dict(ready=False, open=None, edit=edit),
+                 dict(ready=False, open=None, edit=edit),
+                 dict(ready=False, open=None, edit=edit),
+                 dict(ready=True, open=ok, edit=None),
+                 dict(tabKey='0,1', foreground=True),
+                 inbox,
+             ]) as read, \
+             patch.object(sender.worker, 'own_tab_in_front', side_effect=[False, True]), \
+             patch.object(sender.worker, 'TAB_OPENED', False), \
+             patch.object(sender.time, 'sleep'):
+            self.assertEqual(desktop.open(no_typing=False), inbox)
+            self.assertTrue(sender.worker.TAB_OPENED)
+        self.assertEqual(desktop.tab, '0,1')
+        self.assertEqual([c.args[0] for c in read.call_args_list],
+                         ['run-inbox'] * 4 + ['tab', 'reply-inbox'])
+        self.assertEqual(events, [
+            ('hands', 'key', 'super+r'),
+            ('hands', 'key', 'ctrl+a'),
+            ('hands', 'type', sender.RUN_INBOX_COMMAND),
+            ('click', 'OK'),
+            ('hands', 'shot', Path('/tmp/focus-run.png')),
+            ('hands', 'shot', Path('/tmp/focus-run.png')),
+        ])
+
+    def test_full_reread_mismatch_before_ok_dismisses_run_and_never_executes_stale_command(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        edit = self.run_edit_control()
+        clicks = []
+        with patch.object(desktop, 'hands') as hands, patch.object(desktop, 'guard'), \
+             patch.object(desktop, 'raw_hands') as raw, \
+             patch.object(desktop, 'click', side_effect=lambda c, **k: clicks.append(c['name'])), \
+             patch.object(desktop, 'read', side_effect=[
+                 dict(ready=False, open=None, edit=edit),
+                 dict(ready=False, open=None, edit=edit),
+             ] * 2), \
+             patch.object(sender.worker, 'TAB_OPENED', False), \
+             patch.object(sender.time, 'sleep'):
+            with self.assertRaisesRegex(sender.Refused, 'run_inbox_command_mismatch'):
+                desktop.open(no_typing=False)
+            self.assertFalse(sender.worker.TAB_OPENED)
+        self.assertEqual(clicks, [])
+        self.assertEqual([c.args for c in hands.call_args_list], [('key', 'super+r'), ('key', 'Escape')])
+        self.assertEqual([c.args for c in raw.call_args_list], [('key', 'ctrl+a'), ('type', sender.RUN_INBOX_COMMAND)])
+
+    def test_run_focus_lost_after_select_prevents_typing(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        edit = self.run_edit_control()
+        ready = dict(ready=False, open=None, edit=edit)
+        lost = dict(ready=False, open=None, edit=dict(edit, focused=False))
+        with patch.object(desktop, 'hands'), patch.object(desktop, 'guard'), \
+             patch.object(desktop, 'raw_hands') as raw, patch.object(desktop, 'click') as click, \
+             patch.object(desktop, 'read', side_effect=[ready, ready, lost]), patch.object(sender.time, 'sleep'):
+            with self.assertRaisesRegex(sender.Refused, 'run_edit_focus_unproven'):
+                desktop.open()
+        raw.assert_called_once_with('key', 'ctrl+a')
+        click.assert_not_called()
+
+    def test_explore_no_typing_refuses_wrong_saved_command_without_typing_or_clicking(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        edit = self.run_edit_control()
+        with patch.object(desktop, 'hands') as hands, patch.object(desktop, 'click') as click, \
+             patch.object(desktop, 'read', return_value=dict(ready=False, open=None, edit=edit)), \
+             patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
+            with self.assertRaisesRegex(sender.Refused, 'saved_inbox_route_unavailable'):
+                desktop.open(no_typing=True)
+            self.assertFalse(sender.worker.TAB_OPENED)
+        click.assert_not_called()
+        self.assertEqual([c.args for c in hands.call_args_list], [('key', 'super+r'), ('key', 'Escape')])
+
+    def test_ambiguous_or_non_run_surface_sends_no_blind_keys_or_clicks(self):
+        for refusal, expected_reads in [
+            ('UIA refused: run_window', 2),
+            ('UIA refused: run_focus', 2),
+            ('UIA refused: run_edit', 1),
+            ('UIA refused: run_button', 1),
+        ]:
+            with self.subTest(refusal=refusal):
+                desktop = sender.Desktop(Path('/tmp'))
+                with patch.object(desktop, 'hands') as hands, patch.object(desktop, 'click') as click, \
+                     patch.object(desktop, 'read', side_effect=ValueError(refusal)) as read, \
+                     patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
+                    with self.assertRaisesRegex(ValueError, refusal):
+                        desktop.open(no_typing=False)
+                    self.assertFalse(sender.worker.TAB_OPENED)
+                self.assertEqual(read.call_count, expected_reads)
+                click.assert_not_called()
+                self.assertEqual([c.args for c in hands.call_args_list], [('key', 'super+r')])
+
+    def test_unclickable_edit_aborts_before_any_typing(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        covered_edit = self.run_edit_control(centerHitsRow=False)
+        with patch.object(desktop, 'hands') as hands, patch.object(desktop, 'raw_hands') as raw_hands, \
+             patch.object(desktop, 'guard'), \
+             patch.object(desktop, 'read', return_value=dict(ready=False, open=None, edit=covered_edit)), \
+             patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
+            with self.assertRaisesRegex(sender.Refused, 'control_center_not_hit_tested'):
+                desktop.open(no_typing=False)
+            self.assertFalse(sender.worker.TAB_OPENED)
+        raw_hands.assert_not_called()
+        self.assertEqual([c.args for c in hands.call_args_list], [('key', 'super+r')])
+
+    def test_created_tab_retries_initial_hydration_and_verifies_uia_account_and_foreground(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        ok = self.ok_control()
+        inactive_inbox = self.inbox_snap(foreground=False)
+        active_inbox = self.inbox_snap(foreground=True)
+        with patch.object(desktop, 'hands'), patch.object(desktop, 'click'), \
+             patch.object(desktop, 'read', side_effect=[
+                 dict(ready=True, open=ok, edit=None),
+                 dict(tabKey='0,1', foreground=True),
+                 ValueError('UIA refused: counters'),
+                 inactive_inbox,
+                 active_inbox,
+             ]), \
+             patch.object(sender.worker, 'own_tab_in_front', return_value=True), \
+             patch.object(sender.worker, 'tab_strip_gap_empty', return_value=True), \
+             patch.object(sender.worker, 'ocr', return_value='sellercentral.amazon.com/messaging/inbox'), \
+             patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
+            self.assertEqual(desktop.open(no_typing=False), active_inbox)
+        # Wrong Seller Central account or filter in UIA refuses immediately without retries.
+        for fatal in ('UIA refused: account_identity', 'UIA refused: unexpected_filter'):
+            desktop = sender.Desktop(Path('/tmp'))
+            with patch.object(desktop, 'hands'), patch.object(desktop, 'click'), \
+                 patch.object(desktop, 'read', side_effect=[
+                     dict(ready=True, open=ok, edit=None),
+                     dict(tabKey='0,1', foreground=True),
+                     ValueError(fatal),
+                 ]) as read, \
+                 patch.object(sender.worker, 'own_tab_in_front', return_value=True), \
+                 patch.object(sender.worker, 'TAB_OPENED', False), patch.object(sender.time, 'sleep'):
+                with self.assertRaisesRegex(ValueError, fatal):
+                    desktop.open(no_typing=False)
+                self.assertEqual(read.call_count, 3)

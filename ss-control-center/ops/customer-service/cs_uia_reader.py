@@ -26,7 +26,7 @@ ERRORS = frozenset('tree_limit unexpected_filter counters row_layout row_date ro
                    'message_layout document_text message_author message_body message_text message_time '
                    'noninteractive messaging_window seller_document page_layout mobile_layout account_identity '
                    'address_changed uia_provider thread_route write_control send_control thread_control_scope composer_scope '
-                   'reply_field control_rectangle tab_identity scroll_scope run_window run_focus run_button'.split())
+                   'reply_field control_rectangle tab_identity scroll_scope run_window run_focus run_edit run_button'.split())
 
 
 def require(condition, field):
@@ -52,14 +52,23 @@ def rectangle(rect, *, allow_empty=False):
             and not (rect['offscreen'] and rect['centerHitsRow']), 'rectangle')
 
 
+def valid_hit_point(p, rect):
+    return (keys(p, 'x', 'y') and not rect['offscreen'] and not rect['centerHitsRow']
+            and all(type(p[k]) is int and 0 <= p[k] < limit and rect[k] <= p[k] < rect[k] + rect[size]
+                    for k, size, limit in (('x', 'width', 1366), ('y', 'height', 768))))
+
+
 def control(value, types, name=None):
-    require(keys(value, 'type', 'name', 'class', 'patterns', 'enabled', 'focused', 'rect', 'hitTrace'), 'control')
+    fields = ('type', 'name', 'class', 'patterns', 'enabled', 'focused', 'rect', 'hitTrace')
+    require(keys(value, *fields) or keys(value, *fields, 'hitPoint'), 'control')
     require(value['type'] in types and (name is None or value['name'] == name)
             and all(isinstance(value[k], str) and len(value[k]) <= 512 for k in ('name', 'class'))
             and isinstance(value['patterns'], list) and all(string(p, 128) for p in value['patterns'])
             and isinstance(value['hitTrace'], list) and all(string(item, 1024) for item in value['hitTrace'])
             and type(value['enabled']) is bool and type(value['focused']) is bool, 'control')
     rectangle(value['rect'], allow_empty=True)
+    if 'hitPoint' in value:
+        require(value['enabled'] and valid_hit_point(value['hitPoint'], value['rect']), 'control hit point')
 
 
 ORDER = r'[0-9]{3}-[0-9]{7}-[0-9]{7}'
@@ -86,11 +95,18 @@ def validate(raw, request_id, mode):
     require(keys(raw, 'id', 'mode', 'data'), 'envelope')
     data = raw['data']
     if mode == 'run-inbox':
-        require(keys(data, 'ready', 'open') and type(data['ready']) is bool, 'run dialog')
+        require(keys(data, 'ready', 'open', 'edit') and type(data['ready']) is bool, 'run dialog')
         if data['ready']:
             control(data['open'], ('Button',), 'OK')
+            require(data['open']['class'] == 'Button' and data['open']['enabled']
+                    and not data['open']['rect']['offscreen'] and data['open']['rect']['centerHitsRow']
+                    and data['edit'] is None, 'run dialog')
         else:
             require(data['open'] is None, 'run dialog')
+            control(data['edit'], ('Edit',), 'Open:')
+            require(data['edit']['class'] == 'Edit' and data['edit']['enabled']
+                    and not data['edit']['rect']['offscreen'] and data['edit']['rect']['centerHitsRow'],
+                    'run dialog')
         return data
     if mode == 'tab':
         require(keys(data, 'tabKey', 'foreground') and runtime_id(data['tabKey'])

@@ -303,7 +303,7 @@ test("card action and auto-send routes wire wake on auto approvals, send_mode=au
     new URL("../../../app/api/customer-hub/cards/[id]/action/route.ts", import.meta.url),
     "utf8",
   );
-  assert.match(cardRoute, /cardSendMode\(id,\s*sendMode,\s*actor\)/);
+  assert.match(cardRoute, /cardSendMode\(id,\s*sendMode,\s*actor,\s*attempt\)/);
   assert.match(cardRoute, /cardAction\(/);
   const decisions = await readFile(new URL("../cs-cards.ts", import.meta.url), "utf8");
   const wake = 'if (mode === "auto") await wakeCustomerHubSender()';

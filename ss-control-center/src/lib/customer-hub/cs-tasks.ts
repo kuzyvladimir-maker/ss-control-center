@@ -13,6 +13,7 @@ import {
 import { assertCardDecisionEvidence, assertGeneratedDecisionEvidence } from "./decision-send-gate";
 import { assertSendPolicy } from "./reply-policy";
 import { approvedCaseKey } from "./send-target";
+import { finishApproval, type ApprovalAttempt } from "./approval-history";
 import { isCaseKey } from "./gmail-parser";
 import { assertActiveCsStore, ACTIVE_CS_STORES } from "./config";
 import { assertReplyCurrent, caseEvidence, loadQueueSources, newerBuyerMessages, ReplyOutdated } from "./case-queue";
@@ -153,12 +154,14 @@ export async function enqueueSendTask(
     sendMode?: SendMode;
     /** The text the owner had on his screen when he approved. The task carries exactly this, or the approval fails. */
     expectedBody?: string;
+    approvalAttempt?: ApprovalAttempt;
+    cardDecision?: { status: string; updatedAt: Date; comment: string | null };
   }
 ) {
   const mode: SendMode = opts.sendMode ?? "manual";
   const status = STATUS_OF[mode];
   assertActiveCsStore(m.storeIndex);
-  if (opts.cardId) assertCardDecisionEvidence(m, await prisma.csCard.findUnique({ where: { id: opts.cardId } }));
+  if (opts.cardId && !opts.cardDecision) assertCardDecisionEvidence(m, await prisma.csCard.findUnique({ where: { id: opts.cardId } }));
   if (!m.editedResponse) assertGeneratedDecisionEvidence(m.caseDataJson);
   const body = normalizeBody(m.editedResponse || m.suggestedResponse || "");
   if (!body) throw new Error("No reply text to send");
@@ -174,6 +177,25 @@ export async function enqueueSendTask(
   const idempotencyKey = `send:${m.id}:${sha(body)}`;
   const payloadJson = await sendPayload(m, body, mode, opts.attachments, await buyerNameOf(m));
   return prisma.$transaction(async tx => {
+    // Commit the owner's exact choice, the card and the SEND together. If the
+    // database commits but its response is lost, nothing outside can undo it.
+    if (opts.cardDecision) {
+      const { status: readStatus, updatedAt, comment } = opts.cardDecision;
+      if (!opts.cardId) throw new Error("Card ID is required for an approval");
+      const taken = await tx.csCard.updateMany({
+        where: { id: opts.cardId, buyerMessageId: m.id, status: readStatus, updatedAt },
+        data: { status: "APPROVED", decision: "approve", decidedAt: new Date(), ownerComment: comment },
+      });
+      if (taken.count !== 1) throw new Error("This card changed while you were deciding — refresh the case and decide again");
+      assertCardDecisionEvidence(m, await tx.csCard.findUnique({ where: { id: opts.cardId } }));
+      const updated = await tx.buyerMessage.updateMany({
+        where: { id: m.id, updatedAt: m.updatedAt, status: m.status, responseSentAt: null },
+        data: { caseStage: "QUEUED_SEND", editedResponse: m.editedResponse, editedResponseRu: m.editedResponseRu },
+      });
+      if (updated.count !== 1) throw new Error("The buyer message changed while you were deciding — refresh the case");
+    } else {
+      await tx.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
+    }
     const existing = await tx.csTask.findUnique({ where: { idempotencyKey } });
     await replaceEarlierSends(m, payloadJson, existing?.id, tx);
     if (existing) {
@@ -191,7 +213,7 @@ export async function enqueueSendTask(
         data: { status, payloadJson, cardId: opts.cardId ?? existing.cardId, approvedBy: opts.approvedBy, approvedAt: new Date(), claimedBy: null, claimedAt: null, completedAt: null, resultJson: null, error: null },
       });
       if (renewed.count !== 1) throw new Error(`Send task ${existing.id} changed while it was being approved; check its state and approve again`);
-      await tx.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
+      await finishApproval(tx, opts.approvalAttempt);
       return tx.csTask.findUniqueOrThrow({ where: { id: existing.id } });
     }
     const task = await tx.csTask.create({
@@ -208,7 +230,7 @@ export async function enqueueSendTask(
         approvedAt: new Date(),
       },
     });
-    await tx.buyerMessage.update({ where: { id: m.id }, data: { caseStage: "QUEUED_SEND" } });
+    await finishApproval(tx, opts.approvalAttempt);
     return task;
   });
 }
@@ -473,14 +495,17 @@ export async function issueSendPermit(taskId: string, claimToken: string, orderI
  * task an executor holds right now, or one whose result is unknown, is not
  * touched.
  */
-export async function setSendMode(taskId: string, mode: SendMode, actor: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent) {
+export async function setSendMode(taskId: string, mode: SendMode, actor: string, db = prisma, assertOpen: (m: Msg) => Promise<unknown> = assertReplyCurrent, approvalAttempt?: ApprovalAttempt) {
   const t = await db.csTask.findUnique({ where: { id: taskId } });
   if (!t || t.kind !== "SEND") throw new Error("Send task not found");
   if (t.status === "CLAIMED") throw new Error("The VPS agent is working on this reply right now — wait for its report");
   if (t.status === "UNKNOWN") throw new Error("The result of the last send attempt is unknown — check the thread in Seller Central first");
   const current = sendModeOf(t);
   const waiting = t.status === "QUEUED" || t.status === "MANUAL";
-  if (waiting && current === mode && !(mode === "auto" && approvalExpired(t))) return t;
+  if (waiting && current === mode && !(mode === "auto" && approvalExpired(t))) {
+    await finishApproval(db, approvalAttempt);
+    return t;
+  }
   if (!waiting && !nothingSent(t)) throw new Error(`This reply is ${t.status.toLowerCase()} — nothing to change`);
   const m = await db.buyerMessage.findUnique({ where: { id: t.buyerMessageId } });
   if (!m) throw new Error("Buyer message not found");
@@ -509,6 +534,7 @@ export async function setSendMode(taskId: string, mode: SendMode, actor: string,
     });
     if (changed.count !== 1) throw new Error("The send task changed meanwhile — refresh and try again");
     await tx.buyerMessage.updateMany({ where: { id: t.buyerMessageId, caseStage: { in: ["QUEUED_SEND", "SEND_BLOCKED"] } }, data: { caseStage: "QUEUED_SEND" } });
+    await finishApproval(tx, approvalAttempt);
     return tx.csTask.findUniqueOrThrow({ where: { id: taskId } });
   });
 }

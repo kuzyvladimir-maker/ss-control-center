@@ -139,7 +139,7 @@ class TransportOwnershipTest(unittest.TestCase):
   calls,runs=self._main([None,'cs-screen-worker'],down_stops=False)
   self.assertIn(('up',),calls);self.assertIn(('down',),calls);self.assertFalse(self.released(runs))
 class ProfileFocusTest(unittest.TestCase):
- def _focus(self,frames,run_dialog=True):
+ def _focus(self,frames,run_dialog=True,address='sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'):
   import tempfile
   from pathlib import Path
   from unittest.mock import patch
@@ -148,6 +148,7 @@ class ProfileFocusTest(unittest.TestCase):
   def ocr(path,box,psm=6):
    if box==w.RUN_DIALOG_BOX:return 'Run Type the name of a program, folder' if run_dialog else 'Seller Central'
    if box==w.FOCUS_ACCOUNT_BOX:return 'Salutem Solutions | United States' if cur[0]=='default' else 'Sign in'
+   if box==w.URL_BAR_BOX:return address
    return 'Sign in Enter mobile number' if cur[0]=='signin' else ''
   cur=['x']
   def frame(p):
@@ -168,6 +169,10 @@ class ProfileFocusTest(unittest.TestCase):
   err,calls=self._focus(['signin'])
   self.assertIsInstance(err,ValueError);self.assertIn('credentials are never typed',str(err))
   self.assertEqual([c for c in calls if c[0]=='type'],[('type','chrome --profile-directory=Default '+__import__('cs_screen_worker').URL)])
+ def test_unopened_default_tab_with_unreadable_address_cannot_pass(self):
+  err,calls=self._focus(['default']*3,run_dialog=False,address='')
+  self.assertIsInstance(err,ValueError)
+  self.assertFalse(any(c[0]=='type' for c in calls))
  def test_default_front_but_unreadable_retries_without_new_tab(self):
   shot,calls=self._focus(['unknown_default','default'])
   self.assertEqual(len([c for c in calls if c==('key','super+r')]),1)
@@ -175,6 +180,36 @@ class ProfileFocusTest(unittest.TestCase):
  def test_gives_up_after_attempts(self):
   err,_=self._focus(['tiktok','tiktok','tiktok'])
   self.assertIn('Default Chrome profile not focused',str(err))
+ def test_focus_account_box_covers_left_shifted_header(self):
+  import cs_screen_worker as w
+  self.assertLessEqual(w.FOCUS_ACCOUNT_BOX[0],100)
+ def test_blank_initial_run_ocr_reprobes_and_unopened_case_lobby_retries_run(self):
+  import tempfile
+  from pathlib import Path
+  from unittest.mock import patch
+  import cs_screen_worker as w
+  calls=[];run_probes=['','Run Type the name of a program']
+  def ocr(path,box,psm=6):
+   if box==w.RUN_DIALOG_BOX:return run_probes.pop(0) if run_probes else 'Run Type the name of a program'
+   if box==w.FOCUS_ACCOUNT_BOX:return 'Salutem Solutions | United States'
+   if box==w.URL_BAR_BOX:return 'sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
+   return ''
+  with tempfile.TemporaryDirectory() as d,patch.object(w,'TAB_OPENED',False),patch.object(w,'ocr',side_effect=ocr),patch.object(w,'frame_profile',return_value='default'),patch.object(w.time,'sleep'):
+   shot=w.focus_default_profile(Path(d),hands_fn=lambda *a:calls.append(a))
+   self.assertTrue(w.TAB_OPENED);self.assertTrue(str(shot).endswith('focus-0.png'))
+  self.assertEqual([c for c in calls if c[0]=='type'],[('type','chrome --profile-directory=Default '+w.URL)])
+  # If Run stays blank on attempt 0 and Default is sitting on /cu/case-lobby, attempt 1 must open Run instead of accepting /cu/case-lobby.
+  calls=[];run_probes=['','','Run Type the name of a program']
+  urls=['sellercentral.amazon.com/cu/case-lobby','sellercentral.amazon.com/messaging/inbox?fi=responseNeeded']
+  def ocr_lobby(path,box,psm=6):
+   if box==w.RUN_DIALOG_BOX:return run_probes.pop(0)
+   if box==w.FOCUS_ACCOUNT_BOX:return 'Salutem Solutions | United States'
+   if box==w.URL_BAR_BOX:return urls.pop(0)
+   return ''
+  with tempfile.TemporaryDirectory() as d,patch.object(w,'TAB_OPENED',False),patch.object(w,'ocr',side_effect=ocr_lobby),patch.object(w,'frame_profile',return_value='default'),patch.object(w.time,'sleep'):
+   shot=w.focus_default_profile(Path(d),hands_fn=lambda *a:calls.append(a))
+   self.assertTrue(w.TAB_OPENED);self.assertTrue(str(shot).endswith('focus-1.png'))
+  self.assertEqual(len([c for c in calls if c==('key','super+r')]),2)
  def test_frame_colour(self):
   import tempfile
   from pathlib import Path

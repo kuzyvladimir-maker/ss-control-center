@@ -27,6 +27,14 @@ TASK_ID = re.compile(r'[A-Za-z0-9_-]{1,100}')
 # A pre-sale (orderless) Amazon case: the hub proves this UUID from the original Amazon
 # envelope. Seller Central shows the same case as the exact 'cc=<uuid>' of the inbox route.
 CASE_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+RUN_INBOX_COMMAND = 'chrome --profile-directory=Default ' + worker.URL
+INBOX_LOAD_REFUSALS = frozenset({
+    'UIA refused: seller_document',
+    'UIA refused: page_layout',
+    'UIA refused: counters',
+    'UIA refused: pagination',
+    'UIA refused: empty_unproven',
+})
 
 
 class Refused(ValueError):
@@ -201,34 +209,67 @@ class Desktop:
         time.sleep(5)
         self.guard()
 
+    def read_run_inbox(self):
+        for attempt in range(2):
+            try:
+                return self.read('run-inbox')
+            except ValueError as exc:
+                if str(exc) not in ('UIA refused: run_window', 'UIA refused: run_focus') or attempt == 1:
+                    raise
+                time.sleep(1)
+
     def open(self, *, no_typing=False):
         worker.TAB_OPENED = False
         worker.ZOOM_CHANGED = False
-        # The proven way in (live, 2026-11-29): the Run dialog still holds the
-        # collector's own inbox command — verify it through UI Automation and
-        # press OK. Nothing is typed, and no OCR box calibrated for one page
-        # zoom decides whether the right profile is in front.
+        # Open Seller Central's Response needed inbox through the UIA-verified
+        # Explorer Run dialog. If Run already holds the exact fixed command,
+        # click OK directly; otherwise clear and type only that fixed command
+        # into Run's unique hit-tested Edit, re-read the entire Run value via
+        # UIA/WM_GETTEXT, and click the verified OK button.
         self.hands('key', 'super+r')
         time.sleep(1)
-        route = self.read('run-inbox')
-        if route['ready']:
-            point(route['open'])
-            worker.TAB_OPENED = True
-            self.click(route['open'])
-            time.sleep(8)
-            shot = self.folder / 'focus-run.png'
+        route = self.read_run_inbox()
+        if not route['ready']:
+            if no_typing:
+                self.hands('key', 'Escape')
+                raise Refused('saved_inbox_route_unavailable')
+            # Explorer opens Run with its edit focused. Re-prove that focus after
+            # the session check, immediately before each keyboard operation.
+            for operation in [('key', 'ctrl+a'), ('type', RUN_INBOX_COMMAND)]:
+                self.guard()
+                current = self.read('run-inbox')
+                require(not current['ready'] and current['edit']['focused'], 'run_edit_focus_unproven')
+                point(current['edit'])
+                self.raw_hands(*operation)
+            time.sleep(0.5)
+            route = self.read('run-inbox')
+            if not route['ready']:
+                self.hands('key', 'Escape')
+                raise Refused('run_inbox_command_mismatch')
+        point(route['open'])
+        worker.TAB_OPENED = True
+        self.click(route['open'])
+        shot = self.folder / 'focus-run.png'
+        for attempt in range(3):
+            time.sleep(8 if attempt == 0 else 2)
             self.hands('shot', shot)
-            require(worker.own_tab_in_front(shot), 'owned_browser_window_unproven')
+            if worker.own_tab_in_front(shot):
+                break
         else:
-            self.hands('key', 'Escape')
-            require(not no_typing, 'saved_inbox_route_unavailable')
-            # No saved command: type it, exactly as the collector does — with the
-            # page zoom its account check is calibrated for (75 %).
-            worker.focus_default_profile(self.folder, hands_fn=self.hands, attempts=2, normalize_zoom=True)
+            raise Refused('owned_browser_window_unproven')
         require(worker.TAB_OPENED, 'owned_browser_tab_unproven')
-        # Bind the tab before any Seller Central content action.
+        # Bind the tab before any Seller Central content action and prove URL,
+        # Salutem Solutions account identity, and active foreground via UIA.
         self.tab = self.read('tab')['tabKey']
-        return self.read('reply-inbox')
+        for attempt in range(3):
+            try:
+                inbox = self.read('reply-inbox')
+                break
+            except ValueError as exc:
+                if str(exc) not in INBOX_LOAD_REFUSALS or attempt == 2:
+                    raise
+                time.sleep(2)
+        return self.foreground('reply-inbox', inbox)
 
     def read(self, mode, *, scroll=None):
         # Chrome can update the document text and the accessibility tree at different
@@ -350,6 +391,10 @@ class Desktop:
 
 def point(control):
     require(control is not None and control.get('enabled', True), 'control_missing_or_disabled')
+    anchor = control.get('hitPoint')
+    if anchor is not None:
+        require(uia.valid_hit_point(anchor, control['rect']), 'control_center_not_hit_tested')
+        return str(anchor['x']), str(anchor['y'])
     try:
         return worker.uia_click_point(control)
     except ValueError:
@@ -627,6 +672,8 @@ class Reply:
         #    reload it can no longer be opened from that list (first live
         #    send, 2026-11-29: sent, and unprovable for exactly this reason).
         seen = False
+        checked_list = False
+        left_list = False
         for _ in range(3):
             snap = None
             for mode in ('reply', 'composer'):
@@ -635,6 +682,21 @@ class Reply:
                     break
                 except (Refused, ValueError) as exc:
                     trace.append(dict(step='before_reload', mode=mode, error=error_code(exc)))
+                    # Amazon can remove the row immediately and clear the history.
+                    # Check the complete list once before retrying an empty thread.
+                    if str(exc) == 'UIA refused: message_layout' and not checked_list:
+                        checked_list = True
+                        try:
+                            current = self.desktop.read('reply-inbox')
+                            worker.verify_uia_inbox(current)
+                            left_list = not any(row['buyer'] == self.buyer for row in current['rows'])
+                        except (Refused, ValueError):
+                            pass
+                        if left_list:
+                            trace.append(dict(step='before_reload', leftList=True))
+                            break
+            if left_list:
+                break
             if snap is not None:
                 shown = self.sent_shown(snap)
                 trace.append(dict(step='before_reload', messages=len(snap['messages']),
@@ -652,6 +714,7 @@ class Reply:
             self.desktop.reload()
             try:
                 inbox = self.desktop.read('reply-inbox')
+                worker.verify_uia_inbox(inbox)
             except (Refused, ValueError) as exc:
                 trace.append(dict(step='after_reload', error=error_code(exc)))
                 time.sleep(3)

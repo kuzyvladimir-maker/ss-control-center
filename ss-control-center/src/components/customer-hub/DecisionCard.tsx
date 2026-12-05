@@ -18,6 +18,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Ban, Check, ChevronDown, ChevronRight, Copy, Info, Loader2, RefreshCw, Send, TriangleAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CardSummary } from "@/lib/customer-hub/card-summary";
+import type { ApprovalEvent } from "@/lib/customer-hub/approval-history";
 import AutoSendSwitch, { useAutoSend, type AutoSendState } from "./AutoSendSwitch";
 import { BlockLabel, BuyerBlock, FactsRail, TypeTag } from "./DecisionCardFacts";
 import { openCaseInUrl } from "./case-navigation";
@@ -100,6 +101,7 @@ interface CardResponse {
   /** The buyer wrote again after this message: this card and its reply are out of date. */
   newerMessage?: { id: string; receivedAt: string; count: number } | null;
   canDecide: boolean;
+  approvals?: ApprovalEvent[] | null;
   actionable: boolean;
   send: SendState | null;
   autoSend?: AutoSendState | null;
@@ -355,6 +357,7 @@ export default function DecisionCard({
       await load(true);
       onDecided?.();
     } catch (e) {
+      if (action === "approve") await load(true);
       setError(e instanceof Error ? e.message : "Action failed");
     } finally {
       setBusy(false);
@@ -370,6 +373,7 @@ export default function DecisionCard({
       await load(true);
       onDecided?.();
     } catch (e) {
+      await load(true);
       setError(e instanceof Error ? e.message : "Action failed");
     } finally {
       setBusy(false);
@@ -872,7 +876,7 @@ export default function DecisionCard({
       )}
 
       {/* ── Everything technical ──────────────────────────────────── */}
-      {p && <Details payload={p} summary={s} card={card} factsMatchCard={data.factsMatchCard ?? null} brief={brief} />}
+      {p && <Details payload={p} summary={s} card={card} approvals={data.approvals} factsMatchCard={data.factsMatchCard ?? null} brief={brief} />}
     </section>
   );
 }
@@ -890,12 +894,14 @@ function Details({
   payload,
   summary,
   card,
+  approvals,
   factsMatchCard,
   brief,
 }: {
   payload: CardPayload;
   summary: CardSummary | null;
   card: CardResponse["card"];
+  approvals?: ApprovalEvent[] | null;
   factsMatchCard: boolean | null;
   brief: string;
 }) {
@@ -908,6 +914,21 @@ function Details({
         <ChevronDown size={16} className="shrink-0 text-ink-3 transition-transform group-open:rotate-180" />
       </summary>
       <div className={cn(PAD, "space-y-6 pb-6 pt-2 text-[13px] leading-relaxed text-ink-2")}>
+        {approvals !== undefined && (
+          <DetailSection title="Approval history">
+            {approvals === null ? <p>Approval history is temporarily unavailable.</p> : approvals.length === 0 ? <p>No approval recorded for this case.</p> : (
+              <ol className="divide-y divide-rule">
+                {approvals.map((event, i) => (
+                  <li key={i} className="py-1.5">
+                    <span className="font-medium text-ink">{event.outcome === "accepted" ? (event.action === "send_mode" ? "Sending mode confirmed" : "Approved") : event.outcome === "rejected" ? "Request declined" : "Request received, outcome unconfirmed"}</span>
+                    {" · v"}{event.version}{event.mode && ` · ${event.mode === "auto" ? "Automatic" : "Manual"}`}{" · "}{formatEt(event.at)} ET
+                    {event.reason && <span className="block">{event.reason}</span>}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </DetailSection>
+        )}
         {factsMatchCard === false && <p className="rounded-lg bg-warn-tint px-3.5 py-2.5 text-warn-strong">The hub collected the facts again after this card was written. A newer card is on its way — refresh in a minute.</p>}
 
         {facts.length > 0 && (

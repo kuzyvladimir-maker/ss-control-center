@@ -201,6 +201,31 @@ $url='https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
 $result=@{inbox=ReadInbox $nodes[$page] $url; thread=ReadThread $nodes[$page] $bodyText}
 try { $null=ReadThread $nodes[$page] 'Different text'; throw 'Accepted mismatching text' }
 catch { if ($_.Exception.Message -cne 'SCUIA:message_text') { throw } }
+# A reflowed body must be proved by its own text range. Apart from display
+# whitespace and discretionary hyphens, every letter, number and sign must match.
+$splitBody=Node $page Group '' 'message-body-text'
+$nodes[$splitBody] | Add-Member NoteProperty Element 'correct-body'
+$null=Node $splitBody Text 'Order 123.45'
+$null=Node $splitBody Text 'was delivered.'
+$pattern=[pscustomobject]@{Value=('Order 123.45'+[char]13+[char]10+'was deli'+[char]0x00ad+'vered.')}
+$pattern | Add-Member ScriptMethod RangeFromChild {
+  param($element)
+  if ($element -cne 'correct-body') { throw 'wrong body' }
+  $this
+}
+$pattern | Add-Member ScriptMethod GetText { param($limit) $this.Value }
+if ((ReadBodyText $nodes[$splitBody] 'Another panel' $pattern) -cne 'Order 123.45 was delivered.') {
+  throw 'Scoped text range failed to prove line wrapped body'
+}
+$pattern.Value="Order 123.45 was deli-`r`nvered."
+if ((ReadBodyText $nodes[$splitBody] 'Another panel' $pattern) -cne 'Order 123.45 was delivered.') {
+  throw 'Discretionary hyphen at a physical line break'
+}
+foreach ($wrong in @('Order 123.54 was delivered.', 'Order 123.45 was not delivered.', 'Order 123.45 was deli-vered.', '')) {
+  $pattern.Value=$wrong
+  try { $null=ReadBodyText $nodes[$splitBody] 'Order 123.45 was delivered.' $pattern; throw 'Accepted different scoped body' }
+  catch { if ($_.Exception.Message -cne 'SCUIA:message_text') { throw } }
+}
 try { $null=ReadInbox $nodes[$page] ($url -replace 'responseNeeded','other'); throw 'Accepted other filter' }
 catch { if ($_.Exception.Message -cne 'SCUIA:unexpected_filter') { throw } }
 # Amazon puts the selected case ahead of the filter on load and after a row click.
@@ -317,7 +342,7 @@ foreach ($statement in $ast.EndBlock.Statements) {
       $statement.Extent.Text.StartsWith('$datePattern = ')) { . ([scriptblock]::Create($statement.Extent.Text)) }
 }
 function CenterHitsRow($row) { return $true }
-function WheelPoint($history) { return $null }
+function VisiblePoint($node) { return $null }
 function DescribeControl($node) { return @{ name = $node.Name } }
 $scrollTargets=@{}
 $match=@{ url='https://sellercentral.amazon.com/messaging/inbox?cc=24b68df4-45f8-422e-9c1a-0123456789ab&fi=responseNeeded' }
@@ -333,11 +358,20 @@ $text='Is shipping free for 111-1111111-1111111 sized packs?'
 function Tree([string]$variant) {
   $nodes.Clear()
   $page=Node -1 Group '' 'cases-inbox'
-  $row=Node $page Hyperlink '' 'case-list-item link-action active'
+  $rowParent=$page
+  if ($variant -cin @('listSummary','unknownNumber','wrongGroup','strayInList')) {
+    $outer=Node $page Group '' 'case-panel case-list-view false'
+    $summary='Other case (Order: 999-9999999-9999999)'
+    if ($variant -ceq 'unknownNumber') { $summary += ' 888-8888888-8888888' }
+    $class=if ($variant -ceq 'wrongGroup') { 'other-group' } else { 'case-list-items' }
+    $rowParent=Node $outer Group $summary $class
+  }
+  $row=Node $rowParent Hyperlink '' 'case-list-item link-action active'
   $null=Node $row Text 'Fixture buyer'
   $null=Node $row Text 'Nov 29, 2026'
   $null=Node $row Text 'Preview 999-9999999-9999999'
   $null=Node $row Text 'Over SLA'
+  if ($variant -ceq 'strayInList') { $null=Node $rowParent Text '888-8888888-8888888' }
   if ($variant -cin @('panel', 'stray', 'label', 'ordered', 'two')) {
     $panel=Node $page Group '' 'case-panel case-context'
     $null=Node $panel Text 'Buyer details'
@@ -364,10 +398,13 @@ function Refusal([string]$variant, [string]$mode) {
 $result=[ordered]@{
   none=ReadThread (Tree 'none') $text 'reply'
   panel=ReadThread (Tree 'panel') $text 'reply'
+  listSummary=ReadThread (Tree 'listSummary') $text 'reply'
   ordered=ReadThread (Tree 'ordered') $text 'reply'
   refusals=[ordered]@{
     stray=Refusal 'stray' 'reply'; label=Refusal 'label' 'reply'; two=Refusal 'two' 'reply'
     threadNone=Refusal 'none' 'thread'; threadPanel=Refusal 'panel' 'thread'
+    unknownNumber=Refusal 'unknownNumber' 'reply'; wrongGroup=Refusal 'wrongGroup' 'reply'
+    strayInList=Refusal 'strayInList' 'reply'
   }
 }
 ConvertTo-Json -InputObject $result -Depth 9 -Compress
@@ -378,10 +415,115 @@ ConvertTo-Json -InputObject $result -Depth 9 -Compress
                                  capture_output=True, text=True, timeout=30)
         self.assertEqual(process.returncode, 0, process.stderr)
         result = json.loads(process.stdout)
-        for name in ('none', 'panel'):
+        for name in ('none', 'panel', 'listSummary'):
             self.assertIsNone(result[name]['order'])
             self.assertEqual(result[name]['reply']['caseKey'], 'cc=' + CASE_UUID)
             self.assertEqual(result[name]['reply']['write'], {'name': 'Write Message'})
         self.assertEqual(result['ordered']['order'], ORDER)
         self.assertEqual(result['refusals'], dict(stray='order_label', label='order_id', two='order_panel',
-                                                  threadNone='order_panel', threadPanel='order_label'))
+                                                  threadNone='order_panel', threadPanel='order_label',
+                                                  unknownNumber='order_label', wrongGroup='order_label',
+                                                  strayInList='order_label'))
+
+
+class RunInboxEnvelopeTest(unittest.TestCase):
+    SOURCE = (Path(__file__).with_name('uia') / 'sc_reader.ps1').read_text()
+
+    def control(self, kind, name, cls):
+        return dict(type=kind, name=name, enabled=True, focused=False, hitTrace=[], patterns=[],
+                    rect=dict(x=62, y=588, width=318, height=24, offscreen=False, centerHitsRow=True),
+                    **{'class': cls})
+
+    def test_ready_and_editable_run_envelopes_validate_strictly(self):
+        ready = dict(ready=True, open=self.control('Button', 'OK', 'Button'), edit=None)
+        self.assertEqual(uia.validate(dict(id='r', mode='run-inbox', data=ready), 'r', 'run-inbox'), ready)
+        stale = dict(ready=False, open=None, edit=self.control('Edit', 'Open:', 'Edit'))
+        self.assertEqual(uia.validate(dict(id='r', mode='run-inbox', data=stale), 'r', 'run-inbox'), stale)
+
+        invalid = [
+            dict(ready=True, open=self.control('Button', 'OK', 'Button')),
+            dict(ready=True, open=self.control('Button', 'OK', 'Button'), edit=self.control('Edit', 'Open:', 'Edit')),
+            dict(ready=True, open=dict(self.control('Button', 'OK', 'Button'), enabled=False), edit=None),
+            dict(ready=True, open=dict(self.control('Button', 'OK', 'Button'),
+                                       rect=dict(x=62, y=588, width=80, height=24, offscreen=False, centerHitsRow=False)),
+                 edit=None),
+            dict(ready=False, open=self.control('Button', 'OK', 'Button'), edit=self.control('Edit', 'Open:', 'Edit')),
+            dict(ready=False, open=None, edit=None),
+            dict(ready=False, open=None, edit=dict(self.control('Edit', 'Open:', 'ComboBox'))),
+            dict(ready=False, open=None, edit=dict(self.control('Edit', 'Other', 'Edit'))),
+            dict(ready=False, open=None, edit=dict(self.control('Edit', 'Open:', 'Edit'), enabled=False)),
+            dict(ready=False, open=None,
+                 edit=dict(self.control('Edit', 'Open:', 'Edit'),
+                           rect=dict(x=62, y=588, width=318, height=24, offscreen=False, centerHitsRow=False))),
+        ]
+        for data in invalid:
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'UIA result invalid'):
+                uia.validate(dict(id='r', mode='run-inbox', data=data), 'r', 'run-inbox')
+
+    def test_run_refusal_codes_are_accepted(self):
+        for code in ('run_window', 'run_focus', 'run_edit', 'run_button'):
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, f'UIA refused: {code}'):
+                uia.validate(dict(id='r', mode='run-inbox', error=code), 'r', 'run-inbox')
+
+    def test_reader_script_pins_exact_command_and_native_hit_tests_unique_edit_and_ok(self):
+        import cs_reply_uia as sender
+        self.assertIn(f"$expected = '{sender.RUN_INBOX_COMMAND}'", self.SOURCE)
+        self.assertIn('WindowFromPoint(center) != control', self.SOURCE)
+        self.assertIn('UniqueEdit($hwnd, [ref]$editCount)', self.SOURCE)
+        self.assertIn('if ([SSCC.Native]::GetForegroundWindow() -ne $hwnd) { Refuse \'run_window\' }', self.SOURCE)
+
+
+@unittest.skipUnless(PWSH, 'PowerShell executable unavailable for synthetic UIA parser fixture')
+class PowerShellRunInboxTest(unittest.TestCase):
+    def test_evaluate_run_surface_for_saved_stale_and_ambiguous_dialogs(self):
+        code = r"""
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($env:CS_TEST_READER,[ref]$tokens,[ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+foreach ($statement in $ast.EndBlock.Statements) {
+  if ($statement -is [Management.Automation.Language.FunctionDefinitionAst]) {
+    . ([scriptblock]::Create($statement.Extent.Text))
+  }
+}
+$cmd='chrome --profile-directory=Default https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
+$er=@(62, 588, 318, 24)
+$or=@(126, 674, 88, 24)
+function CheckRefusal($block) {
+  try { & $block | Out-Null; return 'accepted' }
+  catch { if ($_.Exception.Message -cmatch '\ASCUIA:([a-z_]+)\z') { return $Matches[1] }; throw }
+}
+$out=[ordered]@{
+  ready=EvaluateRunSurface 'Run' '#32770' 'Explorer' 1 $cmd $er $or $true
+  wrong=EvaluateRunSurface 'Run' '#32770' 'explorer' 1 'notepad.exe' $er $or $false
+  empty=EvaluateRunSurface 'Run' '#32770' 'explorer' 1 '' $er $null $true
+  refusals=[ordered]@{
+    title=CheckRefusal { EvaluateRunSurface 'Open' '#32770' 'explorer' 1 $cmd $er $or }
+    cls=CheckRefusal { EvaluateRunSurface 'Run' 'Chrome_WidgetWin_1' 'explorer' 1 $cmd $er $or }
+    proc=CheckRefusal { EvaluateRunSurface 'Run' '#32770' 'chrome' 1 $cmd $er $or }
+    zeroEdits=CheckRefusal { EvaluateRunSurface 'Run' '#32770' 'explorer' 0 $cmd $er $or }
+    twoEdits=CheckRefusal { EvaluateRunSurface 'Run' '#32770' 'explorer' 2 $cmd $er $or }
+    nullText=CheckRefusal { EvaluateRunSurface 'Run' '#32770' 'explorer' 1 $null $er $or }
+    coveredEdit=CheckRefusal { EvaluateRunSurface 'Run' '#32770' 'explorer' 1 'stale' $null $or }
+    coveredOk=CheckRefusal { EvaluateRunSurface 'Run' '#32770' 'explorer' 1 $cmd $er $null }
+  }
+}
+ConvertTo-Json -InputObject $out -Depth 9 -Compress
+"""
+        command = base64.b64encode(code.encode('utf-16le')).decode()
+        process = subprocess.run([PWSH, '-NoProfile', '-NonInteractive', '-EncodedCommand', command],
+                                 env={**os.environ, 'CS_TEST_READER': str(Path(__file__).with_name('uia') / 'sc_reader.ps1')},
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        uia.validate(dict(id='r', mode='run-inbox', data=result['ready']), 'r', 'run-inbox')
+        uia.validate(dict(id='r', mode='run-inbox', data=result['wrong']), 'r', 'run-inbox')
+        uia.validate(dict(id='r', mode='run-inbox', data=result['empty']), 'r', 'run-inbox')
+        self.assertTrue(result['ready']['ready'])
+        self.assertFalse(result['wrong']['ready'])
+        self.assertFalse(result['empty']['ready'])
+        self.assertEqual(result['refusals'], dict(
+            title='run_window', cls='run_window', proc='run_window',
+            zeroEdits='run_edit', twoEdits='run_edit', nullText='run_edit',
+            coveredEdit='run_edit', coveredOk='run_button'))

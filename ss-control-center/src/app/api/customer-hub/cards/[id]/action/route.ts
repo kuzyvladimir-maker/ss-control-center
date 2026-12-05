@@ -20,6 +20,9 @@ import { after, NextRequest, NextResponse } from "next/server";
 import { CardOutdated, cardAction, cardSendMode } from "@/lib/customer-hub/cs-cards";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
 import { ownerSession } from "@/lib/customer-hub/owner-session";
+import { beginApproval, finishApproval, rejectOrRecoverApproval, type ApprovalAttempt } from "@/lib/customer-hub/approval-history";
+import { wakeSenderIfQueuedAutoSend } from "@/lib/customer-hub/send-wake";
+import { prisma } from "@/lib/prisma";
 
 export const maxDuration = 300;
 
@@ -32,16 +35,27 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; text?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string; draftToRevise?: string };
   if (!["approve", "wrong", "rework", "send_mode"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework | send_mode" }, { status: 400 });
   const sendMode = body.sendMode === "auto" || body.sendMode === "manual" ? body.sendMode : undefined;
-  if (body.sendMode !== undefined && !sendMode) return NextResponse.json({ error: "sendMode must be auto | manual" }, { status: 400 });
+  let attempt: ApprovalAttempt | undefined;
+  const outdated = "This page is out of date — reload it, then approve again";
   try {
+    if (body.action === "approve" || body.action === "send_mode") attempt = await beginApproval(id, body.action, sendMode);
+    if (body.sendMode !== undefined && !sendMode) {
+      await finishApproval(prisma, attempt, "Invalid sending mode.");
+      return NextResponse.json({ error: "sendMode must be auto | manual" }, { status: 400 });
+    }
     if (body.action === "send_mode") {
-      if (!sendMode) return NextResponse.json({ error: "sendMode is required" }, { status: 400 });
-      const result = await cardSendMode(id, sendMode, actor);
+      if (!sendMode) {
+        await finishApproval(prisma, attempt, "Missing sending mode.");
+        return NextResponse.json({ error: "sendMode is required" }, { status: 400 });
+      }
+      const result = await cardSendMode(id, sendMode, actor, attempt);
       return NextResponse.json(result);
     }
     const shownText = typeof body.text === "string" && body.text.trim() ? body.text : typeof body.overrideText === "string" && body.overrideText.trim() ? body.overrideText : null;
-    if (body.action === "approve" && !shownText) return NextResponse.json({ error: "This page is out of date — reload it, then approve again" }, { status: 400 });
-    if (body.action === "approve" && !sendMode) return NextResponse.json({ error: "This page is out of date — reload it, then approve again" }, { status: 400 });
+    if (body.action === "approve" && (!shownText || !sendMode)) {
+      await finishApproval(prisma, attempt, "The page submitted an incomplete approval.");
+      return NextResponse.json({ error: outdated }, { status: 400 });
+    }
     const result = await cardAction(
       id,
       body.action as "approve" | "wrong" | "rework",
@@ -51,7 +65,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       body.refundAuthorized === true,
       sendMode,
       body.action === "approve" ? shownText : null,
-      body.action !== "approve" && typeof body.draftToRevise === "string" ? body.draftToRevise : null
+      body.action !== "approve" && typeof body.draftToRevise === "string" ? body.draftToRevise : null,
+      attempt
     );
     if (result.reprocessMessageId) {
       const messageId = result.reprocessMessageId;
@@ -66,6 +81,14 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     return NextResponse.json(result);
   } catch (e) {
+    const committed = await rejectOrRecoverApproval(prisma, attempt, e).catch(() => {
+      console.error("[customer-hub] approval attempt outcome could not be recorded");
+      return false;
+    });
+    if (committed) {
+      if (sendMode === "auto") await wakeSenderIfQueuedAutoSend(prisma).catch(() => undefined);
+      return NextResponse.json({ ok: true, sendMode });
+    }
     if (e instanceof CardOutdated) {
       // The tracking moved on since the card was written: build the new one now.
       const messageId = e.messageId;

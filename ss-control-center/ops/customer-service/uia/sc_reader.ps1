@@ -205,7 +205,34 @@ function ReadPagination($page, $list) {
         hasNext = -not (HasClass $following 'disabled-link')
     }
 }
-function ReadThread($page, [string]$documentText, [string]$readMode = 'thread') {
+function LayoutText([string]$text) {
+    # Chrome can use nonbreaking spaces, discretionary hyphens and line breaks when it reflows.
+    ([regex]::Replace($text.Replace([string][char]0x00AD, ''), '\s+', ' ')).Trim()
+}
+function WithoutWrappedHyphens([string]$text) {
+    # At the end of a displayed line Chrome may paint a hyphen inside a word.
+    # Keep ordinary in-line hyphens, minus signs and every digit intact.
+    [regex]::Replace($text, '(?<=\p{L})-[ \t]*(?:\r\n|[\n\r\u2028])[ \t]*(?=\p{L})', '')
+}
+function ReadBodyText($body, [string]$documentText, $documentPattern) {
+    $leaves = @(TextNodes @(Inside $body))
+    if ($leaves.Count -eq 1 -and $documentText.Contains($leaves[0].Name)) { return $leaves[0].Name }
+    if ($leaves.Count -eq 0 -or $null -eq $documentPattern) { Refuse 'message_text' }
+    # Read the range of THIS message body. A second occurrence in another panel cannot prove it.
+    try { $range = [string]$documentPattern.RangeFromChild($body.Element).GetText(-1) }
+    catch { Refuse 'message_text' }
+    $rendered = LayoutText $range
+    $unwrapped = LayoutText (WithoutWrappedHyphens $range)
+    if (-not $rendered) { Refuse 'message_text' }
+    # The accessibility provider may split the same text into adjacent leaves on a line wrap.
+    $chunks = @($leaves | ForEach-Object { $_.Name })
+    foreach ($candidate in @(($chunks -join ' '), ($chunks -join ''))) {
+        $normal = LayoutText $candidate
+        if ($normal -ceq $rendered -or $normal -ceq $unwrapped) { return $candidate }
+    }
+    Refuse 'message_text'
+}
+function ReadThread($page, [string]$documentText, [string]$readMode = 'thread', $documentPattern = $null) {
     $buyerNode = One @(ScopedClass $page 'buyer-name') 'thread_buyer'
     $buyer = One @(TextNodes @(Inside $buyerNode)) 'thread_buyer'
     $active = One @(ScopedClass $page 'case-list-item' | Where-Object { HasClass $_ 'active' }) 'thread_buyer'
@@ -234,12 +261,11 @@ function ReadThread($page, [string]$documentText, [string]$readMode = 'thread') 
             $sent = HasClass $component 'sent-message-component'
             if ($received -eq $sent) { Refuse 'message_author' }
             $body = One @(ScopedClass $component 'message-body-text') 'message_body'
-            $exact = One @(TextNodes @(Inside $body)) 'message_text'
-            if (-not $documentText.Contains($exact.Name)) { Refuse 'message_text' }
+            $bodyText = ReadBodyText $body $documentText $documentPattern
             $time = One @(TextNodes @(Inside $component | Where-Object {
                 ($_.Index -lt $body.Index -or $_.Index -ge $body.End) -and $_.Name -cmatch ($datePattern.TrimEnd('\','z') + ' [0-9]{1,2}:[0-9]{2} (?:AM|PM)\z')
             })) 'message_time'
-            @{ author = $(if ($received) { 'buyer' } else { 'seller' }); time = $time.Name; text = $exact.Name }
+            @{ author = $(if ($received) { 'buyer' } else { 'seller' }); time = $time.Name; text = $bodyText }
         }
     )
     $controls = @(Inside $page | Where-Object { $_.Type -cin @('Button', 'Hyperlink', 'RadioButton') })
@@ -277,8 +303,22 @@ function OrderIdentity($page, $panels, $history) {
     })
     $labels = @($outside | Where-Object { $_.Name -ceq 'Order ID' })
     if ($labels.Count -eq 0) {
-        $shaped = @($outside | Where-Object { $_.Name -cmatch '[0-9]{3}-[0-9]{7}-[0-9]{7}' })
-        if ($shaped.Count) { Refuse 'order_label' }
+        $orderPattern = '[0-9]{3}-[0-9]{7}-[0-9]{7}'
+        foreach ($node in @($outside | Where-Object { $_.Name -cmatch $orderPattern })) {
+            # Chrome repeats other cases' row titles in the accessible name of their list.
+            # Only disregard that exact group, and only for numbers proved in its own rows.
+            if ($node.Type -cne 'Group' -or -not (HasClass $node 'case-list-items') -or
+                $node.Parent -lt 0 -or -not (HasClass $nodes[$node.Parent] 'case-list-view')) { Refuse 'order_label' }
+            $rowNumbers = [Collections.Generic.HashSet[string]]::new()
+            foreach ($row in @($rows | Where-Object { $_.Index -gt $node.Index -and $_.End -le $node.End })) {
+                foreach ($leaf in @(TextNodes @(Inside $row))) {
+                    foreach ($number in [regex]::Matches($leaf.Name, $orderPattern)) { $null = $rowNumbers.Add($number.Value) }
+                }
+            }
+            foreach ($number in [regex]::Matches($node.Name, $orderPattern)) {
+                if (-not $rowNumbers.Contains($number.Value)) { Refuse 'order_label' }
+            }
+        }
         $panel = $null
         if ($panels.Count -eq 1) { $panel = $panels[0] }
         return @{ panel = $panel; order = $null }
@@ -298,7 +338,7 @@ function DescribeControl($node) {
     }
     $trace = [Collections.Generic.List[string]]::new()
     $centerHit = CenterHitsRow $node $true $trace
-    @{
+    $description = @{
         type = $node.Type; name = $node.Name; class = $node.Class
         patterns = @($node.Element.GetSupportedPatterns() | ForEach-Object ProgrammaticName)
         enabled = $current.IsEnabled; focused = $current.HasKeyboardFocus; hitTrace = @($trace.ToArray())
@@ -307,10 +347,15 @@ function DescribeControl($node) {
             offscreen = $node.Off; centerHitsRow = $centerHit
         }
     }
+    if (-not $centerHit -and -not $node.Off -and $current.IsEnabled) {
+        $visible = VisiblePoint $node
+        if ($null -ne $visible) { $description.hitPoint = $visible }
+    }
+    $description
 }
 
-function WheelPoint($history) {
-    $r = $history.Rect
+function VisiblePoint($node) {
+    $r = $node.Rect
     if ($r.IsEmpty) { return $null }
     $left = [Math]::Max(0, [Math]::Max($r.Left, $documentRect.Left))
     $top = [Math]::Max(0, [Math]::Max($r.Top, $documentRect.Top))
@@ -321,7 +366,7 @@ function WheelPoint($history) {
         foreach ($x in @(0.5, 0.25, 0.75)) {
             $p = [System.Windows.Point]::new([Math]::Floor($left + ($right - $left) * $x),
                                             [Math]::Floor($top + ($bottom - $top) * $y))
-            if (CenterHitsRow $history $true $null $p) {
+            if (CenterHitsRow $node $true $null $p) {
                 return @{ x = [int]$p.X; y = [int]$p.Y }
             }
         }
@@ -342,7 +387,7 @@ function ReadReply($page, $history, $buyer, $activeRow, $orderPanel, $readMode) 
         caseKey = $case[0]; processing = $processing; wheelPoint = $null
         write = $null; field = $null; send = $null; value = $null; close = $null; scope = $null; scrolled = $false
     }
-    $wheel = WheelPoint $history
+    $wheel = VisiblePoint $history
     if ($null -ne $wheel) { $reply.wheelPoint = $wheel }
     if ($readMode -ceq 'reply') {
         $write = @($pageNodes | Where-Object { $_.Type -cin @('Button', 'Hyperlink') -and $_.Name -ceq 'Write Message' })
@@ -416,9 +461,43 @@ function ReadReply($page, $history, $buyer, $activeRow, $orderPanel, $readMode) 
     $reply
 }
 
+function BuildRunControl([string]$controlType, [string]$name, [string]$className, [bool]$focused, $rect) {
+    @{
+        type = $controlType; name = $name; class = $className; patterns = @()
+        enabled = $true; focused = $focused; hitTrace = @()
+        rect = @{
+            x = $rect[0]; y = $rect[1]; width = $rect[2]; height = $rect[3]
+            offscreen = $false; centerHitsRow = $true
+        }
+    }
+}
+
+function EvaluateRunSurface([string]$windowName, [string]$windowClass, [string]$processName,
+                            [int]$editCount, $editText, $editRect, $okRect, [bool]$editFocused = $false) {
+    if ($windowName -cne 'Run' -or $windowClass -cne '#32770' -or $processName -ine 'explorer') {
+        Refuse 'run_window'
+    }
+    if ($editCount -ne 1 -or $null -eq $editText) { Refuse 'run_edit' }
+    $expected = 'chrome --profile-directory=Default https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
+    if ($editText -cne $expected) {
+        if ($null -eq $editRect) { Refuse 'run_edit' }
+        return @{
+            ready = $false
+            open = $null
+            edit = (BuildRunControl 'Edit' 'Open:' 'Edit' $editFocused $editRect)
+        }
+    }
+    if ($null -eq $okRect) { Refuse 'run_button' }
+    @{
+        ready = $true
+        open = (BuildRunControl 'Button' 'OK' 'Button' $false $okRect)
+        edit = $null
+    }
+}
+
 function ReadRunInbox {
     $hwnd = [SSCC.Native]::GetForegroundWindow()
-    if ($hwnd -eq [IntPtr]::Zero) { Refuse 'run_window' }
+    if ($hwnd -eq [IntPtr]::Zero -or -not [SSCC.RunDialog]::DialogActive($hwnd)) { Refuse 'run_window' }
     $focused = $ae::FocusedElement
     if ($null -eq $focused) { Refuse 'run_focus' }
     $run = $focused
@@ -427,25 +506,24 @@ function ReadRunInbox {
         if ($run.Current.NativeWindowHandle -eq $hwnd.ToInt64()) { break }
         $run = $walker.GetParent($run)
     }
-    if ($null -eq $run -or $run.Current.NativeWindowHandle -ne $hwnd.ToInt64() -or
-        $run.Current.Name -cne 'Run' -or $run.Current.ClassName -cne '#32770' -or
-        (Get-Process -Id $run.Current.ProcessId).ProcessName -ine 'explorer') { Refuse 'run_window' }
+    if ($null -eq $run -or $run.Current.NativeWindowHandle -ne $hwnd.ToInt64()) { Refuse 'run_window' }
+    $proc = Get-Process -Id $run.Current.ProcessId -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { Refuse 'run_window' }
 
     # Explorer's native combo box does not expose a ValuePattern in this session.
     # Read its exact Unicode value through WM_GETTEXT. This never writes to the dialog.
-    $expected = 'chrome --profile-directory=Default https://sellercentral.amazon.com/messaging/inbox?fi=responseNeeded'
-    if (-not [SSCC.RunDialog]::Matches($hwnd, $expected)) { return @{ ready = $false; open = $null } }
-    $rect = [SSCC.RunDialog]::OkRectangle($hwnd)
-    if ($null -eq $rect) { Refuse 'run_button' }
-    @{
-        ready = $true
-        open = @{
-            type = 'Button'; name = 'OK'; class = 'Button'; patterns = @()
-            enabled = $true; focused = $false; hitTrace = @()
-            rect = @{ x = $rect[0]; y = $rect[1]; width = $rect[2]; height = $rect[3]
-                      offscreen = $false; centerHitsRow = $true }
-        }
+    $editCount = 0
+    $edit = [SSCC.RunDialog]::UniqueEdit($hwnd, [ref]$editCount)
+    $editText = if ($edit -ne [IntPtr]::Zero) { [SSCC.RunDialog]::ReadText($edit) } else { $null }
+    $editRect = if ($edit -ne [IntPtr]::Zero) { [SSCC.RunDialog]::HitRectangle($edit) } else { $null }
+    $okRect = [SSCC.RunDialog]::OkRectangle($hwnd)
+    $editFocused = $false
+    if ($edit -ne [IntPtr]::Zero) {
+        try { $editFocused = [bool]($focused.Current.NativeWindowHandle -eq $edit.ToInt64()) } catch { }
     }
+    $data = EvaluateRunSurface $run.Current.Name $run.Current.ClassName $proc.ProcessName $editCount $editText $editRect $okRect $editFocused
+    if ([SSCC.Native]::GetForegroundWindow() -ne $hwnd) { Refuse 'run_window' }
+    $data
 }
 
 $implicitRequest = -not $RequestId -and -not $Mode
@@ -513,6 +591,8 @@ namespace SSCC {
         private static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")]
         private static extern bool IsWindowEnabled(IntPtr window);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowLong(IntPtr window, int index);
 
         private static string ClassOf(IntPtr window) {
             var text = new StringBuilder(64);
@@ -520,32 +600,58 @@ namespace SSCC {
             return text.ToString();
         }
 
-        private static string ReadText(IntPtr window) {
-            var text = new StringBuilder(512);
-            UIntPtr size;
-            // WM_GETTEXT, SMTO_ABORTIFHUNG. No message is sent for setting input or focus.
-            return SendMessageTimeout(window, 0x000D, (IntPtr)text.Capacity, text, 2, 1000, out size) == IntPtr.Zero
-                ? null : text.ToString();
+        public static bool DialogActive(IntPtr dialog) {
+            return dialog != IntPtr.Zero && IsWindowVisible(dialog) && IsWindowEnabled(dialog);
         }
 
-        public static bool Matches(IntPtr dialog, string expected) {
+        public static string ReadText(IntPtr window) {
+            if (window == IntPtr.Zero) return null;
+            var text = new StringBuilder(4098);
+            UIntPtr size;
+            // WM_GETTEXT, SMTO_ABORTIFHUNG. No message is sent for setting input or focus.
+            if (SendMessageTimeout(window, 0x000D, (IntPtr)text.Capacity, text, 2, 1000, out size) == IntPtr.Zero)
+                return null;
+            return size.ToUInt64() < (ulong)(text.Capacity - 1) ? text.ToString() : null;
+        }
+
+        public static IntPtr UniqueEdit(IntPtr dialog, out int count) {
+            count = 0;
+            if (!DialogActive(dialog)) return IntPtr.Zero;
             var edits = new List<IntPtr>();
+            bool unexpected = false;
             EnumChildWindows(dialog, delegate(IntPtr child, IntPtr ignored) {
-                if (IsWindowVisible(child) && ClassOf(child) == "Edit") edits.Add(child);
+                if (!IsWindowVisible(child)) return true;
+                string cls = ClassOf(child);
+                if (cls == "Edit") edits.Add(child);
+                else if (cls.IndexOf("Edit", StringComparison.OrdinalIgnoreCase) >= 0) unexpected = true;
                 return true;
             }, IntPtr.Zero);
-            return edits.Count == 1 && ReadText(edits[0]) == expected;
+            if (unexpected) {
+                count = edits.Count + 2;
+                return IntPtr.Zero;
+            }
+            count = edits.Count;
+            if (count != 1 || !IsWindowEnabled(edits[0]) || (GetWindowLong(edits[0], -16) & 0x0800) != 0)
+                return IntPtr.Zero;
+            return edits[0];
+        }
+
+        public static int[] HitRectangle(IntPtr control) {
+            Rect rect;
+            if (control == IntPtr.Zero || !IsWindowVisible(control) || !IsWindowEnabled(control) ||
+                !GetWindowRect(control, out rect)) return null;
+            int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+            if (width <= 0 || height <= 0) return null;
+            var center = new Point { X = rect.Left + width / 2, Y = rect.Top + height / 2 };
+            if (center.X < 0 || center.X >= 1366 || center.Y < 0 || center.Y >= 768) return null;
+            if (WindowFromPoint(center) != control) return null;
+            return new int[] { rect.Left, rect.Top, width, height };
         }
 
         public static int[] OkRectangle(IntPtr dialog) {
             IntPtr button = GetDlgItem(dialog, 1); // IDOK
-            Rect rect;
-            if (button == IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button) ||
-                ClassOf(button) != "Button" || ReadText(button) != "OK" || !GetWindowRect(button, out rect)) return null;
-            int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
-            var center = new Point { X = rect.Left + width / 2, Y = rect.Top + height / 2 };
-            if (width <= 0 || height <= 0 || WindowFromPoint(center) != button) return null;
-            return new int[] { rect.Left, rect.Top, width, height };
+            if (button == IntPtr.Zero || ClassOf(button) != "Button" || ReadText(button) != "OK") return null;
+            return HitRectangle(button);
         }
     }
 }
@@ -615,7 +721,7 @@ namespace SSCC {
                 if (-not $documentElement.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$textPattern)) {
                     Refuse 'document_text'
                 }
-                $result.data = ReadThread $page ($textPattern.DocumentRange.GetText(-1)) $Mode
+                $result.data = ReadThread $page ($textPattern.DocumentRange.GetText(-1)) $Mode $textPattern
             }
         } else {
             $result.data = @{}
