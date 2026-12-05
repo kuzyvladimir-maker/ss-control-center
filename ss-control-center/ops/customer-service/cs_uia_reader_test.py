@@ -254,13 +254,30 @@ foreach ($label in @('Cases requiring attention','Response needed','Reported unr
 $null=Node $page Hyperlink '' 'disabled-link'
 $null=Node $page Text '1'
 $null=Node $page Hyperlink '' 'disabled-link'
-$marker=Node $page Text 'No messages require a response.'
+$panel=Node $page Group '' 'case-panel case-message-panel'
+$container=Node $panel Group '' 'no-messages-container'
+$caption=Node $container Group
+$marker=Node $caption Text 'No messages require a response.'
 $zero=ReadInbox $nodes[$page] $url
 if ($zero.rows.Count -ne 0 -or $zero.counters.responseNeeded -ne 0) { throw 'Expected verified empty inbox' }
+$inline=Node $marker Text 'No messages require a response.'
+$zero=ReadInbox $nodes[$page] $url
+if ($zero.rows.Count -ne 0 -or $zero.counters.responseNeeded -ne 0) { throw 'Rejected nested copy of one label' }
+$nodes[$inline].Parent=$caption
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted two separate labels' }
+catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
+$nodes[$inline].Parent=$marker; $nodes[$container].Class='unrelated'
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted nested text outside the Amazon empty state' }
+catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
+$nodes[$container].Class='no-messages-container'
+$nodes[$panel].Class='case-panel'
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted empty-state copy in another panel' }
+catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
+$nodes[$panel].Class='case-panel case-message-panel'
 $nodes[$pending].Name='1'
 try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted nonzero counter' }
 catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
-$nodes[$pending].Name='0'; $nodes[$marker].Off=$true
+$nodes[$pending].Name='0'; $nodes[$marker].Off=$true; $nodes[$inline].Off=$true
 try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted offscreen empty state' }
 catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
 $body=Node $page Group '' 'message-body-text'

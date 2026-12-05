@@ -175,6 +175,15 @@ function ReadInbox($page, [string]$url, [bool]$strictHit = $false) {
         $empty = @(TextNodes @(Inside $page) | Where-Object {
             -not $_.Off -and $_.Name -cmatch '\A(?:No messages(?: require a response)?|No conversations|All caught up)[.!]?\z'
         })
+        # Chrome exposes Amazon's one empty-state label as both a Text node and its inline child.
+        if ($empty.Count -eq 2 -and $empty[0].Name -ceq 'No messages require a response.' -and
+            $empty[1].Parent -eq $empty[0].Index -and $empty[1].Name -ceq $empty[0].Name) {
+            $containers = @(ScopedClass $page 'no-messages-container' | Where-Object Type -CEQ 'Group')
+            if ($containers.Count -eq 1 -and (HasClass $nodes[$containers[0].Parent] 'case-message-panel') -and
+                $containers[0].Index -lt $empty[0].Index -and $empty[1].Index -lt $containers[0].End) {
+                $empty = @($empty[0])
+            }
+        }
         if ($empty.Count -ne 1 -or $metrics.responseNeeded -ne 0 -or @(ScopedClass $page 'message-body-text').Count) {
             Refuse 'empty_unproven'
         }
