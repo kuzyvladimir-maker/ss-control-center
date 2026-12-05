@@ -211,14 +211,20 @@ function ReadThread($page, [string]$documentText, [string]$readMode = 'thread') 
     $active = One @(ScopedClass $page 'case-list-item' | Where-Object { HasClass $_ 'active' }) 'thread_buyer'
     $activeText = @(TextNodes @(Inside $active))
     if ($activeText.Count -eq 0 -or $activeText[0].Name -cne $buyer.Name) { Refuse 'thread_buyer' }
-    $panel = One @(ScopedClass $page 'case-context' | Where-Object { HasClass $_ 'case-panel' }) 'order_panel'
-    $label = One @(TextNodes @(Inside $panel) | Where-Object Name -CEQ 'Order ID') 'order_label'
-    $order = One @(Inside $panel | Where-Object {
-        $_.Index -gt $label.Index -and $_.Type -ceq 'Hyperlink' -and $_.Name -cmatch '\A[0-9]{3}-[0-9]{7}-[0-9]{7}\z'
-    }) 'order_id'
+    $panels = @(ScopedClass $page 'case-context' | Where-Object { HasClass $_ 'case-panel' })
+    if ($readMode -cnotin @('reply', 'composer')) {
+        # The collector's thread read always requires the order proof.
+        $panel = One $panels 'order_panel'
+        $orderName = (OrderLink $panel).Name
+    }
 
     # Live class (2026-11-29) is 'case-message-view-messages'; the older 'case-messages' stays accepted.
     $history = One @(@(ScopedClass $page 'case-message-view-messages') + @(ScopedClass $page 'case-messages')) 'thread_history'
+    if ($readMode -cin @('reply', 'composer')) {
+        $identity = OrderIdentity $page $panels $history
+        $panel = $identity.panel
+        $orderName = $identity.order
+    }
     $components = @(ScopedClass $history 'message-component')
     $bodies = @(ScopedClass $history 'message-body-text')
     if ($components.Count -eq 0 -or $components.Count -ne $bodies.Count) { Refuse 'message_layout' }
@@ -238,7 +244,7 @@ function ReadThread($page, [string]$documentText, [string]$readMode = 'thread') 
     )
     $controls = @(Inside $page | Where-Object { $_.Type -cin @('Button', 'Hyperlink', 'RadioButton') })
     $thread = @{
-        buyer = $buyer.Name; order = $order.Name; messages = $messages
+        buyer = $buyer.Name; order = $orderName; messages = $messages
         controls = @{
             writeMessage = @($controls | Where-Object Name -CEQ 'Write Message').Count -gt 0
             templates = @($controls | Where-Object Name -CMatch '\A(?:Reply with (?:a )?template|Use (?:a )?template|Templates?)\z').Count -gt 0
@@ -249,6 +255,36 @@ function ReadThread($page, [string]$documentText, [string]$readMode = 'thread') 
         $thread.reply = ReadReply $page $history $buyerNode $active $panel $readMode
     }
     $thread
+}
+
+function OrderLink($panel) {
+    $label = One @(TextNodes @(Inside $panel) | Where-Object Name -CEQ 'Order ID') 'order_label'
+    One @(Inside $panel | Where-Object {
+        $_.Index -gt $label.Index -and $_.Type -ceq 'Hyperlink' -and $_.Name -cmatch '\A[0-9]{3}-[0-9]{7}-[0-9]{7}\z'
+    }) 'order_id'
+}
+
+function OrderIdentity($page, $panels, $history) {
+    # A sender read either proves exactly one order exactly as before, or proves that the case shows
+    # no order identity at all: no 'Order ID' label and no order-shaped name anywhere on the page
+    # outside the buyer's own messages and the case list rows. Anything in between is refused.
+    if ($panels.Count -gt 1) { Refuse 'order_panel' }
+    $rows = @(ScopedClass $page 'case-list-item')
+    $outside = @(Inside $page | Where-Object {
+        $n = $_
+        -not ($n.Index -ge $history.Index -and $n.Index -lt $history.End) -and
+        @($rows | Where-Object { $n.Index -ge $_.Index -and $n.Index -lt $_.End }).Count -eq 0
+    })
+    $labels = @($outside | Where-Object { $_.Name -ceq 'Order ID' })
+    if ($labels.Count -eq 0) {
+        $shaped = @($outside | Where-Object { $_.Name -cmatch '[0-9]{3}-[0-9]{7}-[0-9]{7}' })
+        if ($shaped.Count) { Refuse 'order_label' }
+        $panel = $null
+        if ($panels.Count -eq 1) { $panel = $panels[0] }
+        return @{ panel = $panel; order = $null }
+    }
+    $panel = One $panels 'order_panel'
+    @{ panel = $panel; order = (OrderLink $panel).Name }
 }
 
 function DescribeControl($node) {
@@ -322,7 +358,7 @@ function ReadReply($page, $history, $buyer, $activeRow, $orderPanel, $readMode) 
     for ($i = $history.Parent; $i -gt $page.Index; $i = $nodes[$i].Parent) {
         $node = $nodes[$i]
         if (($activeRow.Index -gt $i -and $activeRow.Index -lt $node.End) -or
-            ($orderPanel.Index -gt $i -and $orderPanel.Index -lt $node.End)) { break }
+            ($null -ne $orderPanel -and $orderPanel.Index -gt $i -and $orderPanel.Index -lt $node.End)) { break }
         if ($buyer.Index -le $i -or $buyer.Index -ge $node.End) { continue }
         if (@($wanted | Where-Object { $_.Index -le $i -or $_.Index -ge $node.End }).Count) { continue }
         $container = $node

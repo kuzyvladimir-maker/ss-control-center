@@ -24,6 +24,9 @@ STATE = worker.ROOT / '.state/cs-reply-uia'
 SAFE_PHASES = {'preflight', 'focus', 'locate', 'precheck'}
 ORDER_ID = re.compile(r'[0-9]{3}-[0-9]{7}-[0-9]{7}')
 TASK_ID = re.compile(r'[A-Za-z0-9_-]{1,100}')
+# A pre-sale (orderless) Amazon case: the hub proves this UUID from the original Amazon
+# envelope. Seller Central shows the same case as the exact 'cc=<uuid>' of the inbox route.
+CASE_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 
 class Refused(ValueError):
@@ -62,11 +65,17 @@ def validate_task(task):
             and TASK_ID.fullmatch(task['id']), 'invalid_task_id')
     require(task.get('kind') == 'SEND' and type(task.get('storeIndex')) is int
             and task['storeIndex'] == 1, 'invalid_task_store_or_kind')
-    require(isinstance(task.get('amazonOrderId'), str)
-            and ORDER_ID.fullmatch(task['amazonOrderId']), 'invalid_order')
     payload = task.get('payload')
-    require(isinstance(payload, dict) and uia.string(payload.get('buyerName'))
-            and uia.string(payload.get('body'), 100_000), 'invalid_approved_payload')
+    require(isinstance(payload, dict), 'invalid_approved_payload')
+    order = task.get('amazonOrderId')
+    if order is None:
+        # Orderless only with an exact, canonical case key. Nothing else stands in for an order.
+        case = payload.get('caseKey')
+        require(isinstance(case, str) and CASE_UUID.fullmatch(case), 'invalid_case_key')
+    else:
+        require(isinstance(order, str) and ORDER_ID.fullmatch(order), 'invalid_order')
+    require(uia.string(payload.get('buyerName')) and uia.string(payload.get('body'), 100_000),
+            'invalid_approved_payload')
     require(payload.get('attachments', []) == [], 'attachments_unsupported')
     require('\x00' not in payload['body'] and sha(payload['body']) == task.get('bodySha256'),
             'approved_hash_mismatch')
@@ -351,10 +360,12 @@ class Reply:
     def __init__(self, task, desktop, path, state, mode, permit=None, switch=mode_switch):
         self.task, self.desktop, self.path, self.state = task, desktop, path, state
         self.mode, self.permit, self.switch = mode, permit, switch
-        self.order = task['amazonOrderId']
+        self.order = task.get('amazonOrderId')
         self.buyer = task['payload']['buyerName']
         self.body = task['payload'].get('body')
-        self.case_key = None
+        # Orderless: the live route must show exactly the case the hub proved from Amazon's mail.
+        self.case_uuid = task['payload'].get('caseKey') if self.order is None else None
+        self.case_key = None if self.case_uuid is None else 'cc=' + self.case_uuid
         self.history = None
         self.started = time.monotonic()
         self.result = {'timings': {}}
@@ -370,6 +381,9 @@ class Reply:
         reply = snapshot['reply']
         require(snapshot['buyer'] == self.buyer and snapshot['order'] == self.order
                 and (self.case_key is None or reply['caseKey'] == self.case_key), 'thread_identity_mismatch')
+        # Defence in depth: an orderless task is never satisfied by any order thread or other case.
+        require(self.order is not None or (snapshot['order'] is None and self.case_key is not None
+                                           and reply['caseKey'] == self.case_key), 'thread_identity_mismatch')
         return snapshot
 
     def precheck(self, snap):
@@ -379,9 +393,9 @@ class Reply:
         text = answers.get('text') if isinstance(answers, dict) else None
         expected = ' '.join(text.split()) if isinstance(text, str) else ''
         last = next((' '.join(m['text'].split()) for m in reversed(messages) if m['author'] == 'buyer'), '')
-        require(expected and (last == expected or
-                              (min(len(last), len(expected)) >= 25 and (last in expected or expected in last))),
-                'last_buyer_message_differs')
+        # Orderless cases have no order to anchor them, so only the exact normalized text counts.
+        fuzzy = self.order is not None and min(len(last), len(expected)) >= 25 and (last in expected or expected in last)
+        require(expected and (last == expected or fuzzy), 'last_buyer_message_differs')
         require(not any(norm(self.body) in norm(m['text']) for m in messages), 'approved_body_already_present')
         require(messages[-1]['author'] == 'buyer', 'seller_already_last')
         require(self.history is None or messages == self.history, 'thread_history_changed')
@@ -444,9 +458,10 @@ class Reply:
         original = snap['reply'][name]
         trace = self.result.setdefault('fit', {}).setdefault(name, [])
         method = 'ScrollItemPattern' if self.desktop.scroll_item(mode, snap, name) else 'ScrollItemPattern unavailable'
-        # A fixed overlay can still cover Send after the conversation pane has
-        # finished scrolling. Reflow our tab and hit-test the same button again.
-        attempts = 5 + (worker.UIA_ZOOM_OUT_MAX if name == 'send' else 0)
+        # The history can have no safe wheel point when the composer covers it.
+        # Reflow our bound tab, then re-read the case and hit-test the exact control.
+        zooms = 0
+        attempts = 5 + worker.UIA_ZOOM_OUT_MAX
         for step in range(attempts):
             snap = self.scoped(mode, foreground=True)
             after = snap['reply'][name]
@@ -456,14 +471,14 @@ class Reply:
             if control is not None:
                 return snap, control
             original = after
-            if step < 4:
-                coordinates = snap['reply']['wheelPoint']
-                require(coordinates is not None, 'thread_pane_not_hit_tested')
+            coordinates = snap['reply']['wheelPoint']
+            if step < 4 and coordinates is not None:
                 self.desktop.wheel((coordinates['x'], coordinates['y']))
                 method = 'mouse wheel'
             elif step + 1 < attempts:
-                if not self.desktop.zoom_out():
+                if zooms >= worker.UIA_ZOOM_OUT_MAX or not self.desktop.zoom_out():
                     break
+                zooms += 1
                 method = 'zoom out'
         raise Refused(name + '_center_not_hit_tested')
 
@@ -490,6 +505,7 @@ class Reply:
         self.locate(inbox)
         self.mark('precheck')
         snap = self.first_thread()
+        require(self.case_uuid is None or snap['reply']['caseKey'] == self.case_key, 'thread_identity_mismatch')
         self.case_key = snap['reply']['caseKey']
         self.history = snap['messages']
         self.check_history(snap)
@@ -554,8 +570,10 @@ class Reply:
         old_document = snap['documentKey']
         self.mark('permit_requested', permitRequested=True)
         try:
+            # The permit names the same identity as the task: an order, or the proven case key.
+            identity = dict(order_id=self.order) if self.order is not None else dict(case_key=self.case_uuid)
             permit = self.permit(task_id=self.task['id'], claim_token=self.state['claimToken'],
-                                 order_id=self.order, body_sha256=self.task['bodySha256'])
+                                 body_sha256=self.task['bodySha256'], **identity)
             arrived = time.monotonic()
             issued, expiry = timestamp(permit['issuedAt']), timestamp(permit['expiresAt'])
             require(uia.string(permit.get('permit'), 4096) and permit['ttlSeconds'] == 30
@@ -590,8 +608,9 @@ class Reply:
         trace = self.result.setdefault('verifyTrace', [])
 
         def proven(observed_at, left):
+            identity = dict(orderId=self.order) if self.order is not None else dict(caseKey=self.case_uuid)
             self.result['sentVerification'] = dict(
-                source='seller_central_screen', method='uia_read', storeIndex=1, orderId=self.order,
+                source='seller_central_screen', method='uia_read', storeIndex=1, **identity,
                 bodySha256=self.task['bodySha256'], sentAt=sent_at, observedAt=observed_at,
                 sellerMessageVisible=True, followsBuyerMessage=True, afterReload=True,
                 processingResponse=False, leftResponseNeeded=left,

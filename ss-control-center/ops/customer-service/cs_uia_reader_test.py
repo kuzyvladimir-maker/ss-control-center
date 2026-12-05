@@ -262,3 +262,126 @@ ConvertTo-Json -InputObject $result -Depth 9 -Compress
         self.assertTrue(result['inbox']['rows'][0]['overSla'])
         self.assertEqual(result['thread']['messages'], THREAD['messages']+[dict(THREAD['messages'][0], author='seller')])
         self.assertEqual(result['thread']['controls'], THREAD['controls'])
+
+
+CASE_UUID = '24b68df4-45f8-422e-9c1a-0123456789ab'
+
+
+class OrderlessEnvelopeTest(unittest.TestCase):
+    """Pre-sale questions have no order. Only the sender's reply/composer reads may report one,
+    and only bound to a canonical lowercase UUID case key."""
+
+    def reply_data(self, order=None, case='cc=' + CASE_UUID):
+        data = dict(THREAD, order=order, tabKey='0,1', documentKey='0,4', foreground=True,
+                    reply=dict(caseKey=case, processing=False, write=None, field=None, send=None, value=None,
+                               wheelPoint=None, scope=None, close=None, scrolled=False))
+        return copy.deepcopy(data)
+
+    def test_orderless_reply_requires_canonical_uuid_case_key(self):
+        uia.validate(dict(id='r', mode='reply', data=self.reply_data()), 'r', 'reply')
+        uia.validate(dict(id='r', mode='reply', data=self.reply_data(ORDER, 'cc=fixture')), 'r', 'reply')
+        for case in ('cc=' + CASE_UUID.upper(), 'cc=fixture', 'cc=' + CASE_UUID.replace('-', ''),
+                     'cc=' + CASE_UUID + 'a', 'cc={' + CASE_UUID + '}'):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'UIA result invalid: reply'):
+                uia.validate(dict(id='r', mode='reply', data=self.reply_data(None, case)), 'r', 'reply')
+
+    def test_collector_thread_read_keeps_the_strict_order_proof(self):
+        for order in (None, '', 'none'):
+            with self.subTest(order=order), self.assertRaisesRegex(ValueError, 'thread identity'):
+                uia.validate(dict(id='t', mode='thread', data=dict(THREAD, order=order)), 't', 'thread')
+
+    def test_orderless_scroll_scope_requires_the_uuid_case_key(self):
+        scope = dict(buyer='Fixture buyer', order=None, tabKey='0,1', documentKey='0,4',
+                     caseKey='cc=fixture', control='write')
+        for change in (dict(), dict(order=''), dict(caseKey='cc=' + CASE_UUID.upper())):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'scroll scope'):
+                uia.read('reply', guard=lambda session: None, scroll=dict(scope, **change))
+        # A canonical case key passes the scope check and reaches the guarded transport.
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, 'STATE', Path(folder)), \
+                patch.object(worker, 'winrm_session', side_effect=RuntimeError('transport reached')):
+            with self.assertRaisesRegex(RuntimeError, 'transport reached'):
+                uia.read('reply', guard=lambda session: None, scroll=dict(scope, caseKey='cc=' + CASE_UUID))
+
+
+@unittest.skipUnless(PWSH, 'PowerShell executable unavailable for synthetic UIA parser fixture')
+class PowerShellOrderlessTest(unittest.TestCase):
+    def test_orderless_thread_identity_on_synthetic_tree(self):
+        code = r"""
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$tokens=$null; $errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($env:CS_TEST_READER,[ref]$tokens,[ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+foreach ($statement in $ast.EndBlock.Statements) {
+  if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -or
+      $statement.Extent.Text.StartsWith('$datePattern = ')) { . ([scriptblock]::Create($statement.Extent.Text)) }
+}
+function CenterHitsRow($row) { return $true }
+function WheelPoint($history) { return $null }
+function DescribeControl($node) { return @{ name = $node.Name } }
+$scrollTargets=@{}
+$match=@{ url='https://sellercentral.amazon.com/messaging/inbox?cc=24b68df4-45f8-422e-9c1a-0123456789ab&fi=responseNeeded' }
+$nodes=[Collections.Generic.List[object]]::new()
+function Node([int]$parent,[string]$type,[string]$name='', [string]$class='') {
+  $index=$nodes.Count
+  $nodes.Add([pscustomobject]@{Index=$index;End=$index+1;Parent=$parent;Type=$type;Name=$name;Class=$class;Off=$false;
+    Rect=[pscustomobject]@{X=100;Y=400;Width=210;Height=45;IsEmpty=$false}})
+  for ($i=$parent; $i -ge 0; $i=$nodes[$i].Parent) { $nodes[$i].End=$nodes.Count }
+  $index
+}
+$text='Is shipping free for 111-1111111-1111111 sized packs?'
+function Tree([string]$variant) {
+  $nodes.Clear()
+  $page=Node -1 Group '' 'cases-inbox'
+  $row=Node $page Hyperlink '' 'case-list-item link-action active'
+  $null=Node $row Text 'Fixture buyer'
+  $null=Node $row Text 'Nov 29, 2026'
+  $null=Node $row Text 'Preview 999-9999999-9999999'
+  $null=Node $row Text 'Over SLA'
+  if ($variant -cin @('panel', 'stray', 'label', 'ordered', 'two')) {
+    $panel=Node $page Group '' 'case-panel case-context'
+    $null=Node $panel Text 'Buyer details'
+    if ($variant -ceq 'stray') { $null=Node $panel Text '000-1234567-1234567' }
+    if ($variant -cin @('label', 'ordered')) { $null=Node $panel Text 'Order ID' }
+    if ($variant -ceq 'ordered') { $null=Node $panel Hyperlink '000-1234567-1234567' }
+  }
+  if ($variant -ceq 'two') { $null=Node $page Group '' 'case-context case-panel' }
+  $thread=Node $page Group '' 'case-panel case-message-panel'
+  $header=Node $thread Group '' 'buyer-name'
+  $null=Node $header Text 'Fixture buyer'
+  $history=Node $thread Group '' 'case-message-view-messages'
+  $message=Node $history Group '' 'message-component received-message-component'
+  $null=Node $message Text 'Nov 29, 2026 1:21 PM'
+  $body=Node $message Group '' 'message-body-text'
+  $null=Node $body Text $text
+  $null=Node $thread Button 'Write Message'
+  $nodes[$page]
+}
+function Refusal([string]$variant, [string]$mode) {
+  try { $null=ReadThread (Tree $variant) $text $mode; return 'accepted' }
+  catch { if ($_.Exception.Message -cmatch '\ASCUIA:([a-z_]+)\z') { return $Matches[1] }; throw }
+}
+$result=[ordered]@{
+  none=ReadThread (Tree 'none') $text 'reply'
+  panel=ReadThread (Tree 'panel') $text 'reply'
+  ordered=ReadThread (Tree 'ordered') $text 'reply'
+  refusals=[ordered]@{
+    stray=Refusal 'stray' 'reply'; label=Refusal 'label' 'reply'; two=Refusal 'two' 'reply'
+    threadNone=Refusal 'none' 'thread'; threadPanel=Refusal 'panel' 'thread'
+  }
+}
+ConvertTo-Json -InputObject $result -Depth 9 -Compress
+"""
+        command = base64.b64encode(code.encode('utf-16le')).decode()
+        process = subprocess.run([PWSH, '-NoProfile', '-NonInteractive', '-EncodedCommand', command],
+                                 env={**os.environ, 'CS_TEST_READER': str(Path(__file__).with_name('uia')/'sc_reader.ps1')},
+                                 capture_output=True, text=True, timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        for name in ('none', 'panel'):
+            self.assertIsNone(result[name]['order'])
+            self.assertEqual(result[name]['reply']['caseKey'], 'cc=' + CASE_UUID)
+            self.assertEqual(result[name]['reply']['write'], {'name': 'Write Message'})
+        self.assertEqual(result['ordered']['order'], ORDER)
+        self.assertEqual(result['refusals'], dict(stray='order_label', label='order_id', two='order_panel',
+                                                  threadNone='order_panel', threadPanel='order_label'))

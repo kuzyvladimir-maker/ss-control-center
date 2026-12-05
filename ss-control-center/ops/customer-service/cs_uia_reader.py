@@ -62,6 +62,17 @@ def control(value, types, name=None):
     rectangle(value['rect'], allow_empty=True)
 
 
+ORDER = r'[0-9]{3}-[0-9]{7}-[0-9]{7}'
+# An orderless (pre-sale) case is bound only by its canonical lowercase UUID route key.
+ORDERLESS_CASE = r'cc=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+
+
+def thread_order(order, mode):
+    # The collector's 'thread' read keeps the strict order proof; only the sender's reply and
+    # composer reads may report a thread whose page shows no order identity at all.
+    return (isinstance(order, str) and re.fullmatch(ORDER, order)) or (order is None and mode in ('reply', 'composer'))
+
+
 def runtime_id(value):
     return isinstance(value, str) and re.fullmatch(r'-?[0-9]+(?:,-?[0-9]+){1,20}', value)
 
@@ -102,8 +113,7 @@ def validate(raw, request_id, mode):
             rectangle(row['rect'])
     else:
         require(keys(data, 'buyer', 'order', 'messages', 'controls', *extra, *(['reply'] if extended else [])), 'thread')
-        require(string(data['buyer']) and isinstance(data['order'], str)
-                and re.fullmatch(r'[0-9]{3}-[0-9]{7}-[0-9]{7}', data['order']), 'thread identity')
+        require(string(data['buyer']) and thread_order(data['order'], mode), 'thread identity')
         controls, messages = data['controls'], data['messages']
         require(keys(controls, 'writeMessage', 'templates', 'resolve')
                 and all(type(v) is bool for v in controls.values()), 'thread controls')
@@ -117,6 +127,7 @@ def validate(raw, request_id, mode):
         reply = data['reply']
         require(keys(reply, 'caseKey', 'processing', 'write', 'field', 'send', 'value', 'wheelPoint', 'scope', 'close', 'scrolled')
                 and isinstance(reply['caseKey'], str) and re.fullmatch(r'cc=[A-Za-z0-9%_.:-]{1,200}', reply['caseKey'])
+                and (data['order'] is not None or re.fullmatch(ORDERLESS_CASE, reply['caseKey']))
                 and type(reply['processing']) is bool and type(reply['scrolled']) is bool, 'reply')
         wheel = reply['wheelPoint']
         require(wheel is None or (keys(wheel, 'x', 'y') and
@@ -186,9 +197,11 @@ def read(mode, own_rdp=False, *, guard=None, scroll=None):
         require(guard is not None and not own_rdp
                 and keys(scroll, 'buyer', 'order', 'tabKey', 'documentKey', 'caseKey', 'control')
                 and string(scroll['buyer'])
-                and re.fullmatch(r'[0-9]{3}-[0-9]{7}-[0-9]{7}', scroll['order'])
                 and all(runtime_id(scroll[key]) for key in ('tabKey', 'documentKey'))
+                and isinstance(scroll['caseKey'], str)
                 and re.fullmatch(r'cc=[A-Za-z0-9%_.:-]{1,200}', scroll['caseKey'])
+                and ((isinstance(scroll['order'], str) and re.fullmatch(ORDER, scroll['order']))
+                     or (scroll['order'] is None and re.fullmatch(ORDERLESS_CASE, scroll['caseKey'])))
                 and ((mode == 'reply' and scroll['control'] == 'write')
                      or (mode == 'composer' and scroll['control'] in ('field', 'send'))), 'scroll scope')
     digest = file_digest(READER)
@@ -213,6 +226,13 @@ def read(mode, own_rdp=False, *, guard=None, scroll=None):
         start = f"""
 {names}
 $t=Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK}'
+# The reader publishes its result before the scheduled launcher exits.
+# Only wait for that read to finish. Never start a second instance.
+$idleUntil=[DateTime]::UtcNow.AddSeconds(3)
+while ($t.State -eq 'Running' -and [DateTime]::UtcNow -lt $idleUntil) {{
+  Start-Sleep -Milliseconds 200
+  $t=Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK}'
+}}
 if ($t.State -ne 'Ready' -or @($t.Actions).Count -ne 1 -or @($t.Triggers | Where-Object {{ $_ }}).Count) {{
   throw 'Reader task is not ready'
 }}

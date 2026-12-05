@@ -496,6 +496,21 @@ class ReplyTest(unittest.TestCase):
         self.assert_stopped('control_missing_or_disabled', 'FAILED')
         self.permit.assert_not_called()
 
+    def test_field_with_no_safe_wheel_point_reflows_the_same_verified_conversation(self):
+        original_read = self.desktop.read
+        def covered(mode):
+            snap = original_read(mode)
+            if mode == 'composer' and 'zoom_out' not in self.desktop.events:
+                snap['reply']['wheelPoint'] = None
+                snap['reply']['field']['rect'] = dict(RECT, centerHitsRow=False)
+            return snap
+        self.desktop.sent = SELLER
+        with patch.object(self.desktop, 'read', side_effect=covered):
+            result = self.execute()
+        self.assertEqual(result['outcome'], 'DONE')
+        self.assertTrue(result['result']['fit']['field'][-1]['after']['centerHitsRow'])
+        self.assertEqual(self.desktop.events.count('Send'), 1)
+
     def test_send_under_overlay_requires_a_fresh_hit_test_after_zoom(self):
         self.desktop.send_covered = True
         self.desktop.sent = SELLER
@@ -767,3 +782,144 @@ class ComposerEnvelopeTest(unittest.TestCase):
             changed['data']['reply'][field][key] = value
             with self.assertRaises(ValueError):
                 reader.validate(changed, 'request', 'composer')
+
+
+CASE_UUID = '24b68df4-45f8-422e-9c1a-0123456789ab'
+PRESALE_TEXT = 'Is shipping free on this listing if I order two packs?'
+ORDERLESS = dict(TASK, id='presale-task', amazonOrderId=None,
+                 payload=dict(TASK['payload'], caseKey=CASE_UUID, answers=dict(text=PRESALE_TEXT)))
+
+
+class OrderlessDesktop(FakeDesktop):
+    def __init__(self):
+        super().__init__()
+        self.order = None
+        self.case = 'cc=' + CASE_UUID
+        self.messages = [dict(BUYER, text=PRESALE_TEXT)]
+
+
+class OrderlessReplyTest(ReplyTest):
+    """Approved pre-sale questions: the proven Amazon case key replaces the order. Every inherited
+    sender guard runs again against an orderless task and an orderless Seller Central thread."""
+
+    def setUp(self):
+        super().setUp()
+        module = sys.modules[__name__]
+        for name, value in (('FakeDesktop', OrderlessDesktop), ('TASK', ORDERLESS),
+                            ('BUYER', dict(BUYER, text=PRESALE_TEXT))):
+            patcher = patch.object(module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.desktop = OrderlessDesktop()
+
+    def execute(self, mode='live', task=ORDERLESS):
+        return super().execute(mode, task)
+
+    def test_sends_once_with_case_key_permit_and_proof(self):
+        self.desktop.sent = SELLER
+        result = self.execute()
+        self.assertEqual((result['outcome'], result['error']), ('DONE', None))
+        self.assertEqual(self.desktop.events.count('Send'), 1)
+        self.permit.assert_called_once_with(task_id='presale-task', claim_token='fixture-token',
+                                            body_sha256=TASK['bodySha256'], case_key=CASE_UUID)
+        proof = result['result']['sentVerification']
+        self.assertEqual(proof['caseKey'], CASE_UUID)
+        self.assertNotIn('orderId', proof)
+        self.assertEqual(json.loads(self.path.read_text())['evidence']['caseKey'], CASE_UUID)
+
+    def test_wrong_case_uuid_never_opens_the_composer(self):
+        for case in ('cc=' + CASE_UUID[:-1] + 'c', 'cc=' + CASE_UUID.upper(), 'cc=' + CASE_UUID + '&x'):
+            with self.subTest(case=case):
+                self.desktop = OrderlessDesktop()
+                self.desktop.case = case
+                self.assert_stopped('thread_identity_mismatch')
+                self.assertNotIn('Write Message', self.desktop.events)
+                self.permit.assert_not_called()
+
+    def test_case_key_change_after_scroll_is_refused(self):
+        self.desktop.write_offscreen = True
+        self.desktop.on_scroll = lambda: setattr(self.desktop, 'case', 'cc=' + CASE_UUID.replace('24b6', '24b7'))
+        self.assert_stopped('thread_identity_mismatch')
+        self.assertNotIn('Write Message', self.desktop.events)
+
+    def test_thread_with_an_order_is_not_a_presale_case(self):
+        self.desktop.order = ORDER
+        self.assert_stopped('thread_identity_mismatch')
+        self.assertNotIn('Write Message', self.desktop.events)
+
+    def test_only_the_exact_normalized_last_buyer_text_counts(self):
+        for actual, code in [(PRESALE_TEXT + ' Thanks', 'last_buyer_message_differs'),
+                             (PRESALE_TEXT[:-1], 'last_buyer_message_differs'),
+                             (PRESALE_TEXT.replace(' ', '\n  '), None)]:
+            with self.subTest(actual=actual):
+                reply = sender.Reply(ORDERLESS, self.desktop, self.path, self.state, 'live')
+                snapshot = self.desktop.read('reply')
+                snapshot['messages'] = [dict(BUYER, text=actual)]
+                if code is None:
+                    reply.precheck(snapshot)
+                else:
+                    with self.assertRaisesRegex(sender.Refused, code):
+                        reply.precheck(snapshot)
+
+    def test_newer_buyer_message_or_reply_refuses(self):
+        self.desktop.messages.append(dict(BUYER, text='One more question'))
+        self.assert_stopped('last_buyer_message_differs')
+        self.desktop = OrderlessDesktop()
+        self.desktop.messages.append(dict(SELLER, text='Earlier answer'))
+        self.assert_stopped('seller_already_last')
+
+    # Inherited order-only expectations do not apply to orderless tasks.
+    def test_exact_order_identity(self):
+        self.desktop.order = '111-1234567-1234567'
+        self.assert_stopped('thread_identity_mismatch')
+
+    def test_whitespace_and_minimum_length_for_containment(self):
+        self.skipTest('orderless tasks accept only exact normalized text')
+
+    def test_latest_buyer_message_must_match(self):
+        self.desktop.messages.append(dict(BUYER, text='Fixture follow-up'))
+        self.assert_stopped('last_buyer_message_differs')
+
+    def test_both_scroll_paths_reverify_order(self):
+        self.skipTest('covered by test_case_key_change_after_scroll_is_refused')
+
+
+class OrderIdentityTaskTest(unittest.TestCase):
+    def test_orderless_task_requires_a_canonical_case_uuid(self):
+        sender.validate_task(ORDERLESS)
+        without = {k: v for k, v in ORDERLESS.items() if k != 'amazonOrderId'}
+        sender.validate_task(without)
+        for case in (None, '', CASE_UUID.upper(), 'cc=' + CASE_UUID, '{' + CASE_UUID + '}',
+                     CASE_UUID.replace('-', ''), CASE_UUID + '0', 123):
+            with self.subTest(case=case), self.assertRaisesRegex(sender.Refused, 'invalid_case_key'):
+                sender.validate_task(dict(ORDERLESS, payload=dict(ORDERLESS['payload'], caseKey=case)))
+
+    def test_absent_or_malformed_order_is_never_orderless(self):
+        for order in ('', 'none', '000-1234567', 0, False):
+            with self.subTest(order=order), self.assertRaisesRegex(sender.Refused, 'invalid_order'):
+                sender.validate_task(dict(ORDERLESS, amazonOrderId=order))
+
+    def test_ordered_task_keeps_order_permit_and_proof(self):
+        desktop = FakeDesktop()
+        desktop.sent = SELLER
+        permit = Mock(return_value=PERMIT)
+        with tempfile.TemporaryDirectory() as folder, patch.object(sender.time, 'sleep'):
+            task = dict(TASK, payload=dict(TASK['payload'], caseKey=CASE_UUID))
+            result = sender.Reply(task, desktop, Path(folder) / 's.json', dict(claimToken='t'), 'live',
+                                  permit, Mock(return_value='live')).run()
+        self.assertEqual(result['outcome'], 'DONE')
+        permit.assert_called_once_with(task_id=TASK['id'], claim_token='t', body_sha256=TASK['bodySha256'],
+                                       order_id=ORDER)
+        proof = result['result']['sentVerification']
+        self.assertEqual(proof['orderId'], ORDER)
+        self.assertNotIn('caseKey', proof)
+
+    def test_ordered_task_refuses_a_thread_without_an_order(self):
+        desktop = FakeDesktop()
+        desktop.order = None
+        desktop.case = 'cc=' + CASE_UUID
+        with tempfile.TemporaryDirectory() as folder, patch.object(sender.time, 'sleep'):
+            result = sender.Reply(TASK, desktop, Path(folder) / 's.json', dict(claimToken='t'), 'live',
+                                  Mock(), Mock(return_value='live')).run()
+        self.assertEqual(result['error'], 'thread_identity_mismatch')
+        self.assertNotIn('Write Message', desktop.events)

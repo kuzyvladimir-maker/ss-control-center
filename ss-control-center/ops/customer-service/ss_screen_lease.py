@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exclusive Salutem screen ownership. No browser access, credentials or sends."""
-import argparse, contextlib, fcntl, json, os, pathlib, re, time
+import argparse, contextlib, fcntl, json, os, pathlib, re, shlex, subprocess, time
 ROOT = pathlib.Path(os.environ.get('SS_SCREEN_LEASE_DIR', '/run/ss-screen'))
 @contextlib.contextmanager
 def locked():
@@ -22,6 +22,22 @@ def guard(owner, mode=None):
         raise ValueError('SS screen lease required; no automatic takeover. Inspect ss_screen_lease.py status.')
     return x
 
+def finish_owned_rdp(owner):
+    """A worker's RDP connection may outlive its job. Close it before publishing a free screen."""
+    unit = 'ss-hands-rdp.service'
+    def state():
+        result = subprocess.run(['systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'Environment'],
+                                check=True, capture_output=True, text=True, timeout=10)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    info = state()
+    if info.get('ActiveState') in ('inactive', 'failed'):
+        return
+    if 'SS_SCREEN_OWNER=' + owner not in shlex.split(info.get('Environment', '')):
+        return
+    subprocess.run(['systemctl', 'stop', unit], check=True, capture_output=True, timeout=35)
+    if state().get('ActiveState') not in ('inactive', 'failed'):
+        raise ValueError('Owned RDP transport is still running; screen lease retained')
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('action',choices=['acquire','release','check','status']);p.add_argument('--owner',default=os.environ.get('SS_SCREEN_OWNER',''));p.add_argument('--mode',choices=['native','worker']);p.add_argument('--seconds',type=int,default=14400);a=p.parse_args()
     with locked():
@@ -37,7 +53,8 @@ def main():
         else:
             x=read()
             if not x or x['owner']!=a.owner:raise ValueError('Only the current owner may release')
+            if x['mode']=='worker': finish_owned_rdp(a.owner)
             (ROOT/'owner.json').unlink();print('released')
 if __name__=='__main__':
     try: main()
-    except (ValueError,OSError) as e: print(str(e),file=__import__('sys').stderr);raise SystemExit(75)
+    except (ValueError,OSError,subprocess.SubprocessError) as e: print(str(e),file=__import__('sys').stderr);raise SystemExit(75)
