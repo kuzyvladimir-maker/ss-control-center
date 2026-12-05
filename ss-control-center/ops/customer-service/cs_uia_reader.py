@@ -233,8 +233,11 @@ def read(mode, own_rdp=False, *, guard=None, scroll=None):
         except BlockingIOError:
             raise ValueError('UIA reader is already in use') from None
         session = winrm_session()
-        expires = int(time.time()) + TTL_SECONDS
-        deadline = time.monotonic() + TTL_SECONDS
+        # A full, read-only composer snapshot can exceed 40 seconds on the live
+        # Windows host. The registered reader caps requests at 60 seconds.
+        ttl = 55 if mode == 'composer' and scroll is None else TTL_SECONDS
+        expires = int(time.time()) + ttl
+        deadline = time.monotonic() + ttl
         request = dict(id=request_id, mode=mode, expires=expires)
         if scroll is not None:
             request['scroll'] = scroll

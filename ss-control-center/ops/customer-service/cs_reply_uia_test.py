@@ -352,6 +352,20 @@ class ReplyTest(unittest.TestCase):
         self.assertEqual(self.desktop.value, '')
         self.assertEqual(result['result']['phase'], 'fill')
         self.assertNotIn('sendClickedAt', result['result'])
+        self.assertFalse(result['result'].get('readbackMatched', False))
+
+    def test_cleanup_recovers_exact_readback_after_expired_paste_read(self):
+        original = self.desktop.read
+        def read(mode):
+            if mode == 'composer' and self.desktop.events[-1] == 'paste':
+                self.desktop.events.append('expired')
+                raise ValueError('UIA request expired without a current result')
+            return original(mode)
+        with patch.object(self.desktop, 'read', side_effect=read):
+            result = self.assert_stopped('UIA request expired without a current result', 'FAILED')['result']
+        self.assertTrue(result['readbackMatched'] and result['fieldEmpty'] and result['tabClosed'])
+        self.assertIn('paste_verified', result['timings'])
+        self.permit.assert_not_called()
 
     def test_unproven_clear_is_draft_left(self):
         self.desktop.fail_clear = True
@@ -727,6 +741,20 @@ class SupervisedTest(unittest.TestCase):
 
 
 class ConnectedGuardTest(unittest.TestCase):
+    def test_expired_snapshot_gets_a_new_guarded_read_only(self):
+        desktop = sender.Desktop(Path('/tmp'))
+        desktop.tab = '0,1'
+        expired = ValueError('UIA request expired without a current result')
+        with patch.object(reader, 'read', side_effect=[expired, {'tabKey': '0,2'}]) as read, patch.object(sender.time, 'sleep'):
+            with self.assertRaisesRegex(sender.Refused, 'browser_tab_changed'):
+                desktop.read('composer')
+            self.assertEqual(read.call_count, 2)
+            self.assertTrue(all(call.kwargs['guard'] == desktop.guard for call in read.call_args_list))
+        with patch.object(reader, 'read', side_effect=expired) as read:
+            with self.assertRaisesRegex(ValueError, 'expired'):
+                desktop.read('composer', scroll={'control': 'send'})
+            read.assert_called_once()
+
     def test_transient_thread_text_requires_a_fresh_complete_read(self):
         desktop = sender.Desktop(Path('/tmp'))
         desktop.tab = '0,1'

@@ -728,22 +728,23 @@ namespace SSCC {
         }
         if ($Mode -cin @('reply-inbox', 'reply', 'composer', 'tab')) {
             $tabType = $condition::new($ae::ControlTypeProperty, $type::TabItem)
+            $selectedProperty = [System.Windows.Automation.AutomationProperty]::LookupById(30079)
+            $targetHandle = $target.Current.NativeWindowHandle
             $selected = @(
                 foreach ($tab in $target.FindAll($scope::Descendants, $tabType)) {
+                    if ($tab.GetCurrentPropertyValue($selectedProperty) -ne $true) { continue }
                     $parent = $tab
                     $isChromeTab = $false
                     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
                     for ($i = 0; $null -ne $parent -and $i -lt 32; $i++) {
                         if ($parent.Current.ControlType -eq $type::Document -or
                             $parent.Current.ClassName -ceq 'Chrome_RenderWidgetHostHWND') { break }
-                        if ($parent.Current.NativeWindowHandle -eq $target.Current.NativeWindowHandle) {
+                        if ($parent.Current.NativeWindowHandle -eq $targetHandle) {
                             $isChromeTab = $true
                             break
                         }
                         $parent = $walker.GetParent($parent)
                     }
-                    # UIA_SelectionItemIsSelectedPropertyId (30079). Read the property only.
-                    $selectedProperty = [System.Windows.Automation.AutomationProperty]::LookupById(30079)
                     if ($isChromeTab -and $tab.GetCurrentPropertyValue($selectedProperty) -eq $true) { $tab }
                 }
             )

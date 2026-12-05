@@ -280,7 +280,7 @@ class Desktop:
                 snap = uia.read(mode, guard=self.guard, scroll=scroll)
                 break
             except ValueError as exc:
-                retryable = str(exc) == 'UIA WinRM command failed' or (
+                retryable = str(exc) in ('UIA WinRM command failed', 'UIA request expired without a current result') or (
                     mode in ('reply', 'composer') and str(exc) == 'UIA refused: message_text')
                 if scroll is not None or not retryable or attempt == 2:
                     raise
@@ -529,6 +529,12 @@ class Reply:
 
     def clear_draft(self):
         snap = self.scoped('composer', foreground=True)
+        # A slow first read after paste can expire. The cleanup read can still
+        # prove the exact draft in the original conversation before we erase it.
+        if (self.state.get('phase') == 'paste_intent' and snap['messages'] == self.history
+                and not snap['reply']['processing'] and norm(snap['reply']['value']) == norm(self.body)):
+            self.result['readbackMatched'] = True
+            self.mark('paste_verified')
         if snap['reply']['value'] != '':
             field = snap['reply']['field']
             if not field['focused']:
