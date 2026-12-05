@@ -241,6 +241,32 @@ foreach ($u in @('sellercentral.amazon.com/messaging/inbox?cc=1&fi=all',
   if (InboxFilter $u) { throw ('Accepted ' + $u) }
 }
 $inboxOnCase=ReadInbox $nodes[$page] 'sellercentral.amazon.com/messaging/inbox?cc=1&fi=responseNeeded'
+# The empty inbox has an explicit message. A nonzero counter, a hidden
+# message, or a buyer quoting that text must not close the queue.
+$nodes.Clear()
+$page=Node -1 Group '' 'cases-inbox'
+$card=Node $page Group '' 'kpi-card'
+foreach ($label in @('Cases requiring attention','Response needed','Reported unresolved','Cases resolved','Cases resolved today')) {
+  $null=Node $card Text $label
+  $v=Node $card Text '0'
+  if ($label -ceq 'Response needed') { $pending=$v }
+}
+$null=Node $page Hyperlink '' 'disabled-link'
+$null=Node $page Text '1'
+$null=Node $page Hyperlink '' 'disabled-link'
+$marker=Node $page Text 'No messages require a response.'
+$zero=ReadInbox $nodes[$page] $url
+if ($zero.rows.Count -ne 0 -or $zero.counters.responseNeeded -ne 0) { throw 'Expected verified empty inbox' }
+$nodes[$pending].Name='1'
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted nonzero counter' }
+catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
+$nodes[$pending].Name='0'; $nodes[$marker].Off=$true
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted offscreen empty state' }
+catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
+$body=Node $page Group '' 'message-body-text'
+$null=Node $body Text 'No messages require a response.'
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted buyer text as an empty inbox' }
+catch { if ($_.Exception.Message -cne 'SCUIA:empty_unproven') { throw } }
 # Page lookup over the window's documents: Chrome shell documents are skipped, one page is required.
 function FakeEl([string]$type, [string]$class, $kids=@()) {
   [pscustomobject]@{ CachedChildren=@($kids); Cached=[pscustomobject]@{

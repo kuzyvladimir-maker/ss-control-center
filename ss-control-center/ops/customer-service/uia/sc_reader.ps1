@@ -172,8 +172,12 @@ function ReadInbox($page, [string]$url, [bool]$strictHit = $false) {
         }
     )
     if ($rows.Count -eq 0) {
-        $empty = @(TextNodes @(Inside $page) | Where-Object Name -CMatch '\A(?:No messages|No conversations|All caught up)[.!]?\z')
-        if ($empty.Count -ne 1 -or $metrics.responseNeeded -ne 0) { Refuse 'empty_unproven' }
+        $empty = @(TextNodes @(Inside $page) | Where-Object {
+            -not $_.Off -and $_.Name -cmatch '\A(?:No messages(?: require a response)?|No conversations|All caught up)[.!]?\z'
+        })
+        if ($empty.Count -ne 1 -or $metrics.responseNeeded -ne 0 -or @(ScopedClass $page 'message-body-text').Count) {
+            Refuse 'empty_unproven'
+        }
     }
     @{ counters = $metrics; rows = $rows; pagination = $pagination }
 }
