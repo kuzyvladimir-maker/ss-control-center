@@ -42,21 +42,46 @@ export function matchSentOffer(cardId: string, card: SentOfferCard, sent: string
 }
 
 /** Only the operator's first-person statement from feedback on this buyer message can attest an issuance. */
-export function ownerReportedIssued(note: string, percent: number): boolean {
+function instructionsAfterIssuance(note: string, percent: number): string | null {
   const text = clean(note.toLowerCase().replace(/ё/g, "е"));
   // A question, correction, condition or different rate can't confirm payment.
   if (/[?«»"“”$€£]|\d{3}-\d{7}-\d{7}|\b(?:if|unless|but|not|maybe|mistake|different|other|another|cancel\w*|revers\w*)\b/iu.test(text) ||
-      /(?:^|[^\p{L}])(?:не|нет|если|но|пока|вроде|наверное|кажется|ошиб\p{L}*|отмен\p{L}*|друг\p{L}*|передум\p{L}*)(?!\p{L})/iu.test(text)) return false;
+      /(?:^|[^\p{L}])(?:не|нет|если|но|пока|вроде|наверное|кажется|ошиб\p{L}*|отмен\p{L}*|друг\p{L}*|передум\p{L}*)(?!\p{L})/iu.test(text)) return null;
   const rate = "(\\d{1,2}(?:[.,]\\d{1,2})?)\\s*(?:%|процент[а-я]*|percent)";
   const match = new RegExp(
     "^(?:(?:я|мы) (?:уже )?(?:сделал[аи]?|оформил[аи]?|провел[аи]?|вернул[аи]?) (?:покупателю |ему |ей )?(?:частичный )?(?:возврат (?:в размере |на )?)?"+rate+"(?: (?:частичн[а-я]+ )?возврат[а-я]*)?|" +
     "(?:i|we)(?: have|['’]ve)? (?:already )?(?:issued|processed) (?:the |a |your )?(?:partial )?(?:refund (?:of )?)?"+rate+"(?: (?:partial )?refund)?)" +
     "(?=$|[.!;,]| (?:и надо|и нужно|и (?:скажи|сообщи|поблагодари)|and (?:please |thank|tell|let)))", "iu").exec(text);
-  if (!match || !/возврат|вернул|refund/iu.test(match[0])) return false;
+  if (!match || !/возврат|вернул|refund/iu.test(match[0])) return null;
   const rest = text.slice(match[0].length).replace(/^[.!;,\s]+/, "");
-  if (rest && !/^(?:и (?:надо|нужно|скажи|сообщи|поблагодари)|поблагодари|скажи|сообщи|(?:and )?(?:please |thank |tell |let ))/iu.test(rest)) return false;
+  if (rest && !/^(?:и (?:надо|нужно|скажи|сообщи|поблагодари)|поблагодари|скажи|сообщи|(?:and )?(?:please |thank |tell |let ))/iu.test(rest)) return null;
   const rates = [...text.matchAll(/(\d+(?:[.,]\d+)?)\s*(?:%|percent|процент[а-я]*)/giu)];
-  return rates.every(m => Number(m[1].replace(",", ".")) === percent);
+  return rates.every(m => Number(m[1].replace(",", ".")) === percent) ? rest : null;
+}
+
+export function ownerReportedIssued(note: string, percent: number): boolean {
+  return instructionsAfterIssuance(note, percent) !== null;
+}
+
+/** Only these two wording requests are completely implemented by the standard acknowledgement. */
+function asksOnlyForAcknowledgement(note: string, percent: number): boolean {
+  const instructions = instructionsAfterIssuance(note, percent);
+  if (instructions === null) return false;
+  const tail = instructions.replace(/^(?:(?:и|and) )?(?:надо |нужно |please )?/u, "").replace(/[.,!;\s]+$/u, "");
+  const thanks = /^(?:(?:сказать спасибо|поблагодарить|поблагодари) (?:(?:им|ему|ей|его|ее|их|покупателя) )?за понимание|thank (?:him|her|them|the buyer) for (?:their |his |her )?understanding)(?=$|[,.;!]| (?:и|and) )/u;
+  const timing = tail.replace(thanks, "").replace(/^[,.;!\s]+/u, "").replace(/^(?:и|and) /u, "");
+  return !timing || /^(?:(?:возврат|деньги|средства) (?:придет|придут|поступит|поступят) (?:скоро|в ближайшее время)|(?:tell them|let them know) (?:that )?it may take a few business days to appear)$/u.test(timing);
+}
+
+export function standardIssuedReply(fact: AcceptedRefund, comments: string[], buyer: string | null) {
+  if (!fact.issuedBy || !comments.length || !comments.every(note => asksOnlyForAcknowledgement(note, fact.percent))) return null;
+  const first = buyer?.trim().split(/\s+/)[0] || "";
+  const name = /^\p{L}[\p{L}\p{M}’'-]{0,39}$/u.test(first) && !/^customer$/i.test(first)
+    ? first[0].toUpperCase() + first.slice(1) : "";
+  return {
+    en: [name ? `Hello ${name},` : "Hello,", "Thank you for your understanding.", acceptedRefundParagraph(fact, "en"), "Best regards,\nSalutem Solutions"].join("\n\n"),
+    ru: ["Здравствуйте!", "Спасибо за понимание.", acceptedRefundParagraph(fact, "ru"), "С уважением,\nSalutem Solutions"].join("\n\n"),
+  };
 }
 
 /** A wording-only revision can retain an earlier fact on this case. A change of substance must be reverified. */

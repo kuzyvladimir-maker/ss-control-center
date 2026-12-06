@@ -43,6 +43,7 @@ import { splitDecision } from "./card-summary";
 import { productPhoto } from "./product-photo";
 import { requestsPhotos } from "./reply-policy";
 import { inquiryDraft } from "./listing-inquiry";
+import { standardIssuedReply } from "./accepted-refund";
 import { STALE_EVIDENCE, evidenceOnlyStale, factsFingerprint } from "./decision-send-gate";
 export { enqueueSendTask } from "./cs-tasks";
 
@@ -249,6 +250,7 @@ export async function createCard(
     verdictRu?: string | null;
     pointsRu?: string[] | null;
     promptAuditId?: string | null;
+    draftSource?: "verified_refund_acknowledgement";
   } | null,
   missingRu: string | null,
   /**
@@ -352,7 +354,7 @@ export async function createCard(
     } : {}),
     evidenceHash: createHash("sha256").update(JSON.stringify(snap)).digest("hex"),
     promptAuditId: a?.promptAuditId ?? null,
-    draftSource: m.editedResponse ? "owner_verbatim" : opts.infoOnly ? "information" : "analysis",
+    draftSource: m.editedResponse ? "owner_verbatim" : opts.infoOnly ? "information" : a?.draftSource ?? "analysis",
     version,
     ...(missingRu && opts.revision ? { feedbackDraftEn: opts.revision.draft } : {}),
     ...(opts.infoOnly ? { kind: "info" as const } : {}),
@@ -633,6 +635,26 @@ export async function processCase(
     const cardId = await createCard(m, snapshot, { ownerBriefRu: m.ownerBrief }, missingRu, { revision });
     return { stage: "NEEDS_OWNER_DATA", cardId, missing: missingKeys(snapshot) };
   }
+  // An explicit issuance, thank-you and ordinary posting time have a complete
+  // bilingual rendering. Unrecognised instructions continue to the revision writer.
+  const accepted = snapshot.decision?.pattern === "ACCEPTED_PARTIAL_REFUND" ? snapshot.evidence?.thread?.acceptedRefund : null;
+  const issuedReply = accepted && revision && standardIssuedReply(accepted, [...earlierNotes, latestInstruction], m.customerName);
+  if (accepted && issuedReply) {
+    const gist = `Покупатель согласился на предложенный возврат ${accepted.percent}%.`;
+    const source = accepted.issuedBy === "amazon" ? "Amazon подтвердил сумму операции." : "Владелец подтвердил оформление возврата по этому заказу.";
+    const headline = "Поблагодарить покупателя и подтвердить оформленный возврат.";
+    const brief = `Факты: ${gist} ${source}\nРешение: ${headline} Указать срок зачисления с учётом банка покупателя.`;
+    m = await prisma.buyerMessage.update({ where: { id: m.id }, data: {
+      suggestedResponse: issuedReply.en, suggestedResponseRu: issuedReply.ru, editedResponse: null, editedResponseRu: null,
+      action: "none", whoShouldPay: "none", internalAction: "none", secondaryAction: null, supplierReorderNote: null,
+      status: "ANALYZED", factCheckJson: null, reasoning: null, ownerBrief: brief,
+    } });
+    const cardId = await createCard(m, snapshot, {
+      draftSource: "verified_refund_acknowledgement", clientGistRu: gist, historyRu: `В последнем ответе магазин предложил покупателю возврат ${accepted.percent}%.`,
+      ownerBriefRu: brief, verdictRu: headline,
+    }, null, { revision });
+    return { stage: "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
+  }
   // Owner ruling 2026-11-29: "offer two options" on a card is carried out as
   // he gave it — by the hub's own wording with computed amounts, not by the
   // model, whose rules ("food is not asked back", "over $50 the owner
@@ -685,7 +707,7 @@ export async function processCase(
   if (snapshot.listingInquiry) input.product = snapshot.listingInquiry.title;
   input.revision = revision;
   input.revisedRefund = revisedTerms ?? undefined;
-  if (snapshot.decision?.pattern === "ACCEPTED_PARTIAL_REFUND") input.acceptedRefund = snapshot.evidence?.thread?.acceptedRefund;
+  if (accepted) input.acceptedRefund = accepted;
   input.decisionPlan = revisedTerms && snapshot.decision
     ? { ...snapshot.decision, pattern: "OWNER_CASE_OFFER", action: "partial_refund", allowedActions: ["partial_refund"], rule: "Owner feedback on this case" }
     : snapshot.decision;

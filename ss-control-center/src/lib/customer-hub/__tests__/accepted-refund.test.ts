@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { acceptedPercent, acceptedRefundParagraph, matchSentOffer, ownerIssuanceSource, ownerReportedIssued, postedRefundMatches, type AcceptedRefund } from "../accepted-refund";
+import { acceptedPercent, acceptedRefundParagraph, matchSentOffer, ownerIssuanceSource, ownerReportedIssued, postedRefundMatches, standardIssuedReply, type AcceptedRefund } from "../accepted-refund";
 import { OFFER_MARKER } from "../case-revision";
 import { nextStep, type CaseDataSnapshot, type CaseDataKey } from "../case-data-gate";
 import { decideFromFacts, type DecisionEvidence } from "../decision-facts";
@@ -48,6 +48,24 @@ test("Amazon evidence matches the buyer amount, currency, order, timing and uniq
     assert.equal(postedRefundMatches([changed], "order", date, 55.08), false);
   assert.equal(postedRefundMatches([], "order", date, 55.08), false);
   assert.equal(postedRefundMatches([event, event], "order", date, 55.08), false);
+});
+
+test("the owner's issued-refund confirmation and thank-you produce a complete bilingual draft without a model flag", () => {
+  const fact: AcceptedRefund = { ...unissued, issuedBy: "owner", ownerCardId: "same-case" };
+  const reply = standardIssuedReply(fact, [owner], "alex");
+  assert.ok(reply);
+  assert.match(reply.en, /^Hello Alex,/);
+  assert.match(reply.en, /Thank you for your understanding\./);
+  assert.match(reply.en, /issued your 50% refund \(\$55\.08\)/);
+  assert.match(reply.en, /may take a few business days/);
+  assert.match(reply.ru, /Спасибо за понимание/);
+  assert.match(reply.ru, /оформили возврат 50%.*\$55\.08/);
+  assert.throws(() => assertSendPolicy(reply.en, 110.15, false));
+  assert.doesNotThrow(() => assertSendPolicy(reply.en, 110.15, true));
+  assert.equal(standardIssuedReply(unissued, [owner], "Alex"), null);
+  for (const comments of [[], [owner + " Добавь также информацию об упаковке."], ["Поменяй сумму", owner], ["I issued a 25% refund."]]) {
+    assert.equal(standardIssuedReply(fact, comments, "Alex"), null);
+  }
 });
 
 test("the follow-up can be approved when its payment and conversation facts are complete even if tracking is unavailable", () => {
