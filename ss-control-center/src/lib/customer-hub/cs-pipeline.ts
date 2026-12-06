@@ -213,7 +213,7 @@ function listingTitle(snap: CaseDataSnapshot): string | null {
 }
 
 /** Rules that answer the complaint in their own way: the money offer is not put next to them. */
-const NO_OFFER_PATTERNS = new Set(["PACK_SIZE_RULE", "PACK_SIZE_PHOTO", "BUYER_SATISFIED", "FOOD_CHANGE_OF_MIND", "CANCEL_BEFORE_LABEL", "CANCEL_MESSAGE_HOLD", "CANCEL_MESSAGE_SHIPPED", "CANCEL_LABEL_HOLD", "MISSING_FACTS", "POLICY_CONFLICT"]);
+const NO_OFFER_PATTERNS = new Set(["PACK_SIZE_RULE", "PACK_SIZE_PHOTO", "BUYER_SATISFIED", "ACCEPTED_PARTIAL_REFUND", "FOOD_CHANGE_OF_MIND", "CANCEL_BEFORE_LABEL", "CANCEL_MESSAGE_HOLD", "CANCEL_MESSAGE_SHIPPED", "CANCEL_LABEL_HOLD", "MISSING_FACTS", "POLICY_CONFLICT"]);
 
 /**
  * "Keep it or send it back" makes sense only for goods the buyer holds: the
@@ -685,6 +685,7 @@ export async function processCase(
   if (snapshot.listingInquiry) input.product = snapshot.listingInquiry.title;
   input.revision = revision;
   input.revisedRefund = revisedTerms ?? undefined;
+  if (snapshot.decision?.pattern === "ACCEPTED_PARTIAL_REFUND") input.acceptedRefund = snapshot.evidence?.thread?.acceptedRefund;
   input.decisionPlan = revisedTerms && snapshot.decision
     ? { ...snapshot.decision, pattern: "OWNER_CASE_OFFER", action: "partial_refund", allowedActions: ["partial_refund"], rule: "Owner feedback on this case" }
     : snapshot.decision;

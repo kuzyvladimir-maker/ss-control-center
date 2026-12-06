@@ -117,8 +117,9 @@ export interface CaseDataSnapshot {
 }
 
 export function missingKeys(s: CaseDataSnapshot): CaseDataKey[] {
-  const required: CaseDataKey[] = s.listingInquiry && s.decision?.pattern === "PRE_PURCHASE_SHIPPING"
-    ? ["M1", "M2"] : Object.keys(MINIMUM) as CaseDataKey[];
+  let required = Object.keys(MINIMUM) as CaseDataKey[];
+  if (s.listingInquiry && s.decision?.pattern === "PRE_PURCHASE_SHIPPING") required = ["M1", "M2"];
+  if (s.evidence?.thread?.acceptedRefund && s.decision?.pattern === "ACCEPTED_PARTIAL_REFUND") required = ["M1", "M2", "M3", "M8"];
   return required.filter(k => !s.items.some(i => i.key === k && i.present));
 }
 

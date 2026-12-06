@@ -48,6 +48,13 @@ export function factsFingerprint(s: CaseDataSnapshot): string {
   const strip = (v: unknown): unknown =>
     Array.isArray(v) ? v.map(strip) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v as object).filter(([k]) => !VOLATILE.has(k)).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, strip(x)])) : v;
   const d = (s.decision || {}) as unknown as Record<string, unknown>;
+  const accepted = s.evidence?.thread?.acceptedRefund;
+  if (s.decision?.pattern === "ACCEPTED_PARTIAL_REFUND" && accepted) {
+    const facts = { pattern: s.decision.pattern, ready: s.decision.ready, receivedAt: s.evidence?.receivedAt,
+      accepted, cancelRequest: s.cancelRequest ?? null,
+      items: s.items.filter(i => ["M1", "M2", "M3", "M8"].includes(i.key)).map(i => ({ key: i.key, present: i.present })) };
+    return createHash("sha256").update(JSON.stringify(strip(facts))).digest("hex");
+  }
   const facts = {
     listingInquiry: s.listingInquiry ?? null,
     evidence: s.evidence ?? null,

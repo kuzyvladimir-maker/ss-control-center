@@ -23,6 +23,7 @@ import { cancelFactForOrder } from "./cancel-requests";
 import type { CancelRequestFact } from "./cancel-rules";
 import { labelFactFromRecords, pacificDay, type PurchasedLabelFact } from "./service-promise";
 import { REVIEW_REQUEST_RE, offersReplacement } from "./reply-policy";
+import { acceptedPercent, matchSentOffer, ownerIssuanceSource, postedRefundMatches, type AcceptedRefund } from "./accepted-refund";
 import {
   type CaseDataItem,
   type CaseDataKey,
@@ -162,6 +163,8 @@ export async function collectCaseData(
 
   // ── M2 thread ───────────────────────────────────────────────────────
   const thread: ThreadEntry[] = [];
+  let acceptedRefund: AcceptedRefund | null = null;
+  let offerSentAt: string | null = null;
   const m2tried: SourceAttempt[] = [];
   let cancelRequest: CancelRequestFact | null = null;
   let orderlessMail = !orderId && m.channel === "Amazon" && m.source === "gmail" && !!m.gmailThreadId &&
@@ -217,6 +220,22 @@ export async function collectCaseData(
         });
     }
     thread.sort((a, b) => a.at.localeCompare(b.at));
+    const rate = acceptedPercent(text);
+    const last = thread.filter(t => !t.notice).at(-1);
+    const received = m.receivedAt ?? m.createdAt;
+    if (orderId && m.channel === "Amazon" && rate !== null && last?.who === "us" && Date.parse(last.at) < received.getTime() &&
+        !(cancelRequest && Date.parse(cancelRequest.requestedAt) >= Date.parse(last.at))) {
+      const sent = rows.filter(r => r.channel === m.channel && r.direction === "incoming" && r.responseSentAt &&
+        r.responseSentAt < received && (r.editedResponse || r.suggestedResponse)?.trim() === last.text.trim() &&
+        !(r.customerName && m.customerName && r.customerName.trim().toLowerCase() !== m.customerName.trim().toLowerCase()));
+      if (sent.length === 1) {
+        const cards = await prisma.csCard.findMany({ where: { buyerMessageId: sent[0].id, status: "SENT" }, select: { id: true, cardJson: true } });
+        if (cards.length === 1) {
+          acceptedRefund = matchSentOffer(cards[0].id, JSON.parse(cards[0].cardJson), last.text, rate);
+          offerSentAt = sent[0].responseSentAt!.toISOString();
+        }
+      }
+    }
   } catch (e) {
     m2tried.push({ source: "база хаба", ok: false, note: errText(e) });
   }
@@ -586,6 +605,22 @@ export async function collectCaseData(
       financesOk = true;
       const refunds = fe?.RefundEventList || [];
       if (refunds.length) done.push(`${refunds.length} refund event(s)`);
+      if (acceptedRefund && offerSentAt && fe) {
+        if (postedRefundMatches(refunds, orderId, offerSentAt, acceptedRefund.amount)) {
+          acceptedRefund.issuedBy = "amazon";
+        } else if (!refunds.length) {
+          // Feedback on another message, even a "similar cases" rule, cannot prove a payment here.
+          const feedback = await prisma.csCard.findMany({
+            where: { buyerMessageId: m.id, decision: { in: ["rework", "wrong"] }, ownerComment: { not: null } },
+            orderBy: { version: "desc" }, select: { id: true, ownerComment: true },
+          });
+          const ownerCardId = ownerIssuanceSource(feedback, acceptedRefund.percent);
+          if (ownerCardId) {
+            acceptedRefund.issuedBy = "owner";
+            acceptedRefund.ownerCardId = ownerCardId;
+          }
+        }
+      }
       m8tried.push({ source: "SP-API Finances (возвраты)", ok: true });
     } catch (e) {
       m8tried.push({ source: "SP-API Finances (возвраты)", ok: false, note: errText(e) });
@@ -626,6 +661,7 @@ export async function collectCaseData(
     }
   }
 
+  if (acceptedRefund && evidence.thread && m2ok) evidence.thread.acceptedRefund = acceptedRefund;
   const decision = decideFromFacts({ customerMessage: text, productType, orderTotal: patch.orderTotal ?? m.orderTotal, evidence, cancelRequest });
   return {
     snapshot: { collectedAt: new Date().toISOString(), items, vpsLookup, cancelRequest, evidence, decision },

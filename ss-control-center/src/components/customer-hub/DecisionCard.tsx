@@ -821,9 +821,11 @@ export default function DecisionCard({
                   {refundAsked && (
                     <label className={cn("flex items-start gap-2.5 rounded-lg px-3 py-2 text-[13.5px] leading-snug", refundOk ? "bg-green-soft text-green-ink" : "bg-warn-tint text-warn-strong")}>
                       <input type="checkbox" checked={refundOk} onChange={(e) => setRefundOk(e.target.checked)} className="mt-[3px] size-[15px] shrink-0 accent-[var(--green)]" />
-                      <span>
+                      {!edited && !chosen && s?.decision.pattern === "ACCEPTED_PARTIAL_REFUND" ? (
+                        <span className="font-semibold">I confirm the refund details in this reply.</span>
+                      ) : <span>
                         <span className="font-semibold">{refundLine(refundOffer)}.</span> The reply offers money — it is approved only with this tick. You issue the refund yourself in Seller Central after the buyer answers.
-                      </span>
+                      </span>}
                     </label>
                   )}
                   <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between lg:gap-6">

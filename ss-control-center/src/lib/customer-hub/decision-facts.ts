@@ -58,6 +58,7 @@ import {
 } from "./refund-rule";
 import { READY_SENTENCES, buyerClearlySatisfied, buyerConfirmedResolution } from "./reply-policy";
 import { packagingHoldHours } from "./packaging-claims";
+import { acceptedPercent, type AcceptedRefund } from "./accepted-refund";
 
 /** One line of the order as Amazon reports it. */
 export interface OrderLine {
@@ -84,6 +85,7 @@ export interface DecisionEvidence {
     replacementInThread?: boolean;
     /** One of our sent replies already gave the "marked as delivered — please check" answer. */
     deliveryCheckSent?: boolean;
+    acceptedRefund?: AcceptedRefund;
   };
   /** Order lines (SP-API order items). Absent on snapshots older than the second pass. */
   orderLines?: OrderLine[];
@@ -115,6 +117,7 @@ export type DecisionPattern =
   | "FOOD_CHANGE_OF_MIND"
   | "BUYER_SATISFIED"
   | "OWNER_CASE_OFFER"
+  | "ACCEPTED_PARTIAL_REFUND"
   | "PRE_PURCHASE_SHIPPING"
   | "MATRIX_PATTERN";
 
@@ -354,6 +357,22 @@ export function decideFromFacts(input: {
   evidence: DecisionEvidence; cancelRequest?: CancelRequestFact | null;
 }, now = Date.now()): DecisionPlan {
   const { evidence: e } = input;
+  // For an explicit choice on our last sent offer, the material facts are the
+  // conversation and the refund status. Carrier and label facts belong to the original complaint.
+  const accepted = e.thread?.acceptedRefund;
+  const received = Date.parse(e.receivedAt);
+  if (accepted && e.threadMode === "reply" && acceptedPercent(input.customerMessage) === accepted.percent &&
+      Number.isFinite(received) && received <= now + 60_000) {
+    const source = accepted.issuedBy === "amazon" ? "Сумма подтверждена операцией Amazon."
+      : accepted.issuedBy === "owner" ? "Оформление подтвердил владелец в комментарии к этому обращению."
+      : "Оформление согласованной суммы пока не подтверждено.";
+    return {
+      ready: true, pattern: "ACCEPTED_PARTIAL_REFUND", action: "none", allowedActions: ["none"],
+      rule: `Покупатель выбрал возврат ${accepted.percent}%. ${source}`, issues: [], threadMode: "reply",
+      factsRu: [`Покупатель согласился на возврат ${accepted.percent}% из последнего отправленного предложения.`, source],
+      reviewRequestAllowed: false, priority: casePriority(input.customerMessage, e.receivedAt, now),
+    };
+  }
   const issues = [...e.issues];
   const recent = (s: string) => Number.isFinite(Date.parse(s)) && now - Date.parse(s) >= -60_000 && now - Date.parse(s) <= 2 * 3600_000;
   if (!recent(e.label.checkedAt) || e.label.state === "unknown") issues.push("нет свежего подтверждения покупки/отсутствия этикетки");

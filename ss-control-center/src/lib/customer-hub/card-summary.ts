@@ -290,6 +290,7 @@ const capitalize = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : 
 /** The engine's rule identifiers, as the owner would say them. */
 const PATTERN_WORDS: Record<string, string> = {
   OWNER_CASE_OFFER: "предложение по вашему комментарию",
+  ACCEPTED_PARTIAL_REFUND: "покупатель принял предложенный возврат",
   MISSING_FACTS: "не хватает фактов",
   POLICY_CONFLICT: "конфликт правил",
   CANCEL_BEFORE_LABEL: "отмена до покупки этикетки",
