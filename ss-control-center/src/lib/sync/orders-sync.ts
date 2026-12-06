@@ -55,6 +55,9 @@ export async function syncOrders(
 
   let synced = 0;
   for (const o of allOrders) {
+    const latestShipDate = o.LatestShipDate && Number.isFinite(Date.parse(o.LatestShipDate))
+      ? new Date(o.LatestShipDate)
+      : null;
     await prisma.amazonOrder.upsert({
       where: { amazonOrderId: o.AmazonOrderId },
       create: {
@@ -71,7 +74,7 @@ export async function syncOrders(
         shipState: o.ShippingAddress?.StateOrRegion,
         shipZip: o.ShippingAddress?.PostalCode,
         shipCountry: o.ShippingAddress?.CountryCode,
-        latestShipDate: o.LatestShipDate ? new Date(o.LatestShipDate) : null,
+        latestShipDate,
         latestDeliveryDate: o.LatestDeliveryDate
           ? new Date(o.LatestDeliveryDate)
           : null,
@@ -82,6 +85,9 @@ export async function syncOrders(
         cancellationReason: o.CancellationReason,
       },
       update: {
+        // Amazon can revise Ship by without changing LastUpdateDate.
+        // Keep the last known promise if an order payload omits it.
+        ...(latestShipDate ? { latestShipDate } : {}),
         status: o.OrderStatus || "Unknown",
         lastUpdateDate: o.LastUpdateDate ? new Date(o.LastUpdateDate) : null,
         cancellationReason: o.CancellationReason,

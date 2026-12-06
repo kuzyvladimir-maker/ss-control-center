@@ -1,8 +1,7 @@
 import { salesChannelKey } from "../sales/channel-identity";
 import { shopifyStores } from "../store-filter/shopify";
-import { utcToPacificYMD } from "../shipping/dates";
 import { buildVeeqoItemTitle } from "../veeqo/item-title";
-import { ownShipBy } from "../shipping/own-deadline";
+import { resolveShipBy } from "../shipping/ship-by";
 
 // The home page needs a count and eight rows. Keep at most eight candidates
 // per store so changing the selection never requires another Veeqo walk.
@@ -45,6 +44,7 @@ export function fulfilmentOverview(
   orders: OverviewOrder[],
   shipped: Set<string>,
   channelToStore: (channel: string) => Store | null,
+  amazonShipBy?: ReadonlyMap<string, Date | null>,
 ): FulfilmentOverview {
   const counts: Record<string, number> = Object.create(null);
   const rows: FulfilmentRow[] = [];
@@ -61,8 +61,7 @@ export function fulfilmentOverview(
     const tags = item?.tags ?? [];
 
 
-    const rawDeadline = order.dispatch_date ?? order.due_date;
-    const shipBy = rawDeadline && Number.isFinite(Date.parse(rawDeadline)) ? utcToPacificYMD(rawDeadline) : ownShipBy(order.created_at);
+    const { shipBy } = resolveShipBy(order, kind, amazonShipBy?.get(id));
     rows.push({
       id, veeqoId: String(order.id), storeId, storeIndex: store?.storeIndex ?? null,
       storeName: store?.name ?? (channel || "Unknown"),

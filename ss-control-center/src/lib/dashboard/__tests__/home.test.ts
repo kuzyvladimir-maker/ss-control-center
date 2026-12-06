@@ -113,3 +113,13 @@ test("overview keeps the purchased variant and marketplace and calculates a miss
   assert.equal(row.marketplace, "eBay");
   assert.equal(row.shipBy, "2026-12-02");
 });
+
+test("fulfilment overview shows the same revised Amazon deadline as Shipping Labels", () => {
+  const rows = fulfilmentOverview([{
+    id: "veeqo-id",
+    number: "amazon-order",
+    channel: { name: "Amazon", type_code: "amazon" },
+    dispatch_date: "2026-12-05T07:59:59Z",
+  }], new Set(), () => null, new Map([["amazon-order", new Date("2026-12-08T07:59:59Z")]])).rows;
+  assert.equal(rows[0].shipBy, "2026-12-07");
+});

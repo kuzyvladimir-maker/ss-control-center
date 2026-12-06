@@ -45,40 +45,14 @@ import {
   type OrderLineItem,
 } from "@/lib/shipping/packing-signature";
 import { utcToPacificYMD, todayPacific } from "@/lib/shipping/dates";
-import { ownShipBy, bucketForYmd } from "@/lib/shipping/own-deadline";
+import { bucketForYmd } from "@/lib/shipping/own-deadline";
+import { isAmazonShippingChannel, resolveShipBy } from "@/lib/shipping/ship-by";
 import { cardItemClass } from "@/lib/shipping/temp-class/card-class";
 import { isMalformedVeeqoOrder, ITEM_FIELDS } from "@/lib/veeqo/normalize";
 import {
   isProcurementPlaced,
   procurementPlacedSource,
 } from "@/lib/procurement/placed";
-
-type ShipByBucket = "overdue" | "today" | "tomorrow" | "dayafter" | "later";
-
-function shipByBucket(iso: string | null): ShipByBucket | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  // Anchor in America/Los_Angeles (Pacific) — same TZ Veeqo's UI uses
-  // for the "Today / Tomorrow" badge it shows next to each order. Veeqo
-  // stores dispatch_date as the END of a PT calendar day (T06:59:59
-  // UTC of next-day = 23:59 PT current-day), so Pacific is the only
-  // anchor where our bucket matches Veeqo's badge for the cluster of
-  // orders that share that encoding. Verified 2026-06-04 with the
-  // `/api/diag/tz` endpoint against Veeqo's UI.
-  const dStr = utcToPacificYMD(d);
-  const nowStr = todayPacific();
-  const diffDays = Math.round(
-    (new Date(dStr + "T00:00:00Z").getTime() -
-      new Date(nowStr + "T00:00:00Z").getTime()) /
-      86_400_000,
-  );
-  if (diffDays < 0) return "overdue";
-  if (diffDays === 0) return "today";
-  if (diffDays === 1) return "tomorrow";
-  if (diffDays === 2) return "dayafter";
-  return "later";
-}
 
 // Placed = the Veeqo `Placed` tag OR a [PROCUREMENT] notes block that marks
 // every line bought — the same rule Procurement uses to hide the order. See
@@ -286,6 +260,20 @@ export async function GET(request?: NextRequest) {
       );
     };
 
+    // Veeqo's imported dispatch date may lag an Amazon promise change.
+    // Match the open Amazon rows by their marketplace order ID in one query.
+    const amazonOrderIds = [...new Set(veeqoOrders
+      .filter(o => o.number && isAmazonShippingChannel(salesChannelKey(o.channel, o.channel_id)))
+      .map(o => String(o.number)))];
+    const amazonDeadlines = amazonOrderIds.length
+      ? await prisma.amazonOrder.findMany({
+          where: { amazonOrderId: { in: amazonOrderIds }, latestShipDate: { not: null } },
+          select: { amazonOrderId: true, latestShipDate: true },
+        })
+      : [];
+    const amazonShipBy = new Map(amazonDeadlines.map(o => [o.amazonOrderId, o.latestShipDate]));
+    const todayYmd = todayPacific();
+
     if (request?.nextUrl.searchParams.get("view") === "overview") {
       const { walmartShippedCustomerIds } = await walmartShippingState(veeqoOrders, mark);
       let activeOrders = veeqoOrders;
@@ -307,7 +295,7 @@ export async function GET(request?: NextRequest) {
           activeOrders = veeqoOrders.filter((o) => !cancelledIds.has(String(o.id)));
         }
       }
-      const overview = fulfilmentOverview(activeOrders, walmartShippedCustomerIds, channelToStore);
+      const overview = fulfilmentOverview(activeOrders, walmartShippedCustomerIds, channelToStore, amazonShipBy);
       await fillOverviewTypes(overview, activeOrders);
       return NextResponse.json(overview, {
         headers: { "Cache-Control": "private, no-store" },
@@ -550,25 +538,10 @@ export async function GET(request?: NextRequest) {
             ? "NAN Health"
             : channelName || "Unknown");
 
-      // Convert dispatch_date to Pacific YYYY-MM-DD before sending to the
-      // UI — same TZ Veeqo's own UI displays. The raw UTC ISO sliced as
-      // YMD lands in UTC (off by hours from Pacific) and Eastern (off by
-      // a day for the late-PT-evening encoding Veeqo uses for dispatch
-      // deadlines). Pacific is the right anchor for marketplace data.
-      const shipByRaw: string | null = o.dispatch_date ?? o.due_date ?? null;
-      // No marketplace ship-by (e.g. NAN health / Shopify) → OUR deadline:
-      // placed + 2 days, so the order still lands in Overdue / Today /
-      // Tomorrow instead of vanishing from every filter. Flagged as
-      // estimated so the UI says it's ours. See own-deadline.ts.
-      const estimatedShipBy = shipByRaw ? null : ownShipBy(o.created_at);
-      const shipBy: string | null = shipByRaw
-        ? utcToPacificYMD(shipByRaw)
-        : estimatedShipBy;
-      const bucket = shipByRaw
-        ? shipByBucket(shipByRaw)
-        : estimatedShipBy
-          ? bucketForYmd(estimatedShipBy, todayPacific())
-          : null;
+      const { shipBy, estimated } = resolveShipBy(
+        o, channelKey, amazonShipBy.get(veeqoNum),
+      );
+      const bucket = shipBy ? bucketForYmd(shipBy, todayYmd) : null;
 
       // Walmart-channel orders are always treated as Dry — Vladimir's
       // Walmart catalog has no frozen SKUs, the plan endpoint mirrors
@@ -770,7 +743,7 @@ export async function GET(request?: NextRequest) {
         storeName,
         channel: channelName || null,
         shipBy,
-        shipByEstimated: estimatedShipBy != null,
+        shipByEstimated: estimated,
         timeBucket: bucket,
         // The Amazon/Walmart deliver-by deadline lives on Veeqo's `due_date`
         // (same field /api/shipping/plan reads). The other candidate names
@@ -834,7 +807,6 @@ export async function GET(request?: NextRequest) {
       });
     }
 
-    const todayYmd = todayPacific();
     const rawOrdersById = new Map(veeqoOrders.map((order) => [String(order.id), order]));
     const enrichedWithCancelled = await Promise.all(orders.map(async (order) => {
       const skipCache =

@@ -154,3 +154,18 @@ pool (`GET /shipping/rates`), which takes no date parameter. Their EDDs come
 from Veeqo as-is and are never shifted by us.
 
 See also: [manual override requote price fix](shipping-manual-override-requote-price-2026-11-20.md) — manual rate override kept the plan price/EDD, so the price guard refused the operator-picked rate (fixed 2026-11-20).
+
+## 6. Amazon revised Ship by, but Shipping Labels showed Overdue (2026-12-06)
+
+Seller Central and Amazon Orders API showed Monday, December 7 Pacific for
+both reported orders. Veeqo still had December 2 and December 4 in
+`dispatch_date`. Our Amazon sync had also retained the original deadlines
+because the update branch of its order upsert did not write `LatestShipDate`.
+Amazon returned the revised date in its scheduled orders feed even though
+the two orders' `LastUpdateDate` values had not changed.
+
+Shipping Labels and the home fulfilment overview now prefer the cached
+Amazon ship-by. The badges, buckets and counters use that same Pacific
+calendar day. The Amazon orders sync refreshes the deadline on existing
+records when Amazon supplies a valid value. If the Amazon cache has no
+date for an order, the dashboard can still use Veeqo's dispatch date.
