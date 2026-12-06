@@ -1,8 +1,9 @@
-// Channel IDs from the SSCC Veeqo account. A Shopify order number is only
+// Channel IDs from the SSCC Veeqo account. A store order number is only
 // unique within its store and must never be used to identify the brand.
-const shopifyChannels: Readonly<Record<string, string>> = {
+const verifiedChannels: Readonly<Record<string, string>> = {
   "1212612": "still-frozen",
   "775090": "nan-health",
+  "1013701": "tiktok",
 };
 
 export function salesChannelKey(
@@ -11,6 +12,7 @@ export function salesChannelKey(
 ): string {
   const type = String(channel?.type_code ?? "").trim().toLowerCase();
   const id = String(channel?.id ?? fallbackId ?? "").trim();
+  if (Object.hasOwn(verifiedChannels, id)) return verifiedChannels[id];
   if (type && type !== "shopify") return type;
-  return Object.hasOwn(shopifyChannels, id) ? shopifyChannels[id] : type || "other";
+  return type || "other";
 }

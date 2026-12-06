@@ -8,4 +8,6 @@ test("Shopify brands use the verified store IDs, independent of mutable display 
   assert.equal(salesChannelKey({ type_code: "shopify", id: 42, name: "Still Frozen" }), "shopify");
   assert.equal(salesChannelKey({ type_code: "amazon", id: 698782 }), "amazon");
   assert.equal(salesChannelKey({ type_code: "direct" }), "direct");
+  assert.equal(salesChannelKey({ type_code: "custom_integration", id: 1013701, name: "TikTok channel" }), "tiktok");
+  assert.equal(salesChannelKey({ type_code: "custom_integration" }, 1013701), "tiktok");
 });

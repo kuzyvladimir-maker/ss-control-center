@@ -155,3 +155,17 @@ test("Still Frozen delivery line is taken out of line_items and kept aside", () 
   const amz = normalizeVeeqoResponse("/orders/1", { id: 3, channel: { id: 698782, type_code: "amazon" }, line_items: [li(1, "SF-DLV-NY-0091"), li(2)] });
   assert.equal(amz.line_items.length, 2);
 });
+
+test("TikTok custom_integration channel (1013701) is normalized to canonical tiktok / TikTok Shop", () => {
+  const tt = normalizeVeeqoResponse("/orders/2349717417", {
+    id: 2349717417,
+    number: "577739848470073678",
+    channel_id: 1013701,
+    channel: { id: 1013701, name: "TikTok channel", type_code: "custom_integration" },
+    line_items: [li(1, "ADV-DETOX_001-1P")],
+  });
+  assert.equal(tt.channel.id, 1013701);
+  assert.equal(tt.channel.type_code, "tiktok");
+  assert.equal(tt.channel.name, "TikTok Shop");
+  assert.equal(tt.channel.veeqo_raw_type_code, "custom_integration");
+});

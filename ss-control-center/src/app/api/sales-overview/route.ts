@@ -37,6 +37,7 @@
  * Client order totals for NAN Health require an explicit client selection.
  */
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
+import { readTikTokSalesSafe } from "@/lib/sales/tiktok";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { readOverviewScope } from "@/lib/sales/overview-scope";
 import { NextRequest, NextResponse } from "next/server";
@@ -155,7 +156,7 @@ interface OrderLineItem {
 }
 
 interface NormalizedOrder {
-  source: "amazon" | "walmart" | "veeqo" | "shopify";
+  source: "amazon" | "walmart" | "veeqo" | "shopify" | "tiktok";
   id: string;
   number: string;
   date: Date;
@@ -168,6 +169,7 @@ interface NormalizedOrder {
   currency: string;
   status: string; // normalized: shipped / cancelled / pending / unshipped / etc
   rawStatus: string;
+  paid?: boolean;
   customer: string | null;
   city: string | null;
   state: string | null;
@@ -203,6 +205,10 @@ function normalizeStatus(raw: string): string {
 // Aggregations — pure functions over a NormalizedOrder[]; tested via
 // the page just by inspection.
 // ─────────────────────────────────────────────────────────────────────
+function isCountableSale(o: Pick<NormalizedOrder, "status" | "paid">): boolean {
+  return o.status !== "Cancelled" && o.paid !== false;
+}
+
 function buildDailyRevenue(
   orders: NormalizedOrder[],
   from: Date,
@@ -216,8 +222,10 @@ function buildDailyRevenue(
     const etDate = toZonedTime(o.date, TZ);
     const key = `${etDate.getFullYear()}-${String(etDate.getMonth() + 1).padStart(2, "0")}-${String(etDate.getDate()).padStart(2, "0")}`;
     const row = map.get(key) ?? { revenue: 0, orders: 0 };
-    row.revenue += o.status === "Cancelled" ? 0 : o.total;
-    if (o.status !== "Cancelled") row.orders++;
+    if (isCountableSale(o)) {
+      row.revenue += o.total;
+      row.orders++;
+    }
     map.set(key, row);
   }
   // Fill missing days with zero so the chart x-axis is continuous.
@@ -251,8 +259,10 @@ function buildChannelBreakdown(orders: NormalizedOrder[]) {
   const map = new Map<string, { revenue: number; orders: number }>();
   for (const o of orders) {
     const row = map.get(o.channel) ?? { revenue: 0, orders: 0 };
-    row.revenue += o.status === "Cancelled" ? 0 : o.total;
-    if (o.status !== "Cancelled") row.orders++;
+    if (isCountableSale(o)) {
+      row.revenue += o.total;
+      row.orders++;
+    }
     map.set(o.channel, row);
   }
   return [...map.entries()]
@@ -284,8 +294,10 @@ function buildStoreBreakdown(orders: NormalizedOrder[]) {
       revenue: 0,
       orders: 0,
     };
-    row.revenue += o.status === "Cancelled" ? 0 : o.total;
-    if (o.status !== "Cancelled") row.orders++;
+    if (isCountableSale(o)) {
+      row.revenue += o.total;
+      row.orders++;
+    }
     map.set(key, row);
   }
   return [...map.values()]
@@ -303,8 +315,8 @@ function buildStatusBreakdown(orders: NormalizedOrder[]) {
 
 function summarize(orders: NormalizedOrder[]) {
   // Sales, units and average order share one base with the Dashboard:
-  // cancelled orders are excluded and reported only in `cancelled`.
-  const sold = orders.filter((o) => o.status !== "Cancelled");
+  // cancelled and unpaid orders are excluded and reported only in statuses.
+  const sold = orders.filter(isCountableSale);
   const revenue = sold.reduce((s, o) => s + o.total, 0);
   const units = sold.reduce((s, o) => s + (o.itemsCount || 0), 0);
   const n = sold.length;
@@ -639,13 +651,14 @@ export async function GET(request: NextRequest) {
     const priorTo = new Date(from.getTime() - 1);
     const priorFrom = new Date(priorTo.getTime() - windowMs);
 
-    const [amzCur, wmCur, amzPrior, wmPrior, veeqo, shopify, topSkus] = await Promise.all([
+    const [amzCur, wmCur, amzPrior, wmPrior, veeqo, shopify, tiktokRes, topSkus] = await Promise.all([
       scope.wantAmazon ? loadAmazonOrders(from, to, scope.amazonIndexes) : [],
       scope.wantWalmart ? loadWalmartOrders(from, to) : [],
       scope.wantAmazon ? loadAmazonOrders(priorFrom, priorTo, scope.amazonIndexes) : [],
       scope.wantWalmart ? loadWalmartOrders(priorFrom, priorTo) : [],
       scope.wantVeeqo ? loadOtherChannelOrders(priorFrom, to, scope.allowsVeeqo) : [],
       scope.wantFrozen ? readStillFrozenSales(priorFrom, to) : [],
+      scope.wantTikTok ? readTikTokSalesSafe(priorFrom, to) : Promise.resolve({ orders: [], unavailable: false }),
       scope.wantAmazon ? buildTopSkus(from, to, scope.amazonIndexes, 10) : [],
     ]);
     const frozen: NormalizedOrder[] = shopify.map(o => ({
@@ -654,7 +667,13 @@ export async function GET(request: NextRequest) {
       channel: "still-frozen", storeName: "Still Frozen", storeIndex: 0, currency: "USD",
       customerPaidShipping: null, customer: null, city: null, state: null, zip: null, items: [],
     }));
-    const otherOrders = [...veeqo, ...frozen];
+    const tiktokOrders: NormalizedOrder[] = tiktokRes.orders.map(o => ({
+      source: "tiktok", id: o.id, number: o.number, date: o.date, total: o.total,
+      status: normalizeStatus(o.status), rawStatus: o.status, paid: o.paid, itemsCount: o.units,
+      channel: "tiktok", storeName: "TikTok Shop", storeIndex: 0, currency: "USD",
+      customerPaidShipping: null, customer: null, city: null, state: null, zip: null, items: [],
+    }));
+    const otherOrders = [...veeqo, ...frozen, ...tiktokOrders];
     const all = [...amzCur, ...wmCur, ...otherOrders.filter(o => o.date >= from && o.date <= to)];
     const prior = [...amzPrior, ...wmPrior, ...otherOrders.filter(o => o.date >= priorFrom && o.date <= priorTo)];
 
@@ -695,8 +714,18 @@ export async function GET(request: NextRequest) {
       items: o.items ?? [],
     }));
 
+    const effectiveSources = [
+      ...(scope.wantAmazon ? ["amazon"] : []),
+      ...(scope.wantWalmart ? ["walmart"] : []),
+      ...(scope.wantVeeqo ? ["veeqo"] : []),
+      ...(scope.wantFrozen ? ["still-frozen"] : []),
+      ...(scope.wantTikTok ? ["tiktok"] : []),
+    ];
+
     return NextResponse.json({
       partialHistory: scope.wantFrozen && priorFrom < stillFrozenCompleteFrom(now),
+      effectiveSources,
+      unavailableChannels: tiktokRes.unavailable ? ["tiktok"] : [],
       period: {
         from: from.toISOString(),
         to: to.toISOString(),

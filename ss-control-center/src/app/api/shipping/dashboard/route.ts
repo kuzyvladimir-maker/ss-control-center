@@ -525,7 +525,7 @@ export async function GET(request?: NextRequest) {
       // (src/lib/store-filter/shopify.ts); other unmapped channels keep a prefix.
       const storeId =
         store?.id ??
-        (channelKey === "still-frozen" || channelKey === "nan-health"
+        (channelKey === "still-frozen" || channelKey === "nan-health" || channelKey === "tiktok"
           ? channelKey
           : channelKey
             ? `channel:${channelKey}`
@@ -536,7 +536,9 @@ export async function GET(request?: NextRequest) {
           ? "Still Frozen"
           : channelKey === "nan-health"
             ? "NAN Health"
-            : channelName || "Unknown");
+            : channelKey === "tiktok"
+              ? "TikTok Shop"
+              : channelName || "Unknown");
 
       const { shipBy, estimated } = resolveShipBy(
         o, channelKey, amazonShipBy.get(veeqoNum),

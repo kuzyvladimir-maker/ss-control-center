@@ -890,13 +890,31 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order",
                     "/still-frozen-open-orders", "/nan-shipping/still-frozen-open-orders",
-                    "/still-frozen-sales", "/nan-shipping/still-frozen-sales"):
+                    "/still-frozen-sales", "/nan-shipping/still-frozen-sales",
+                    "/tiktok-sales", "/nan-shipping/tiktok-sales"):
             # NAN session and rate-ingest credentials do not authorize reading gift notes.
             auth = self.headers.get("Authorization", "")
             keys = load_env_file(API_KEYS_ENV_PATH)
             if not any(value and hmac.compare_digest(auth.encode(), ("Bearer " + value).encode())
                        for value in (keys.get("JACKIE_API_TOKEN_SSCC"), keys.get("JACKIE_API_TOKEN"))):
                 self.send_json(403, {"error": "Command Center authorization required"})
+                return
+            if path.endswith("/tiktok-sales"):
+                from tiktok_sales import instant, read_sales
+                try:
+                    start = instant(body.get("from") if isinstance(body, dict) else None)
+                    end = instant(body.get("to") if isinstance(body, dict) else None)
+                    if end < start:
+                        raise ValueError("Invalid interval")
+                except (ValueError, OverflowError):
+                    self.send_json(400, {"error": "Invalid sales date range"})
+                    return
+                try:
+                    orders = read_sales(start, end)
+                except Exception:
+                    self.send_json(502, {"error": "TikTok Shop sales unavailable"})
+                else:
+                    self.send_json(200, {"orders": orders})
                 return
             if path.endswith("/still-frozen-open-orders"):
                 from still_frozen_order import list_open_orders

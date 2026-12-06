@@ -75,6 +75,8 @@ interface PeriodTile {
 
 interface PeriodsResponse {
   asOf: string;
+  effectiveSources?: string[];
+  unavailableChannels?: string[];
   forecast: { daysInMonth: number; elapsedDays: number; scale: number };
   tiles: {
     today: PeriodTile;
@@ -87,6 +89,8 @@ interface PeriodsResponse {
 
 interface OverviewResponse {
   partialHistory?: boolean;
+  effectiveSources?: string[];
+  unavailableChannels?: string[];
   period: { from: string; to: string; days: number; label: string };
   comparison: { from: string; to: string; days: number; label: string };
   summary: SummaryBlock & { prior: SummaryBlock };
@@ -102,7 +106,7 @@ interface OverviewResponse {
   byStatus: Array<{ status: string; count: number }>;
   topSkus: Array<{ sku: string; productName: string | null; qty: number }>;
   orders: Array<{
-    source: "amazon" | "walmart" | "veeqo" | "shopify";
+    source: "amazon" | "walmart" | "veeqo" | "shopify" | "tiktok";
     id: string;
     number: string;
     date: string;
@@ -399,6 +403,20 @@ export default function SalesOverviewPage() {
     return Math.max(...data.dailyRevenue.map((d) => d.revenue), 1);
   }, [data]);
 
+  const periodsTikTokUnavailable = Boolean(periods?.unavailableChannels?.includes("tiktok"));
+  const dataTikTokUnavailable = Boolean(data?.unavailableChannels?.includes("tiktok"));
+  const periodsTikTokOnlyUnavailable =
+    periodsTikTokUnavailable &&
+    periods?.effectiveSources?.length === 1 &&
+    periods.effectiveSources[0] === "tiktok";
+  const dataTikTokOnlyUnavailable =
+    dataTikTokUnavailable &&
+    data?.effectiveSources?.length === 1 &&
+    data.effectiveSources[0] === "tiktok";
+  const hasMixedTikTokOutage =
+    (periodsTikTokUnavailable && !periodsTikTokOnlyUnavailable) ||
+    (dataTikTokUnavailable && !dataTikTokOnlyUnavailable);
+
   return (
     <div className="space-y-4">
       {/* Header + Refresh */}
@@ -456,7 +474,7 @@ export default function SalesOverviewPage() {
                 they've been seen in the data (knownChannels grows, never
                 shrinks, so chips stay put while filtering). */}
             {Array.from(
-              new Set(["amazon", "walmart", "still-frozen", "nan-health", ...knownChannels]),
+              new Set(["amazon", "walmart", "still-frozen", "tiktok", "nan-health", ...knownChannels]),
             ).map((c) => (
               <ChannelToggle
                 key={c}
@@ -504,10 +522,13 @@ export default function SalesOverviewPage() {
         </CardContent>
       </Card>
 
-      {(storesError || (ready && !selectedStoreIds.length) || periodsError || data?.partialHistory) && (
+      {(storesError || (ready && !selectedStoreIds.length) || periodsError || data?.partialHistory || hasMixedTikTokOutage) && (
         <p role="status" className="text-xs text-ink-3">
           {storesError ? "Store list unavailable." : ready && !selectedStoreIds.length ? "Select a store to see its sales." :
-            periodsError ? "Period totals unavailable. Refresh to retry." : "Older Still Frozen orders may be missing from this period or its comparison. Shopify provides the most recent 60 days."}
+            periodsError ? "Period totals unavailable. Refresh to retry." :
+            hasMixedTikTokOutage
+              ? "TikTok Shop sales are temporarily unavailable — combined totals and comparisons exclude TikTok."
+              : "Older Still Frozen orders may be missing from this period or its comparison. Shopify provides the most recent 60 days."}
         </p>
       )}
       {error && (
@@ -522,36 +543,50 @@ export default function SalesOverviewPage() {
       {/* Period tiles — Sellerboard / Veeqo Profit Analyzer style. Each
           tile is a clickable filter that drives the chart + breakdowns +
           orders list below. The selected tile gets accent color. */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        {(
-          [
-            { key: "today", presetId: "today" as const, accent: "blue" },
-            { key: "yesterday", presetId: "yesterday" as const, accent: "slate" },
-            { key: "mtd", presetId: "mtd" as const, accent: "teal" },
-            { key: "thisMonth", presetId: "mtd" as const, accent: "indigo" },
-            { key: "lastMonth", presetId: "lastMonth" as const, accent: "green" },
-          ] as const
-        ).map((cfg) => {
-          const tile = periods?.tiles[cfg.key];
-          const active =
-            preset !== "custom" &&
-            ((cfg.key === "thisMonth" && preset === "mtd") ||
-              (cfg.key !== "thisMonth" && preset === cfg.presetId));
-          return (
-            <PeriodTileCard
-              key={cfg.key}
-              accent={cfg.accent}
-              loading={periodsLoading && !tile}
-              active={active}
-              tile={tile}
-              onClick={() => setPreset(cfg.presetId)}
-            />
-          );
-        })}
-      </div>
+      {periodsTikTokOnlyUnavailable ? (
+        <Card>
+          <CardContent role="status" className="py-5 text-center text-[12.5px] text-ink-3">
+            TikTok Shop period totals are temporarily unavailable. Refresh to retry.
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          {(
+            [
+              { key: "today", presetId: "today" as const, accent: "blue" },
+              { key: "yesterday", presetId: "yesterday" as const, accent: "slate" },
+              { key: "mtd", presetId: "mtd" as const, accent: "teal" },
+              { key: "thisMonth", presetId: "mtd" as const, accent: "indigo" },
+              { key: "lastMonth", presetId: "lastMonth" as const, accent: "green" },
+            ] as const
+          ).map((cfg) => {
+            const tile = periods?.tiles[cfg.key];
+            const active =
+              preset !== "custom" &&
+              ((cfg.key === "thisMonth" && preset === "mtd") ||
+                (cfg.key !== "thisMonth" && preset === cfg.presetId));
+            return (
+              <PeriodTileCard
+                key={cfg.key}
+                accent={cfg.accent}
+                loading={periodsLoading && !tile}
+                active={active}
+                tile={tile}
+                onClick={() => setPreset(cfg.presetId)}
+              />
+            );
+          })}
+        </div>
+      )}
 
       {/* Daily revenue chart */}
-      {data && data.dailyRevenue.length > 0 && (
+      {dataTikTokOnlyUnavailable ? (
+        <Card>
+          <CardContent role="status" className="py-6 text-center text-[12.5px] text-ink-3">
+            TikTok Shop sales report is temporarily unavailable. Refresh to retry.
+          </CardContent>
+        </Card>
+      ) : data && data.dailyRevenue.length > 0 && (
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm">
@@ -603,7 +638,7 @@ export default function SalesOverviewPage() {
       )}
 
       {/* Channel + Status side-by-side */}
-      {data && (
+      {data && !dataTikTokOnlyUnavailable && (
         <div className="grid gap-3 lg:grid-cols-2">
           {/* Channel split */}
           {data.byChannel.length > 0 && (
@@ -757,7 +792,7 @@ export default function SalesOverviewPage() {
       )}
 
       {/* Orders list */}
-      {data && (
+      {data && !dataTikTokOnlyUnavailable && (
         <Card>
           <CardHeader className="pb-2">
             <div className="flex flex-wrap items-center justify-between gap-3">

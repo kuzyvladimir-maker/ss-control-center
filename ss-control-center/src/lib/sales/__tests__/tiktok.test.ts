@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { isCountableTikTokSale, readTikTokSalesSafe } from "../tiktok";
+import { pickProcurementShipBy, resolveShipBy } from "../../shipping/ship-by";
+
+describe("TikTok Shop sales resilience and payment eligibility", () => {
+  it("counts paid non-cancelled orders and excludes unpaid or cancelled rows", () => {
+    assert.equal(isCountableTikTokSale({ status: "Unshipped", paid: true }), true);
+    assert.equal(isCountableTikTokSale({ status: "Shipped", paid: true }), true);
+    assert.equal(isCountableTikTokSale({ status: "Pending", paid: true }), true);
+    assert.equal(isCountableTikTokSale({ status: "Pending", paid: false }), false);
+    assert.equal(isCountableTikTokSale({ status: "Cancelled", paid: true }), false);
+    assert.equal(isCountableTikTokSale({ status: "Canceled", paid: true }), false);
+  });
+
+  it("degrades gracefully when JACKIE_API_TOKEN is missing", async () => {
+    const prev = process.env.JACKIE_API_TOKEN;
+    delete process.env.JACKIE_API_TOKEN;
+    try {
+      const res = await readTikTokSalesSafe(
+        new Date("2026-12-01T00:00:00Z"),
+        new Date("2026-12-06T23:59:59Z"),
+      );
+      assert.equal(res.unavailable, true);
+      assert.deepEqual(res.orders, []);
+      assert.match(res.reason ?? "", /not configured/i);
+    } finally {
+      if (prev !== undefined) process.env.JACKIE_API_TOKEN = prev;
+    }
+  });
+
+  it("degrades gracefully when the bridge returns HTTP 502 or times out", async () => {
+    const prevToken = process.env.JACKIE_API_TOKEN;
+    const prevFetch = globalThis.fetch;
+    process.env.JACKIE_API_TOKEN = "test-token";
+    try {
+      globalThis.fetch = (async () => new Response("bad gateway", { status: 502 })) as typeof fetch;
+      const badGw = await readTikTokSalesSafe(
+        new Date("2026-12-01T00:00:00Z"),
+        new Date("2026-12-06T23:59:59Z"),
+      );
+      assert.equal(badGw.unavailable, true);
+      assert.deepEqual(badGw.orders, []);
+      assert.match(badGw.reason ?? "", /502/);
+
+      globalThis.fetch = (async () => {
+        throw new Error("network timeout");
+      }) as typeof fetch;
+      const timedOut = await readTikTokSalesSafe(
+        new Date("2026-12-01T00:00:00Z"),
+        new Date("2026-12-06T23:59:59Z"),
+      );
+      assert.equal(timedOut.unavailable, true);
+      assert.deepEqual(timedOut.orders, []);
+      assert.match(timedOut.reason ?? "", /timeout/i);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevToken !== undefined) process.env.JACKIE_API_TOKEN = prevToken;
+      else delete process.env.JACKIE_API_TOKEN;
+    }
+  });
+
+  it("parses valid paid and unpaid rows from the bridge", async () => {
+    const prevToken = process.env.JACKIE_API_TOKEN;
+    const prevFetch = globalThis.fetch;
+    process.env.JACKIE_API_TOKEN = "test-token";
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            orders: [
+              { id: "577738370566557784", number: "577738370566557784", date: "2026-12-05T16:52:07Z", total: 41.44, status: "Unshipped", paid: true, units: 1 },
+              { id: "577738370566557785", number: "577738370566557785", date: "2026-12-05T17:00:00Z", total: 50, status: "Pending", paid: false, units: 1 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch;
+      const res = await readTikTokSalesSafe(
+        new Date("2026-12-01T00:00:00Z"),
+        new Date("2026-12-06T23:59:59Z"),
+      );
+      assert.equal(res.unavailable, false);
+      assert.equal(res.orders.length, 2);
+      assert.equal(res.orders.filter(isCountableTikTokSale).length, 1);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevToken !== undefined) process.env.JACKIE_API_TOKEN = prevToken;
+      else delete process.env.JACKIE_API_TOKEN;
+    }
+  });
+});
+
+describe("TikTok Ship-By precedence across Shipping, Fulfillment, and Procurement", () => {
+  it("uses TikTok due_date (rts_sla_time) over Veeqo expected_dispatch_date and ignores deliver_by", () => {
+    const order = {
+      dispatch_date: null,
+      expected_dispatch_date: "2026-12-15T12:00:00Z",
+      due_date: "2026-12-09T07:59:59Z",
+      deliver_by: "2026-12-20T07:59:59Z",
+      created_at: "2026-12-06T06:38:12Z",
+    };
+    assert.equal(pickProcurementShipBy(order, "tiktok"), "2026-12-09T07:59:59Z");
+    const resolved = resolveShipBy(order, "tiktok");
+    assert.deepEqual(resolved, { shipBy: "2026-12-08", estimated: false });
+
+    const missingSla = {
+      dispatch_date: null,
+      expected_dispatch_date: "2026-12-15T12:00:00Z",
+      due_date: null,
+      deliver_by: "2026-12-20T07:59:59Z",
+      created_at: "2026-12-06T06:38:12Z",
+    };
+    assert.equal(pickProcurementShipBy(missingSla, "tiktok"), null);
+    assert.equal(resolveShipBy(missingSla, "tiktok").estimated, true);
+  });
+});

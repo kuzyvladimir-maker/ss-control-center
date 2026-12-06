@@ -6,18 +6,18 @@ import { GET } from "@/app/api/sales-overview/route";
 
 test("company totals, client totals and store subsets use different order sources", () => {
   const company = overviewScope(new URLSearchParams());
-  assert.ok(company.wantAmazon && company.wantWalmart && company.wantFrozen);
+  assert.ok(company.wantAmazon && company.wantWalmart && company.wantFrozen && company.wantTikTok);
   assert.ok(company.allowsVeeqo("ebay"));
-  for (const key of ["amazon", "walmart", "still-frozen", "nan-health"]) assert.equal(company.allowsVeeqo(key), false);
+  for (const key of ["amazon", "walmart", "still-frozen", "tiktok", "nan-health"]) assert.equal(company.allowsVeeqo(key), false);
   const client = overviewScope(new URLSearchParams("channels=nan-health"));
   assert.ok(client.wantVeeqo && client.allowsVeeqo("nan-health"));
-  assert.equal(client.wantFrozen || client.wantAmazon || client.wantWalmart || client.allowsVeeqo("ebay"), false);
-  const filtered = overviewScope(new URLSearchParams("storeIds=still-frozen,S2,nan-health"), [{ channel: "Amazon", storeIndex: 2 }]);
+  assert.equal(client.wantFrozen || client.wantTikTok || client.wantAmazon || client.wantWalmart || client.allowsVeeqo("ebay"), false);
+  const filtered = overviewScope(new URLSearchParams("storeIds=still-frozen,tiktok,S2,nan-health"), [{ channel: "Amazon", storeIndex: 2 }]);
   assert.deepEqual(filtered.amazonIndexes, [2]);
-  assert.ok(filtered.wantFrozen && filtered.wantAmazon);
+  assert.ok(filtered.wantFrozen && filtered.wantTikTok && filtered.wantAmazon);
   assert.equal(filtered.wantWalmart || filtered.wantVeeqo, false);
   const mismatch = overviewScope(new URLSearchParams("storeIds=S2&channels=still-frozen"), [{ channel: "Amazon", storeIndex: 2 }]);
-  assert.equal(mismatch.wantAmazon || mismatch.wantWalmart || mismatch.wantVeeqo || mismatch.wantFrozen, false);
+  assert.equal(mismatch.wantAmazon || mismatch.wantWalmart || mismatch.wantVeeqo || mismatch.wantFrozen || mismatch.wantTikTok, false);
 });
 
 test("custom Eastern dates include the entire final day and keep both Still Frozen order IDs", async t => {
@@ -77,4 +77,65 @@ test("cancelled orders stay listed but share no base with sales, units or averag
   );
   assert.deepEqual(result.byChannel, [{ channel: "still-frozen", revenue: 228.91, orders: 2 }]);
   assert.equal(result.dailyRevenue.reduce((n: number, d: { orders: number }) => n + d.orders, 0), 2);
+});
+
+test("TikTok Shop sales flow from the live TikTok bridge and exclude cancelled and unpaid orders", async t => {
+  const token = process.env.JACKIE_API_TOKEN;
+  process.env.JACKIE_API_TOKEN = "test";
+  t.after(() => { if (token === undefined) delete process.env.JACKIE_API_TOKEN; else process.env.JACKIE_API_TOKEN = token; });
+  const orders = [
+    { id: "577738370566557784", number: "577738370566557784", date: "2026-12-05T21:52:07.000Z", total: 41.44, units: 1, status: "Unshipped", paid: true },
+    { id: "577739848470073678", number: "577739848470073678", date: "2026-12-06T11:38:12.000Z", total: 39.00, units: 1, status: "Unshipped", paid: true },
+    { id: "577700000000000000", number: "577700000000000000", date: "2026-12-06T12:00:00.000Z", total: 39.00, units: 1, status: "Cancelled", paid: true },
+    { id: "577700000000000001", number: "577700000000000001", date: "2026-12-06T12:30:00.000Z", total: 55.00, units: 1, status: "Pending", paid: false },
+  ];
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.match(url, /tiktok-sales$/);
+    const bounds = JSON.parse(String(options.body));
+    return Response.json({ orders: orders.filter(o => o.date >= bounds.from && o.date <= bounds.to) });
+  });
+  const result = await (await GET(new NextRequest(
+    "https://example.test/api/sales-overview?from=2026-12-05&to=2026-12-06&channels=tiktok",
+  ))).json();
+  assert.equal(result.summary.revenue, 80.44);
+  assert.equal(result.summary.orders, 2);
+  assert.equal(result.summary.units, 2);
+  assert.equal(result.summary.cancelled, 1);
+  assert.equal(result.summary.pending, 1);
+  assert.equal(result.orders.length, 4);
+  assert.deepEqual(result.byChannel, [{ channel: "tiktok", revenue: 80.44, orders: 2 }]);
+  assert.deepEqual(result.unavailableChannels, []);
+});
+
+test("TikTok Shop bridge outage preserves healthy channels and marks TikTok unavailable", async t => {
+  const token = process.env.JACKIE_API_TOKEN;
+  process.env.JACKIE_API_TOKEN = "test";
+  t.after(() => { if (token === undefined) delete process.env.JACKIE_API_TOKEN; else process.env.JACKIE_API_TOKEN = token; });
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.endsWith("still-frozen-sales")) {
+      return Response.json({
+        orders: [
+          { id: "7339170726132", number: "#1005", date: "2026-12-05T19:32:00.000Z", total: 150.44, units: 1, status: "Unshipped" },
+        ],
+      });
+    }
+    return new Response("upstream error", { status: 502 });
+  });
+  const res = await GET(new NextRequest(
+    "https://example.test/api/sales-overview?from=2026-12-05&to=2026-12-06&channels=still-frozen,tiktok",
+  ));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.summary.revenue, 150.44);
+  assert.equal(body.summary.orders, 1);
+  assert.deepEqual(body.effectiveSources, ["still-frozen", "tiktok"]);
+  assert.deepEqual(body.unavailableChannels, ["tiktok"]);
+
+  const tiktokPlusNan = await GET(new NextRequest(
+    "https://example.test/api/sales-overview?from=2026-12-05&to=2026-12-06&channels=tiktok,nan-health&storeIds=tiktok,nan-health",
+  ));
+  assert.equal(tiktokPlusNan.status, 200);
+  const tiktokOnlyBody = await tiktokPlusNan.json();
+  assert.deepEqual(tiktokOnlyBody.effectiveSources, ["tiktok"]);
+  assert.deepEqual(tiktokOnlyBody.unavailableChannels, ["tiktok"]);
 });

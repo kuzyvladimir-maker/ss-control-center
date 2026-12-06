@@ -25,6 +25,7 @@ import { isHiddenVeeqoOrder } from "./hidden-orders";
 import { hasTag, PROCUREMENT_TAGS } from "./tags";
 import { getInternalNotes } from "./notes";
 import { isMalformedVeeqoOrder, ITEM_FIELDS } from "./normalize";
+import { pickProcurementShipBy } from "@/lib/shipping/ship-by";
 import {
   parseProcurementBlock,
   type LineItemStatus,
@@ -649,11 +650,12 @@ export function buildProcurementCards(
         }
       }
 
+      const channelKey = order.channel?.type_code ?? order.channel?.name ?? "Unknown";
       const card: ProcurementCard = {
         lineItemId,
         orderId,
         orderNumber: order.number ?? orderId,
-        channel: order.channel?.type_code ?? order.channel?.name ?? "Unknown",
+        channel: channelKey,
         storeName: order.channel?.name ?? "Unknown",
         customerName: pickCustomerName(order),
         productId: String(product.id ?? ""),
@@ -665,12 +667,7 @@ export function buildProcurementCards(
         remaining,
         status,
         fromMike,
-        shipBy:
-          order.dispatch_date ??
-          order.expected_dispatch_date ??
-          order.due_date ??
-          order.deliver_by ??
-          null,
+        shipBy: pickProcurementShipBy(order, channelKey),
         expectedDispatchDate: order.expected_dispatch_date ?? null,
         isPremium: Boolean(order.is_premium ?? order.priority === "premium"),
         shippingMethod: order.delivery_method?.name ?? null,

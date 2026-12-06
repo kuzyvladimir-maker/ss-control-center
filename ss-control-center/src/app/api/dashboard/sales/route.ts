@@ -1,5 +1,6 @@
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
-import { includesStillFrozen, shopifyStores } from "@/lib/store-filter/shopify";
+import { isCountableTikTokSale, readTikTokSalesSafe } from "@/lib/sales/tiktok";
+import { includesStillFrozen, includesTikTok, shopifyStores } from "@/lib/store-filter/shopify";
 import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 import { NextResponse } from "next/server";
 import { prismaReports as prisma } from "@/lib/prisma";
@@ -133,7 +134,7 @@ async function build(rawStoreIds: string | null) {
     const earliestDate = lastMonthStart;
     const partialLastMonth = includesStillFrozen(storeIds) && lastMonthStart < stillFrozenCompleteFrom(realNow);
 
-    const [amazonOrders, walmartOrders, stillFrozenOrders] = await Promise.all([
+    const [amazonOrders, walmartOrders, stillFrozenOrders, tiktokRes] = await Promise.all([
       amazonStoreIndexes.length > 0
         ? prisma.amazonOrder.findMany({
             where: {
@@ -154,6 +155,9 @@ async function build(rawStoreIds: string | null) {
           })
         : Promise.resolve([]),
       includesStillFrozen(storeIds) ? readStillFrozenSales(earliestDate, realNow) : Promise.resolve([]),
+      includesTikTok(storeIds)
+        ? readTikTokSalesSafe(earliestDate, realNow)
+        : Promise.resolve({ orders: [], unavailable: false }),
     ]);
 
     const amzSeed: PeriodSeed[] = amazonOrders.map((o) => ({
@@ -165,7 +169,9 @@ async function build(rawStoreIds: string | null) {
       total: o.orderTotal || 0,
     }));
     const sfSeed = stillFrozenOrders.filter(order => !/^cancell?ed$/i.test(order.status));
-    const allSeed = [...amzSeed, ...wmtSeed, ...sfSeed];
+    const tiktokSeed = tiktokRes.orders.filter(isCountableTikTokSale);
+    const allSeed = [...amzSeed, ...wmtSeed, ...sfSeed, ...tiktokSeed];
+    const unavailableChannels = tiktokRes.unavailable ? ["tiktok"] : [];
 
     const windows = {
       todayStart,
@@ -195,10 +201,12 @@ async function build(rawStoreIds: string | null) {
       breakdown: {
         amazon: amazonBreakdown,
         "still-frozen": includesStillFrozen(storeIds) ? buildPeriods(sfSeed, windows) : null,
+        tiktok: includesTikTok(storeIds) && !tiktokRes.unavailable ? buildPeriods(tiktokSeed, windows) : null,
         walmart: walmartBreakdown,
       },
       meta: {
         partialLastMonth,
+        unavailableChannels,
         tz: TZ,
         asOf: new Date().toISOString(),
         storeIdsApplied: [...stores.map(s => s.id), ...shopifyStores.filter(s => storeIds === null || storeIds.includes(s.id)).map(s => s.id)],
@@ -360,7 +368,7 @@ function emptyResponse(storeIdsApplied: string[]) {
         reason: "No stores selected",
       },
     },
-    breakdown: { amazon: null, walmart: null, "still-frozen": null },
+    breakdown: { amazon: null, walmart: null, "still-frozen": null, tiktok: null },
     meta: {
       tz: TZ,
       asOf: new Date().toISOString(),

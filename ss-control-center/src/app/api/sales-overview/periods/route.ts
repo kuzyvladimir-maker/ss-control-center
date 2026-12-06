@@ -21,6 +21,7 @@
  * tables this comes back in well under a second.
  */
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
+import { readTikTokSalesSafe } from "@/lib/sales/tiktok";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { readOverviewScope } from "@/lib/sales/overview-scope";
 import { NextRequest, NextResponse } from "next/server";
@@ -92,6 +93,7 @@ interface NormalizedOrder {
   total: number;
   itemsCount: number;
   status: string;
+  paid?: boolean;
 }
 
 function normalizeStatus(raw: string): string {
@@ -225,8 +227,8 @@ interface Summary {
 
 function summarize(orders: NormalizedOrder[]): Summary {
   // Sales, units and average order share one base with the Dashboard:
-  // cancelled orders are excluded and reported only in `cancelled`.
-  const sold = orders.filter((o) => o.status !== "Cancelled");
+  // cancelled and unpaid orders are excluded from revenue/order totals.
+  const sold = orders.filter((o) => o.status !== "Cancelled" && o.paid !== false);
   const revenue = sold.reduce((s, o) => s + o.total, 0);
   const units = sold.reduce((s, o) => s + (o.itemsCount || 0), 0);
   const n = sold.length;
@@ -326,14 +328,22 @@ export async function GET(request: NextRequest) {
     // and silently dropped every non-cached channel).
     const broadestFrom = priorWindows.lastMonth.from; // start of month-before-last
     const broadestTo = now;
-    const [veeqo, frozen] = await Promise.all([
+    const [veeqo, frozen, tiktokRes] = await Promise.all([
       sel.wantVeeqo ? loadOtherChannelOrdersFromVeeqo(broadestFrom, broadestTo, sel.allowsVeeqo) : [],
       sel.wantFrozen ? readStillFrozenSales(broadestFrom, broadestTo) : [],
+      sel.wantTikTok ? readTikTokSalesSafe(broadestFrom, broadestTo) : Promise.resolve({ orders: [], unavailable: false }),
     ]);
-    const veeqoOthers = [...veeqo, ...frozen.map(o => ({
-      total: o.total, status: normalizeStatus(o.status), itemsCount: o.units,
-      createdAt: o.date, channel: "still-frozen",
-    }))];
+    const veeqoOthers = [
+      ...veeqo,
+      ...frozen.map(o => ({
+        total: o.total, status: normalizeStatus(o.status), itemsCount: o.units,
+        createdAt: o.date, channel: "still-frozen",
+      })),
+      ...tiktokRes.orders.map(o => ({
+        total: o.total, status: normalizeStatus(o.status), paid: o.paid, itemsCount: o.units,
+        createdAt: o.date, channel: "tiktok",
+      })),
+    ];
 
     // Fire every window query in parallel — current + prior, all 5 periods.
     // All summarizeWindow calls now reuse the SAME veeqoOthers array,
@@ -380,8 +390,18 @@ export async function GET(request: NextRequest) {
       cancelled: Math.round(mtdCur.cancelled * scale),
     };
 
+    const effectiveSources = [
+      ...(sel.wantAmazon ? ["amazon"] : []),
+      ...(sel.wantWalmart ? ["walmart"] : []),
+      ...(sel.wantVeeqo ? ["veeqo"] : []),
+      ...(sel.wantFrozen ? ["still-frozen"] : []),
+      ...(sel.wantTikTok ? ["tiktok"] : []),
+    ];
+
     return NextResponse.json({
       asOf: now.toISOString(),
+      effectiveSources,
+      unavailableChannels: tiktokRes.unavailable ? ["tiktok"] : [],
       forecast: {
         daysInMonth,
         elapsedDays: Math.round(elapsedDays * 100) / 100,

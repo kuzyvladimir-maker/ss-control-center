@@ -135,7 +135,7 @@ export default function ProcurementPage() {
   // Quick filter by sales channel (toggle: click = on, click again = off).
   // null = show all channels.
   const [channelFilter, setChannelFilter] = useState<
-    "amazon" | "walmart" | "still_frozen" | null
+    "amazon" | "walmart" | "still_frozen" | "tiktok" | null
   >(null);
   // Quick filter by ship-by date bucket. null = show all dates.
   const [shipByFilter, setShipByFilter] = useState<ShipByBucket | null>(null);
@@ -600,6 +600,13 @@ export default function ProcurementPage() {
     return ids.size;
   }, [cards]);
 
+  // Distinct TikTok Shop orders — drives the conditional "TikTok Shop" chip.
+  const tiktokOrderCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of cards) if (c.channel.toLowerCase().includes("tiktok")) ids.add(c.orderId);
+    return ids.size;
+  }, [cards]);
+
   // Sort cards: by ship-by ascending (urgent first) OR by title alphabetically.
   // Cards with no ship-by sink to the bottom in the shipBy view.
   const sortedCards = useMemo(() => {
@@ -848,6 +855,31 @@ export default function ProcurementPage() {
               Still Frozen
               <span className="tabular text-[10.5px] font-semibold">
                 {stillFrozenOrderCount}
+              </span>
+            </button>
+          )}
+
+          {tiktokOrderCount > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setChannelFilter((prev) =>
+                  prev === "tiktok" ? null : "tiktok",
+                )
+              }
+              aria-pressed={channelFilter === "tiktok"}
+              title="TikTok Shop orders only"
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-semibold transition-colors",
+                channelFilter === "tiktok"
+                  ? "border-black bg-black text-white"
+                  : "border-rule bg-surface text-ink-2 hover:border-ink hover:text-ink-1",
+              )}
+            >
+              <span className="text-[11px] leading-none text-[#fe2c55]">●</span>
+              TikTok Shop
+              <span className="tabular text-[10.5px] font-semibold">
+                {tiktokOrderCount}
               </span>
             </button>
           )}

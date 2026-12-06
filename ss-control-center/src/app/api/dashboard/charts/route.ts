@@ -1,5 +1,6 @@
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
-import { includesStillFrozen } from "@/lib/store-filter/shopify";
+import { isCountableTikTokSale, readTikTokSalesSafe } from "@/lib/sales/tiktok";
+import { includesStillFrozen, includesTikTok } from "@/lib/store-filter/shopify";
 import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 /**
  * GET /api/dashboard/charts?storeIds=…
@@ -78,7 +79,7 @@ async function build(rawStoreIds: string | null) {
     const since = new Date(Date.parse(`${firstDay}T00:00:00Z`) - DAY_MS);
     const firstWeek = addDays(mondayOf(today), -7 * 11);
 
-    const [amazon, walmart, frozen, adjustments, stillFrozen] = await Promise.all([
+    const [amazon, walmart, frozen, adjustments, stillFrozen, tiktokRes] = await Promise.all([
       amazonIdx.length
         ? prisma.amazonOrder.findMany({
             where: {
@@ -112,10 +113,14 @@ async function build(rawStoreIds: string | null) {
         select: { adjustmentDate: true, adjustmentAmount: true },
       }),
       includesStillFrozen(storeIds) ? readStillFrozenSales(since, now) : Promise.resolve([]),
+      includesTikTok(storeIds)
+        ? readTikTokSalesSafe(since, now)
+        : Promise.resolve({ orders: [], unavailable: false }),
     ]);
 
     const orders = [
       ...stillFrozen.filter(order => !/^cancell?ed$/i.test(order.status)).map(o => ({ at: o.date, total: o.total })),
+      ...tiktokRes.orders.filter(isCountableTikTokSale).map(o => ({ at: o.date, total: o.total })),
       ...amazon.map((o) => ({ at: o.purchaseDate, total: o.orderTotal || 0 })),
       ...walmart.map((o) => ({ at: o.orderDate, total: o.orderTotal || 0 })),
     ];
@@ -169,6 +174,7 @@ async function build(rawStoreIds: string | null) {
       today,
       // Exclude the boundary day when only a part of it is guaranteed.
       completeSince: includesStillFrozen(storeIds) ? addDays(ymdET(stillFrozenCompleteFrom(now)), 1) : null,
+      unavailableChannels: tiktokRes.unavailable ? ["tiktok"] : [],
       nowHour: hourET(now),
       daily: [...daily.entries()].map(([date, v]) => ({
         date,

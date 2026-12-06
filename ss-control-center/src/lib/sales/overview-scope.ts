@@ -21,12 +21,13 @@ export function overviewScope(params: URLSearchParams, stores: StoreRow[] = []) 
   const wantAmazon = !nan && allowed("amazon") && (amazonIndexes === null || amazonIndexes.length > 0);
   const wantWalmart = !nan && allowed("walmart") && (rawStores === null || stores.some(s => s.channel === "Walmart"));
   const wantFrozen = !nan && allowed("still-frozen") && (rawStores === null || ids.has("still-frozen"));
+  const wantTikTok = !nan && allowed("tiktok") && (rawStores === null || ids.has("tiktok"));
   function allowsVeeqo(key: string) {
     if (key === "nan-health") return nan;
-    return !nan && rawStores === null && allowed(key) && !["amazon", "walmart", "still-frozen"].includes(key);
+    return !nan && rawStores === null && allowed(key) && !["amazon", "walmart", "still-frozen", "tiktok"].includes(key);
   }
   const wantVeeqo = nan || rawStores === null && (allChannels || [...channels].some(allowsVeeqo));
-  return { amazonIndexes, wantAmazon, wantWalmart, wantFrozen, wantVeeqo, allowsVeeqo };
+  return { amazonIndexes, wantAmazon, wantWalmart, wantFrozen, wantTikTok, wantVeeqo, allowsVeeqo };
 }
 
 export async function readOverviewScope(params: URLSearchParams) {

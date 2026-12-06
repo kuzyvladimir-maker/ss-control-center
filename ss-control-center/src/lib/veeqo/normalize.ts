@@ -95,6 +95,10 @@ export function isMalformedVeeqoOrder(
 // See docs/wiki/still-frozen-veeqo-import-gap.md.
 export const STILL_FROZEN_SHOPIFY_CHANNEL_ID = 1212612;
 export const STILL_FROZEN_DIRECT_CHANNEL_ID = 1281567;
+// TikTok Shop (Salutem Vita) lives in Veeqo as a custom_integration channel
+// ("TikTok channel"). Present it as canonical `tiktok` / "TikTok Shop" so
+// Procurement, Shipping Labels, Dashboard, and Search treat it consistently.
+export const TIKTOK_VEEQO_CHANNEL_ID = 1013701;
 
 function aliasStillFrozenDirectChannel(o: Record<string, any>): void {
   const channel = isObj(o.channel) ? (o.channel as Record<string, any>) : null;
@@ -109,6 +113,20 @@ function aliasStillFrozenDirectChannel(o: Record<string, any>): void {
     veeqo_store_id: STILL_FROZEN_DIRECT_CHANNEL_ID,
   };
   if (o.channel_id != null) o.channel_id = STILL_FROZEN_SHOPIFY_CHANNEL_ID;
+}
+
+function aliasTikTokCustomChannel(o: Record<string, any>): void {
+  const channel = isObj(o.channel) ? (o.channel as Record<string, any>) : null;
+  const id = String(channel?.id ?? o.channel_id ?? "");
+  if (id !== String(TIKTOK_VEEQO_CHANNEL_ID)) return;
+  o.channel = {
+    ...(channel ?? {}),
+    id: TIKTOK_VEEQO_CHANNEL_ID,
+    name: "TikTok Shop",
+    type_code: "tiktok",
+    veeqo_raw_type_code: channel?.type_code ?? "custom_integration",
+  };
+  if (o.channel_id != null) o.channel_id = TIKTOK_VEEQO_CHANNEL_ID;
 }
 
 // The Still Frozen delivery line `SF-DLV-<state>-<code>` ("Insulated cooler &
@@ -136,6 +154,7 @@ export function normalizeVeeqoOrder<T>(order: T): T {
   if (!isObj(order)) return order;
   const o = order as Record<string, any>;
   aliasStillFrozenDirectChannel(o);
+  aliasTikTokCustomChannel(o);
   for (const field of ORDER_ARRAY_FIELDS) {
     const v = o[field];
     if (v == null || Array.isArray(v)) continue;

@@ -112,6 +112,17 @@ test("overview keeps the purchased variant and marketplace and calculates a miss
   assert.match(row.productName ?? "", /2-Pack Bundle/);
   assert.equal(row.marketplace, "eBay");
   assert.equal(row.shipBy, "2026-12-02");
+
+  const tt = fulfilmentOverview([{
+    id: 2349717417, number: "577739848470073678",
+    channel: { id: 1013701, name: "TikTok channel", type_code: "custom_integration" },
+    due_date: "2026-12-09T07:59:59.000Z",
+    line_items: [{ sellable: { product_title: "Advanced Detox Cleanse", title: "1 Pack" } }],
+  }], new Set(), () => null);
+  assert.equal(tt.counts.tiktok, 1);
+  assert.equal(tt.rows[0].storeId, "tiktok");
+  assert.equal(tt.rows[0].storeName, "TikTok Shop");
+  assert.equal(tt.rows[0].marketplace, "TikTok");
 });
 
 test("fulfilment overview shows the same revised Amazon deadline as Shipping Labels", () => {

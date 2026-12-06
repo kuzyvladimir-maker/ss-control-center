@@ -632,7 +632,7 @@ export default function DashboardPage() {
                           </td>
                           <td className="px-4 py-2.5">
                             <div className="flex items-center gap-2">
-                              {["still-frozen", "nan-health"].includes(o.storeId) || o.marketplace === "Amazon"
+                              {["still-frozen", "nan-health", "tiktok"].includes(o.storeId) || o.marketplace === "Amazon"
                             ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId} />
                             : <StoreAvatar store={storeKeyFor(o)} size="sm" />}
                               <div className="leading-tight">
@@ -689,7 +689,7 @@ export default function DashboardPage() {
 
                       {/* SUB: store with avatar */}
                       <div className="flex items-center gap-2 mb-1.5">
-                        {["still-frozen", "nan-health"].includes(o.storeId) || o.marketplace === "Amazon"
+                        {["still-frozen", "nan-health", "tiktok"].includes(o.storeId) || o.marketplace === "Amazon"
                             ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId} />
                             : <StoreAvatar store={storeKeyFor(o)} size="sm" />}
                         <div className="min-w-0 flex-1 leading-tight">

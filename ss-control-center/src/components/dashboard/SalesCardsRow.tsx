@@ -48,10 +48,17 @@ interface SalesResponse {
    *  no orders in the lookback window. */
   breakdown?: {
     "still-frozen"?: BreakdownPeriods | null;
+    tiktok?: BreakdownPeriods | null;
     amazon: BreakdownPeriods | null;
     walmart: BreakdownPeriods | null;
   };
-  meta: { tz: string; asOf: string; storeIdsApplied: string[]; partialLastMonth?: boolean };
+  meta: {
+    tz: string;
+    asOf: string;
+    storeIdsApplied: string[];
+    partialLastMonth?: boolean;
+    unavailableChannels?: string[];
+  };
 }
 
 /**
@@ -112,6 +119,9 @@ export function SalesCardsRow({
   // drill from a headline number into the underlying orders.
   const channels = [...new Set(selectedStores.map(s => s.channel === "Shopify" ? s.id : s.channel.toLowerCase()))];
   const ownChannels = channels.filter(key => key !== "nan-health");
+  const unavailable = new Set(data.meta.unavailableChannels ?? []);
+  const tiktokUnavailable = unavailable.has("tiktok");
+  const tiktokOnlyUnavailable = tiktokUnavailable && ownChannels.length === 1 && ownChannels[0] === "tiktok";
   function detail(period: string, keys = ownChannels) {
     const params = new URLSearchParams({ period, channels: keys.join(","), storeIds: selectedStoreIds.join(",") });
     return `/analytics?${params}`;
@@ -124,6 +134,7 @@ export function SalesCardsRow({
           {channels.map(key => {
             const period = data.breakdown?.[key as keyof NonNullable<SalesResponse["breakdown"]>]?.lastMonth;
             const fulfilment = key === "nan-health";
+            const channelUnavailable = unavailable.has(key);
             return (
               <Link key={key} href={detail("lastMonth", [key])}
                 className="flex min-w-0 items-center gap-3 rounded-lg border border-rule bg-surface px-4 py-3 hover:border-silver-line">
@@ -131,6 +142,7 @@ export function SalesCardsRow({
                 <span className="min-w-0">
                   <span className="block font-semibold text-ink">{channelLabel(key)}</span>
                   <span className="block text-xs text-ink-3">{fulfilment ? "Client fulfilment · view orders" :
+                    channelUnavailable ? "Sales temporarily unavailable" :
                     `${formatMoney(period?.value ?? 0)} · ${period?.count ?? 0} orders · last month${key === "still-frozen" && data.meta.partialLastMonth ? " (partial)" : ""}`}</span>
                 </span>
               </Link>
@@ -138,8 +150,16 @@ export function SalesCardsRow({
           })}
         </div>
       </section>
-      {ownChannels.length > 0 && <>
-      <p className="text-xs text-ink-3">Gross order totals in USD, including shipping, before refunds. Cancelled orders excluded. Dates in New York time.</p>
+      {ownChannels.length > 0 && tiktokOnlyUnavailable && (
+        <div role="status" className="rounded-md border border-rule bg-surface-tint px-4 py-3 text-[12px] text-ink-3">
+          TikTok Shop sales are temporarily unavailable. Refresh to retry.
+        </div>
+      )}
+      {ownChannels.length > 0 && !tiktokOnlyUnavailable && <>
+      <p className="text-xs text-ink-3">
+        Gross order totals in USD, including shipping, before refunds. Cancelled and unpaid orders excluded. Dates in New York time.
+        {tiktokUnavailable ? " TikTok Shop sales are temporarily unavailable — combined totals and comparisons are partial." : ""}
+      </p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         <SalesCard
           title="Sales today"

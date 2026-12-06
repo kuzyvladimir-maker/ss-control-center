@@ -51,7 +51,7 @@ export function fulfilmentOverview(
   for (const order of orders) {
     const id = String(order.number ?? order.id);
     const kind = salesChannelKey(order.channel, order.channel_id);
-    if (shipped.has(id) && kind !== "still-frozen" && kind !== "nan-health") continue;
+    if (shipped.has(id) && kind !== "still-frozen" && kind !== "nan-health" && kind !== "tiktok") continue;
     const channel = order.channel?.name ?? order.channel_name ?? "";
     const shop = shopifyStores.find(s => s.id === kind);
     const store = shop ?? (order.channel?.type_code?.toLowerCase() === "shopify" ? null : channelToStore(channel));
@@ -65,7 +65,7 @@ export function fulfilmentOverview(
     rows.push({
       id, veeqoId: String(order.id), storeId, storeIndex: store?.storeIndex ?? null,
       storeName: store?.name ?? (channel || "Unknown"),
-      marketplace: shop ? "Shopify" : kind && kind !== "other" ? marketplaces[kind] ?? kind : /walmart/i.test(channel) ? "Walmart" : /amazon/i.test(channel) ? "Amazon" : channel || "Unknown",
+      marketplace: shop ? (shop.channel === "TikTok" ? "TikTok" : "Shopify") : kind && kind !== "other" ? marketplaces[kind] ?? kind : /walmart/i.test(channel) ? "Walmart" : /amazon/i.test(channel) ? "Amazon" : channel || "Unknown",
       productName: buildVeeqoItemTitle(item) || undefined,
       productType: tags.some(t => /frozen/i.test(t.name ?? "")) ? "Frozen" : tags.some(t => /dry/i.test(t.name ?? "")) ? "Dry" : null,
       shipBy,

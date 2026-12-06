@@ -18,6 +18,7 @@ export interface ChartsData {
   today: string;
   nowHour: number;
   completeSince?: string | null;
+  unavailableChannels?: string[];
   daily: Array<{ date: string; sales: number; orders: number }>;
   hourly: {
     today: Array<{ orders: number; sales: number }>;
@@ -181,12 +182,19 @@ export function SalesByDayChart({ data, error }: { data: ChartsData | null; erro
       </Panel>
     );
   }
+  const tiktokUnavailable = Boolean(data.unavailableChannels?.includes("tiktok"));
   if (data.feed.orderRows === 0 || series.cur.length === 0) {
     return (
       <Panel>
         {header}
         <PanelBody>
-          <EmptyState reason="No sales orders in the available history for the selected stores." />
+          <EmptyState
+            reason={
+              tiktokUnavailable
+                ? "TikTok Shop sales are temporarily unavailable."
+                : "No sales orders in the available history for the selected stores."
+            }
+          />
         </PanelBody>
       </Panel>
     );
@@ -208,6 +216,11 @@ export function SalesByDayChart({ data, error }: { data: ChartsData | null; erro
     <Panel>
       {header}
       <PanelBody>
+        {tiktokUnavailable && (
+          <p className="mb-2 text-[11px] text-ink-3">
+            TikTok Shop sales are temporarily unavailable — daily totals and comparisons exclude TikTok.
+          </p>
+        )}
         {data.completeSince && series.prev === null && <p className="mb-2 text-[11px] text-ink-3">Complete daily totals including Still Frozen begin {data.completeSince} (ET).</p>}
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
           <div className="flex items-baseline gap-2">
@@ -322,12 +335,19 @@ export function OrdersByHourChart({ data, error }: { data: ChartsData | null; er
   }
   const today = data.hourly.today.slice(0, data.nowHour + 1);
   const yest = data.hourly.yesterday;
+  const tiktokUnavailable = Boolean(data.unavailableChannels?.includes("tiktok"));
   if (yest[23].orders === 0 && today[today.length - 1].orders === 0) {
     return (
       <Panel>
         {header}
         <PanelBody>
-          <EmptyState reason="No orders recorded yesterday or today for the selected stores yet." />
+          <EmptyState
+            reason={
+              tiktokUnavailable
+                ? "TikTok Shop sales are temporarily unavailable."
+                : "No orders recorded yesterday or today for the selected stores yet."
+            }
+          />
         </PanelBody>
       </Panel>
     );
