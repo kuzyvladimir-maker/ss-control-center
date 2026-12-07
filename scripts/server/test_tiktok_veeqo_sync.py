@@ -95,6 +95,44 @@ class TikTokVeeqoSyncTests(unittest.TestCase):
             self.assertIsNone(no_rts["dispatchDate"])
             self.assertIsNone(no_rts["dueDate"])
 
+    def test_one_business_day_ship_by_uses_paid_time_and_respects_stricter_rts_sla(self):
+        import datetime as dt
+        # Sun Dec 6, 2026 18:00 UTC (10:00 PT) -> Mon Dec 7 23:59:59 PT = 2026-12-08T07:59:59Z
+        sun_paid = int(dt.datetime(2026, 12, 6, 18, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        self.assertEqual(imp._one_business_day_ship_by_iso(sun_paid), "2026-12-08T07:59:59Z")
+        # Wed Nov 25, 2026 -> skips Thanksgiving Thu Nov 26 -> Fri Nov 27 23:59:59 PT = 2026-11-28T07:59:59Z
+        wed_before_tg = int(dt.datetime(2026, 11, 25, 18, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        self.assertEqual(imp._one_business_day_ship_by_iso(wed_before_tg), "2026-11-28T07:59:59Z")
+        # Thu Dec 31, 2026 -> skips New Year's Day (Fri Jan 1) + Sat/Sun -> Mon Jan 4, 2027 PT
+        nye = int(dt.datetime(2026, 12, 31, 18, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        self.assertEqual(imp._one_business_day_ship_by_iso(nye), "2027-01-05T07:59:59Z")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.headers = {}
+
+            def fake_request(method, url, **kwargs):
+                resp = MagicMock(status_code=200)
+                resp.json.return_value = [] if url.endswith("/orders") else [
+                    {"title": "Advanced Detox Cleanse", "sellables": [{"id": 580855200, "sku_code": "ADV-DETOX_001-1P"}]}
+                ]
+                return resp
+
+            session.request.side_effect = fake_request
+            order = sample_tiktok_order(rts_sla=1796889599)  # Tue Dec 8 23:59:59 PT = 2026-12-09T07:59:59Z
+            order["paid_time"] = sun_paid
+            with patch.object(imp, "STATE_DIR", tmp), \
+                 patch.object(imp.requests, "Session", return_value=session):
+                res = imp.import_order(
+                    "577739848470073678",
+                    "veeqo-key",
+                    dry_run=True,
+                    call_fn=lambda *a, **kw: {"code": 0, "data": {"orders": [order]}},
+                )
+            # Tightened from Dec 8 PT (2-day TikTok SLA) to Dec 7 PT (1 business day from paid_time)
+            self.assertEqual(res["dueDate"], "2026-12-08T07:59:59Z")
+
     def test_sku_search_paginates_and_holds_cross_page_ambiguity(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = MagicMock()

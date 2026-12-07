@@ -46,7 +46,11 @@ import {
 } from "@/lib/shipping/packing-signature";
 import { utcToPacificYMD, todayPacific } from "@/lib/shipping/dates";
 import { bucketForYmd } from "@/lib/shipping/own-deadline";
-import { isAmazonShippingChannel, resolveShipBy } from "@/lib/shipping/ship-by";
+import {
+  isAmazonShippingChannel,
+  isTikTokShippingChannel,
+  resolveShipBy,
+} from "@/lib/shipping/ship-by";
 import { cardItemClass } from "@/lib/shipping/temp-class/card-class";
 import { isMalformedVeeqoOrder, ITEM_FIELDS } from "@/lib/veeqo/normalize";
 import {
@@ -763,11 +767,15 @@ export async function GET(request?: NextRequest) {
         // Normalizing here makes the displayed deadline identical to the one
         // the rate engine enforces.
         deliverBy: (() => {
-          const raw =
-            o.due_date ??
-            o.deliver_no_later_than ??
-            o.expected_delivery_date ??
-            null;
+          // TikTok stores its Ship-By SLA (`rts_sla_time`) in `due_date`, NOT a
+          // delivery promise — treating it as `deliverBy` flags Ground labels as
+          // "late by 5-6 days" on the card UI even when shipped ahead of Ship-By.
+          const raw = isTikTokShippingChannel(channelKey)
+            ? (o.deliver_no_later_than ?? o.expected_delivery_date ?? null)
+            : (o.due_date ??
+               o.deliver_no_later_than ??
+               o.expected_delivery_date ??
+               null);
           return raw ? utcToPacificYMD(raw) : null;
         })(),
         state,

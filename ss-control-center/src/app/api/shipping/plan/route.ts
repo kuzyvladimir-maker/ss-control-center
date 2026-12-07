@@ -27,7 +27,12 @@ import { computeLabelDate, nextMondayFrom } from "@/lib/shipping/dates";
 import { resolveBoxDimensions } from "@/lib/shipping/box-presets";
 import { findShippedPackage } from "@/lib/shipping/package-history";
 import { resolveDeliveryBy, TIKTOK_DELIVERY_WINDOW_DAYS } from "@/lib/shipping/delivery-by";
-import { pickVeeqoShipByRaw } from "@/lib/shipping/ship-by";
+import {
+  isOwnOneDayShipByChannel,
+  isTikTokShippingChannel,
+  resolveShipBy,
+} from "@/lib/shipping/ship-by";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { normalizeChannelKind } from "@/lib/shipping-label-files";
 import { computeFedexWeight } from "@/lib/shipping/fedex-weight";
 import { mergeMissingRates } from "@/lib/shipping/rate-pool-merge";
@@ -364,6 +369,22 @@ export async function GET(request: NextRequest) {
     // even if these gates ever drift from the loop's. The Frozen Monday-shift
     // refetch is deliberately NOT cached — it mutates dispatch_date first and
     // must quote live.
+    // Memoize Still Frozen Shopify lookups per request so both the prewarm/ship-by
+    // gate (customer-scheduled shipDate) and the cancellation check reuse one call.
+    const sfOrderPromises = new Map<
+      string,
+      Promise<Awaited<ReturnType<typeof getStillFrozenOrder>>>
+    >();
+    const loadStillFrozenOrder = (order: (typeof orders)[number]) => {
+      const key = String(order.id);
+      let p = sfOrderPromises.get(key);
+      if (!p) {
+        p = timed("still_frozen_order", getStillFrozenOrder(order));
+        sfOrderPromises.set(key, p);
+      }
+      return p;
+    };
+
     const ratesByAlloc = new Map<
       string,
       Awaited<ReturnType<typeof getShippingRates>>
@@ -378,15 +399,25 @@ export async function GET(request: NextRequest) {
           isProcurementPlaced(order) ||
           (ct === "shopify" && !isStillFrozenChannelOrder(order));
         if (!placed) continue;
-        const warmChannel = ct || (Number(order.channel?.id) === 1013701 ? "tiktok" : "");
-        const warmShipByRaw =
-          warmChannel === "tiktok"
-            ? pickVeeqoShipByRaw(order, warmChannel)
-            : order.dispatch_date ?? null;
-        if (
-          !orderIdFilter &&
-          (!warmShipByRaw || veeqoDateToLocal(warmShipByRaw) !== dispatchTarget)
-        )
+        const warmChannel =
+          salesChannelKey(order.channel, order.channel_id) || ct;
+        let warmShipBy: string | null;
+        if (isStillFrozenChannelOrder(order)) {
+          let sfScheduled: string | null = null;
+          try {
+            sfScheduled = (await loadStillFrozenOrder(order))?.shipDate ?? null;
+          } catch {
+            // Fail closed later inside the main loop; do not drop warmup blindly.
+          }
+          warmShipBy = sfScheduled ?? resolveShipBy(order, warmChannel).shipBy;
+        } else if (isOwnOneDayShipByChannel(warmChannel)) {
+          warmShipBy = resolveShipBy(order, warmChannel).shipBy;
+        } else {
+          warmShipBy = order.dispatch_date
+            ? veeqoDateToLocal(order.dispatch_date)
+            : null;
+        }
+        if (!orderIdFilter && (!warmShipBy || warmShipBy !== dispatchTarget))
           continue;
         if (String(order.status ?? "").toLowerCase() === "shipped") continue;
         const allocId = order.allocations?.[0]?.id;
@@ -434,16 +465,31 @@ export async function GET(request: NextRequest) {
       if (!hasPlaced && !planIsShopify) return;
       debug.filters.afterPlacedTag++;
 
-      const planIsTikTok =
-        planChannelType === "tiktok" || Number(order.channel?.id) === 1013701;
-      const shipByRaw = planIsTikTok
-        ? pickVeeqoShipByRaw(order, "tiktok")
-        : order.dispatch_date ?? null;
-      const shipBy = shipByRaw ? veeqoDateToLocal(shipByRaw) : null;
+      const planChannelKey =
+        salesChannelKey(order.channel, order.channel_id) || planChannelType;
+      let sfPrefetched: Awaited<ReturnType<typeof getStillFrozenOrder>> = null;
+      let sfPrefetchError: unknown = null;
+      let shipBy: string | null;
+      if (isStillFrozenChannelOrder(order)) {
+        try {
+          sfPrefetched = await loadStillFrozenOrder(order);
+        } catch (e) {
+          sfPrefetchError = e;
+        }
+        shipBy =
+          sfPrefetched?.shipDate ?? resolveShipBy(order, planChannelKey).shipBy;
+      } else if (isOwnOneDayShipByChannel(planChannelKey)) {
+        shipBy = resolveShipBy(order, planChannelKey).shipBy;
+      } else {
+        shipBy = order.dispatch_date
+          ? veeqoDateToLocal(order.dispatch_date)
+          : null;
+      }
       // The orderIds filter overrides the "today only" gate so refreshes
       // work for orders that aren't on today's dispatch date (e.g. a card
-      // the operator just changed packing for).
-      if (!orderIdFilter && (!shipBy || shipBy !== dispatchTarget)) return;
+      // the operator just changed packing for). If Still Frozen lookup failed,
+      // keep the order so the fail-closed error handler below reports it.
+      if (!orderIdFilter && !sfPrefetchError && (!shipBy || shipBy !== dispatchTarget)) return;
       debug.filters.afterDispatchDate++;
 
       const channel = order.channel?.name || "";
@@ -456,7 +502,7 @@ export async function GET(request: NextRequest) {
       const isMergedAmazon = channel === "Merged Orders";
       const isAmazon = channelType === "amazon" || isMergedAmazon;
       const isWalmart = channelType === "walmart";
-      const isTikTok = channelType === "tiktok" || Number(order.channel?.id) === 1013701;
+      const isTikTok = isTikTokShippingChannel(planChannelKey);
       // Still Frozen is our own cold-chain store: its orders are packed and
       // rate-picked exactly like frozen Amazon orders (owner, 2026-12-01) —
       // our catalog box/weight, date-anchored quotes, the temperature engine.
@@ -499,7 +545,8 @@ export async function GET(request: NextRequest) {
       let stillFrozenLookupError: string | null = null;
       if (isStillFrozen) {
         try {
-          stillFrozenDetails = await timed("still_frozen_order", getStillFrozenOrder(order));
+          if (sfPrefetchError) throw sfPrefetchError;
+          stillFrozenDetails = sfPrefetched ?? (await loadStillFrozenOrder(order));
           if (stillFrozenDetails?.cancelled) return;
         } catch (e) {
           console.warn(

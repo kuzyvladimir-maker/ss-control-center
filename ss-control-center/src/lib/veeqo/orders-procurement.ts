@@ -26,6 +26,7 @@ import { hasTag, PROCUREMENT_TAGS } from "./tags";
 import { getInternalNotes } from "./notes";
 import { isMalformedVeeqoOrder, ITEM_FIELDS } from "./normalize";
 import { pickProcurementShipBy } from "@/lib/shipping/ship-by";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
 import {
   parseProcurementBlock,
   type LineItemStatus,
@@ -113,6 +114,7 @@ export type VeeqoOrder = Record<string, unknown> & {
   expected_dispatch_date?: string;
   due_date?: string;
   deliver_by?: string;
+  created_at?: string;
   is_premium?: boolean;
   priority?: string;
   customer?: { full_name?: string; first_name?: string; last_name?: string };
@@ -587,11 +589,7 @@ export function buildProcurementCards(
           fromMike,
           shipBy:
             details.shipDate ??
-            order.dispatch_date ??
-            order.expected_dispatch_date ??
-            order.due_date ??
-            order.deliver_by ??
-            null,
+            pickProcurementShipBy(order, "still-frozen"),
           expectedDispatchDate: order.expected_dispatch_date ?? null,
           stillFrozen: buildProcurementStillFrozenInfo(
             details,
@@ -651,6 +649,7 @@ export function buildProcurementCards(
       }
 
       const channelKey = order.channel?.type_code ?? order.channel?.name ?? "Unknown";
+      const canonicalChannel = salesChannelKey(order.channel, order.channel_id) || channelKey;
       const card: ProcurementCard = {
         lineItemId,
         orderId,
@@ -667,7 +666,7 @@ export function buildProcurementCards(
         remaining,
         status,
         fromMike,
-        shipBy: pickProcurementShipBy(order, channelKey),
+        shipBy: pickProcurementShipBy(order, canonicalChannel),
         expectedDispatchDate: order.expected_dispatch_date ?? null,
         isPremium: Boolean(order.is_premium ?? order.priority === "premium"),
         shippingMethod: order.delivery_method?.name ?? null,

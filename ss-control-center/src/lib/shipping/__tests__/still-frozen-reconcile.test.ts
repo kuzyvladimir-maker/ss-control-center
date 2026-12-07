@@ -122,9 +122,9 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
   assert.equal(missing[0].channelKind, "still-frozen");
   assert.equal(missing[0].state, "need_attention");
   assert.equal(missing[0].needAttentionReason, "missing_in_veeqo");
-  assert.equal(missing[0].shipBy, "2026-12-02");
+  assert.equal(missing[0].shipBy, "2026-12-01");
   assert.equal(missing[0].shipByEstimated, true);
-  assert.equal(missing[0].timeBucket, "tomorrow");
+  assert.equal(missing[0].timeBucket, "today");
   assert.equal(missing[0].shopifyOrderId, "7339170726132");
   assert.equal(missing[0].shopifyRiskLevel, "MEDIUM");
   assert.equal(missing[0].items.length, 1);
@@ -136,7 +136,7 @@ test("buildMissingStillFrozenOrders surfaces #1005 (not in Veeqo) without duplic
     { timeBucket: "later" },
     ...missing,
   ]);
-  assert.deepEqual(buckets, { overdue: 0, today: 0, tomorrow: 1, dayafter: 0, later: 1 });
+  assert.deepEqual(buckets, { overdue: 0, today: 1, tomorrow: 0, dayafter: 0, later: 1 });
 });
 
 test("Still Frozen lines take temperature from the product canon, never from the channel", () => {

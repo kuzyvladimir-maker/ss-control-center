@@ -43,6 +43,7 @@ import { isShownShippingOrder } from "@/lib/shipping/order-search-identity";
 import { cn } from "@/lib/utils";
 import type { ShippingGiftSummary } from "@/lib/shipping/still-frozen-label";
 import { utcToPacificYMD, effectiveBusinessDay, todayNY } from "@/lib/shipping/dates";
+import { isOwnOneDayShipByChannel } from "@/lib/shipping/ship-by";
 import {
   Dialog,
   DialogContent,
@@ -142,8 +143,8 @@ interface DashboardOrder {
   storeName: string;
   channel: string | null;
   shipBy: string | null;
-  // True when the marketplace gave no ship-by and `shipBy` is OUR deadline
-  // (placed + 2 days, src/lib/shipping/own-deadline.ts).
+  // True when `shipBy` comes from OUR 1-business-day deadline policy
+  // (placed + 1 US business day, src/lib/shipping/own-deadline.ts).
   shipByEstimated?: boolean;
   timeBucket: ShipByBucket | null;
   deliverBy: string | null;
@@ -6726,7 +6727,9 @@ function OrderRow({
                 className="text-[length:var(--ship-date)] text-ink-3"
                 title={
                   order.shipByEstimated
-                    ? "Our deadline: order date + 2 days. The marketplace gave no ship-by for this order."
+                    ? isOwnOneDayShipByChannel(order.channelKind ?? order.channel ?? "")
+                      ? "Our deadline: 1 US business day from order date (TikTok / Shopify / Still Frozen)."
+                      : "Our deadline: order date + 2 days. The marketplace gave no ship-by for this order."
                     : undefined
                 }
               >

@@ -20,8 +20,69 @@ import os
 import re
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 import requests
+
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def _observed_date(year, month, day):
+    d = datetime.date(year, month, day)
+    if d.weekday() == 5:  # Saturday -> Friday
+        return d - datetime.timedelta(days=1)
+    if d.weekday() == 6:  # Sunday -> Monday
+        return d + datetime.timedelta(days=1)
+    return d
+
+
+def _nth_weekday(year, month, weekday, n):
+    first = datetime.date(year, month, 1)
+    delta = (weekday - first.weekday()) % 7
+    return first + datetime.timedelta(days=delta + (n - 1) * 7)
+
+
+def _last_weekday(year, month, weekday):
+    nxt = datetime.date(year + (1 if month == 12 else 0), (month % 12) + 1, 1)
+    last = nxt - datetime.timedelta(days=1)
+    delta = (last.weekday() - weekday) % 7
+    return last - datetime.timedelta(days=delta)
+
+
+def _us_federal_holidays(year):
+    holidays = set()
+    for y in (year - 1, year, year + 1):
+        holidays.add(_observed_date(y, 1, 1))       # New Year's Day
+        holidays.add(_nth_weekday(y, 1, 0, 3))      # MLK Day
+        holidays.add(_nth_weekday(y, 2, 0, 3))      # Presidents' Day
+        holidays.add(_last_weekday(y, 5, 0))        # Memorial Day
+        holidays.add(_observed_date(y, 6, 19))      # Juneteenth
+        holidays.add(_observed_date(y, 7, 4))       # Independence Day
+        holidays.add(_nth_weekday(y, 9, 0, 1))      # Labor Day
+        holidays.add(_nth_weekday(y, 10, 0, 2))     # Columbus Day
+        holidays.add(_observed_date(y, 11, 11))     # Veterans Day
+        holidays.add(_nth_weekday(y, 11, 3, 4))     # Thanksgiving
+        holidays.add(_observed_date(y, 12, 25))     # Christmas Day
+    return holidays
+
+
+def _one_business_day_ship_by_iso(paid_or_create_ts):
+    """Return end-of-day Pacific ISO (UTC Z) for 1 US business day after payment."""
+    try:
+        secs = int(paid_or_create_ts)
+    except (TypeError, ValueError):
+        return None
+    if secs <= 0:
+        return None
+    pt_day = datetime.datetime.fromtimestamp(secs, tz=datetime.timezone.utc).astimezone(PACIFIC_TZ).date()
+    holidays = _us_federal_holidays(pt_day.year)
+    cursor = pt_day
+    while True:
+        cursor += datetime.timedelta(days=1)
+        if cursor.weekday() < 5 and cursor not in holidays:
+            break
+    end_pt = datetime.datetime(cursor.year, cursor.month, cursor.day, 23, 59, 59, tzinfo=PACIFIC_TZ)
+    return end_pt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 TIKTOK_CHANNEL_ID = 1013701
 DEFAULT_DELIVERY_METHOD_ID = 1971034  # Standard Shipping
@@ -389,7 +450,12 @@ def import_order(order_id, veeqo_key, dry_run=False, call_fn=None):
             delivery_cost = float(payment.get("shipping_fee") or 0)
             total_tax = float(payment.get("tax") or 0)
             total_amount = float(payment.get("total_amount") or 0)
-            dispatch_date = _iso_from_unix(order.get("rts_sla_time"))
+            rts_sla_iso = _iso_from_unix(order.get("rts_sla_time"))
+            own_bday_iso = _one_business_day_ship_by_iso(order.get("paid_time") or order.get("create_time"))
+            if own_bday_iso and rts_sla_iso:
+                dispatch_date = min(own_bday_iso, rts_sla_iso)
+            else:
+                dispatch_date = own_bday_iso or rts_sla_iso
             delivery_sla = _iso_from_unix(order.get("delivery_sla_time"))
 
             if dry_run:

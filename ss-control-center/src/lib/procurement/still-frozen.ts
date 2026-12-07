@@ -296,8 +296,8 @@ export function resolveRemainingPhysicalUnits(
   return resolveTotalPhysicalUnits(card, fallbackPack);
 }
 
-const easternYmd = new Intl.DateTimeFormat("sv-SE", {
-  timeZone: "America/New_York",
+const pacificYmd = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "America/Los_Angeles",
   year: "numeric",
   month: "2-digit",
   day: "2-digit",
@@ -340,8 +340,10 @@ export type ProcurementShipByBucket =
 
 /**
  * Calendar-day bucket for Procurement filter chips.
- * - Bare `YYYY-MM-DD` dates (Still Frozen `shipDate`) are compared against
- *   today in `America/New_York`, matching `isDeferredShipDate`.
+ * - Bare `YYYY-MM-DD` dates (TikTok / Shopify / Still Frozen ship-by dates) are
+ *   compared against today in `America/Los_Angeles`, matching the Shipping
+ *   Dashboard (`todayPacific()` / `utcToPacificYMD`) so orders do not roll over
+ *   to Overdue at Eastern midnight while still Today on `/shipping`.
  * - Full ISO timestamps keep the existing local-calendar day calculation used
  *   by all other channels.
  */
@@ -354,7 +356,7 @@ export function procurementShipByBucket(
   const ymd = YMD_RE.exec(trimmed);
   let diffDays: number;
   if (ymd) {
-    const todayParts = YMD_RE.exec(easternYmd.format(now));
+    const todayParts = YMD_RE.exec(pacificYmd.format(now));
     if (!todayParts) return null;
     const targetUtc = Date.UTC(
       Number(ymd[1]),

@@ -91,17 +91,22 @@ describe("TikTok Shop sales resilience and payment eligibility", () => {
 });
 
 describe("TikTok Ship-By precedence across Shipping, Fulfillment, and Procurement", () => {
-  it("uses TikTok due_date (rts_sla_time) over Veeqo expected_dispatch_date and ignores deliver_by", () => {
+  it("enforces 1-business-day ship-by when tighter than TikTok rts_sla_time, and falls back to due_date when stricter or created_at missing", () => {
     const order = {
       dispatch_date: null,
       expected_dispatch_date: "2026-12-15T12:00:00Z",
-      due_date: "2026-12-09T07:59:59Z",
+      due_date: "2026-12-09T07:59:59Z", // Tue Dec 8 PT (2-day TikTok SLA)
       deliver_by: "2026-12-20T07:59:59Z",
-      created_at: "2026-12-06T06:38:12Z",
+      created_at: "2026-12-06T06:38:12Z", // Sat Dec 5 PT → +1 business day = Mon Dec 7
     };
-    assert.equal(pickProcurementShipBy(order, "tiktok"), "2026-12-09T07:59:59Z");
+    assert.equal(pickProcurementShipBy(order, "tiktok"), "2026-12-07");
     const resolved = resolveShipBy(order, "tiktok");
-    assert.deepEqual(resolved, { shipBy: "2026-12-08", estimated: false });
+    assert.deepEqual(resolved, { shipBy: "2026-12-07", estimated: true });
+
+    // Without created_at, falls back to TikTok's due_date (never Veeqo's expected_dispatch_date or deliver_by)
+    const noCreated = { ...order, created_at: null };
+    assert.equal(pickProcurementShipBy(noCreated, "tiktok"), "2026-12-08");
+    assert.deepEqual(resolveShipBy(noCreated, "tiktok"), { shipBy: "2026-12-08", estimated: false });
 
     const missingSla = {
       dispatch_date: null,
@@ -110,7 +115,7 @@ describe("TikTok Ship-By precedence across Shipping, Fulfillment, and Procuremen
       deliver_by: "2026-12-20T07:59:59Z",
       created_at: "2026-12-06T06:38:12Z",
     };
-    assert.equal(pickProcurementShipBy(missingSla, "tiktok"), null);
-    assert.equal(resolveShipBy(missingSla, "tiktok").estimated, true);
+    assert.equal(pickProcurementShipBy(missingSla, "tiktok"), "2026-12-07");
+    assert.deepEqual(resolveShipBy(missingSla, "tiktok"), { shipBy: "2026-12-07", estimated: true });
   });
 });

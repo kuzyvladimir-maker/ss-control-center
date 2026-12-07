@@ -11,8 +11,10 @@ export function salesChannelKey(
   fallbackId?: unknown,
 ): string {
   const type = String(channel?.type_code ?? "").trim().toLowerCase();
+  const name = String(channel?.name ?? "").trim().toLowerCase();
   const id = String(channel?.id ?? fallbackId ?? "").trim();
   if (Object.hasOwn(verifiedChannels, id)) return verifiedChannels[id];
+  if (type.includes("tiktok") || name.includes("tiktok")) return "tiktok";
   if (type && type !== "shopify") return type;
   return type || "other";
 }
