@@ -31,6 +31,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { BoxPresetPicker } from "./components/BoxPresetPicker";
 import { MergeGroupCard } from "./components/MergeGroupCard";
+import { TikTokSyncControl } from "./components/TikTokSyncControl";
 import { WeightInput, toLbs, type WeightUnit } from "./components/WeightInput";
 import {
   Btn,
@@ -479,6 +480,7 @@ interface BuyReportSuccess {
   /** Where the label was bought — shapes the "re-download from …" hint.
    *  Absent means Veeqo. */
   sourceChannel?: "shopify" | "walmart" | "veeqo";
+  isTikTok?: boolean;
 }
 interface BuyReportError {
   orderNumber: string;
@@ -7724,6 +7726,9 @@ function OrderRow({
               <Printer size={11} /> Open / Print PDF
             </a>
           )}
+          {order.channelKind === "tiktok" && (
+            <TikTokSyncControl orderNumber={order.orderNumber} />
+          )}
         </div>
       )}
 
@@ -9350,6 +9355,11 @@ function BuyReportDialog({
                         {b.driveError && (
                           <div className="mt-0.5 font-mono text-[length:var(--ship-sub)] text-ink-3">
                             {b.driveError}
+                          </div>
+                        )}
+                        {(b.isTikTok || order?.channelKind === "tiktok") && (
+                          <div className="mt-1.5">
+                            <TikTokSyncControl orderNumber={b.orderNumber} compact />
                           </div>
                         )}
                       </div>

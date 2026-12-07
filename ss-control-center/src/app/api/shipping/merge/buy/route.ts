@@ -36,6 +36,12 @@ import { canReleaseVeeqoRefusal, canReleaseWalmartGroupRefusal, hasActiveVeeqoLa
 
 import { getStillFrozenOrder } from "@/lib/still-frozen/order";
 import { loadShippingOrder, stillFrozenLabelBlock } from "@/lib/shipping/still-frozen-label";
+import {
+  isTikTokVeeqoOrder,
+  normalizeTikTokOrderId,
+  syncTikTokTracking,
+  tiktokBuyBlockReason,
+} from "@/lib/shipping/tiktok-sync";
 import { NextRequest, NextResponse, after } from "next/server";
 import { prisma } from "@/lib/prisma";
 import {
@@ -155,6 +161,38 @@ export async function POST(request: NextRequest) {
       if (block) {
         return NextResponse.json({ error: `${member.orderNumber} — ${block}` }, { status: 409 });
       }
+    }
+    const verifyTikTokMembers = async (): Promise<string | null> => {
+      for (const { member, order } of liveMembers) {
+        if (!isTikTokVeeqoOrder(order) && group.channelKind.toLowerCase() !== "tiktok") {
+          continue;
+        }
+        const rawOrderNum =
+          order.number != null && String(order.number).trim()
+            ? String(order.number)
+            : member.orderNumber;
+        const orderNum = normalizeTikTokOrderId(rawOrderNum);
+        if (!orderNum) {
+          return "A TikTok Shop member is missing a valid TikTok order ID — label NOT bought.";
+        }
+        try {
+          const ttStatus = await syncTikTokTracking(orderNum, {
+            push: false,
+            ignoreGrace: false,
+            verifyLive: true,
+          });
+          const ttBlock = tiktokBuyBlockReason(ttStatus, { requireLive: true });
+          if (ttBlock) return `${orderNum} — ${ttBlock}`;
+        } catch (ttErr) {
+          const reason = ttErr instanceof Error ? ttErr.message : String(ttErr);
+          return `Could not verify live TikTok Shop order ${orderNum} — label NOT bought. (${reason})`;
+        }
+      }
+      return null;
+    };
+    const initialTikTokBlock = await verifyTikTokMembers();
+    if (initialTikTokBlock) {
+      return NextResponse.json({ error: initialTikTokBlock }, { status: 409 });
     }
     const groupKey = `shipping_merge_label_attempt:${groupId}`;
     const orderKeys = group.members.map((member) => stillFrozenAttemptKey(member.orderId));
@@ -336,6 +374,13 @@ export async function POST(request: NextRequest) {
           },
           { status: 409 },
         );
+      }
+
+      // Final fail-closed TikTok live check right before the paid Veeqo POST
+      // so a cancellation/fulfillment during rate shopping is never charged.
+      const finalTikTokBlock = await verifyTikTokMembers();
+      if (finalTikTokBlock) {
+        return NextResponse.json({ error: finalTikTokBlock }, { status: 409 });
       }
 
       const str = (v: unknown, fallback = "") => (v != null ? String(v) : fallback);

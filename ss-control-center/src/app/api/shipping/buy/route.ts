@@ -27,6 +27,12 @@ import { iceExtraFromNotes } from "@/lib/shipping/temp-class/ice";
 import { resolveBoxDimensions } from "@/lib/shipping/box-presets";
 import { applyBuyOverride, hasRateFields, type BuyOverride } from "@/lib/shipping/buy-override";
 import { computeFedexWeight, isFedexOneRateService } from "@/lib/shipping/fedex-weight";
+import {
+  isTikTokVeeqoOrder,
+  normalizeTikTokOrderId,
+  syncTikTokTracking,
+  tiktokBuyBlockReason,
+} from "@/lib/shipping/tiktok-sync";
 import { writeFileSync, mkdirSync, existsSync, appendFileSync } from "fs";
 import { join } from "path";
 
@@ -251,6 +257,7 @@ export async function POST(request: NextRequest) {
         driveFileId: string | null;
         labelDate: string;
         physicalShipDate: string;
+        isTikTok?: boolean;
       }[],
       errors: [] as { orderNumber: string; error: string; itemId: string }[],
       total: itemsToBuy.length + missingIds.length,
@@ -794,6 +801,62 @@ export async function POST(request: NextRequest) {
           }
         }
 
+        const tiktokOriginals = originals.filter((order) => isTikTokVeeqoOrder(order));
+        const tiktokOrderIdSet = new Set<string>();
+        for (const order of tiktokOriginals) {
+          const normalized = normalizeTikTokOrderId(
+            order.number != null ? String(order.number) : "",
+          );
+          if (!normalized) {
+            await restoreDispatch();
+            throw new Error(
+              "A TikTok Shop order in this purchase is missing a valid TikTok order ID — label NOT bought.",
+            );
+          }
+          tiktokOrderIdSet.add(normalized);
+        }
+        const planSaysTikTok =
+          (rawItem.channelKind ?? "").toLowerCase() === "tiktok" ||
+          (item.channel ?? "").toLowerCase().includes("tiktok");
+        if (planSaysTikTok && tiktokOrderIdSet.size === 0) {
+          const normalized = normalizeTikTokOrderId(item.orderNumber);
+          if (!normalized) {
+            await restoreDispatch();
+            throw new Error(
+              "TikTok Shop order is missing a valid TikTok order ID — label NOT bought.",
+            );
+          }
+          tiktokOrderIdSet.add(normalized);
+        }
+        const tiktokOrderNumbers = Array.from(tiktokOrderIdSet);
+        const isTikTokBuy = tiktokOrderNumbers.length > 0;
+
+        // Final fail-closed TikTok Shop check right before the paid carrier
+        // POST (mirrors Still Frozen above): verifies live TikTok status via
+        // GET for every original TikTok order (including native Veeqo merges)
+        // so a cancelled or externally fulfilled order is never charged.
+        for (const tiktokOrderNumber of tiktokOrderNumbers) {
+          let tiktokBlock: string | null = null;
+          try {
+            const ttStatus = await syncTikTokTracking(tiktokOrderNumber, {
+              push: false,
+              ignoreGrace: false,
+              verifyLive: true,
+            });
+            tiktokBlock = tiktokBuyBlockReason(ttStatus, { requireLive: true });
+          } catch (ttErr) {
+            await restoreDispatch();
+            const reason = ttErr instanceof Error ? ttErr.message : String(ttErr);
+            throw new Error(
+              `Could not verify live TikTok Shop order ${tiktokOrderNumber} — label NOT bought. (${reason})`,
+            );
+          }
+          if (tiktokBlock) {
+            await restoreDispatch();
+            throw new Error(`${tiktokOrderNumber} — ${tiktokBlock}`);
+          }
+        }
+
         // Single-shot buy. Veeqo's contract:
         //   • shipping_service_options=null  → don't send any VAS keys.
         //     extractVasFromRate returns {} in this case.
@@ -1003,11 +1066,8 @@ export async function POST(request: NextRequest) {
         // "[ice +N]"; the label weight already includes them).
         const iceExtra = iceExtraFromNotes(item.notes);
         const iceNote = iceExtra > 0 ? ` | ADD ${iceExtra} EXTRA ICE` : "";
-        const isTikTokBuy =
-          (rawItem.channelKind ?? "").toLowerCase() === "tiktok" ||
-          (item.channel ?? "").toLowerCase().includes("tiktok");
         const tiktokNote = isTikTokBuy
-          ? " | TikTok tracking auto-sync queued (~2-5m)"
+          ? " | TikTok tracking auto-sync queued (~2-4m)"
           : "";
         const noteText = `✅ Label Purchased: ${item.carrier} ${boughtService} $${boughtPrice ?? "?"} | Tracking: ${tracking}${shipDayNote}${iceNote}${tiktokNote}`;
         after(async () => {
@@ -1090,6 +1150,7 @@ export async function POST(request: NextRequest) {
           driveFileId,
           labelDate,
           physicalShipDate,
+          isTikTok: isTikTokBuy || undefined,
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);

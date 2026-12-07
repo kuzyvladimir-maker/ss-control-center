@@ -337,6 +337,7 @@ def _sync_one(
     ignore_grace=False,
     allow_cancel=True,
     raise_on_upstream_error=False,
+    reconcile_only=False,
 ):
     api_call = call_fn or _tiktok_call
     with order_lock(order_id):
@@ -346,6 +347,10 @@ def _sync_one(
         if current.get("state") != "created" or not current.get("veeqoOrderId"):
             return "not_active"
         ledger = current
+
+        pending_tracking = ledger.get("pushPendingTracking")
+        if reconcile_only and not pending_tracking:
+            return "synced" if ledger.get("pushedTracking") else "not_pending"
 
         response = session.get(
             f"{VEEQO}/orders/{ledger['veeqoOrderId']}",
@@ -366,7 +371,6 @@ def _sync_one(
         if veeqo_status == "cancelled":
             return "veeqo_cancelled"
 
-        pending_tracking = ledger.get("pushPendingTracking")
         ship_kind, shipment = _inspect_shipments(veeqo_order)
         if not pending_tracking:
             if ship_kind == "multi_package":
@@ -435,6 +439,9 @@ def _sync_one(
                 return "synced"
             log("tracking", order_id, "earlier tracking push unconfirmed; manual check required")
             return "pending"
+
+        if reconcile_only:
+            return "not_pending"
 
         if not shipment:
             if allow_cancel and tt_status in ("CANCELLED", "CANCEL") \
@@ -566,25 +573,76 @@ def _sync_one(
         return "pending"
 
 
-def sync_order_status(veeqo_key, order_id, push=False, ignore_grace=False, call_fn=None):
-    """Read (and optionally push/reconcile) TikTok tracking sync state for one order (zero PII)."""
+def sync_order_status(
+    veeqo_key,
+    order_id,
+    push=False,
+    ignore_grace=False,
+    verify_live=False,
+    reconcile_only=False,
+    call_fn=None,
+):
+    """Read (and optionally live-verify, reconcile pending via GET, or push) TikTok sync state (zero PII)."""
     if not isinstance(order_id, str) or not re.fullmatch(r"\d{6,30}", order_id):
         raise ValueError("Invalid TikTok order ID")
-    if not isinstance(push, bool) or not isinstance(ignore_grace, bool):
+    if (
+        not isinstance(push, bool)
+        or not isinstance(ignore_grace, bool)
+        or not isinstance(verify_live, bool)
+        or not isinstance(reconcile_only, bool)
+    ):
         raise ValueError("Boolean flags required")
+    if ignore_grace and not push:
+        raise ValueError("ignoreGrace requires push=true")
+    if reconcile_only and (push or ignore_grace or verify_live):
+        raise ValueError("reconcileOnly cannot be combined with push, ignoreGrace, or verifyLive")
+    api_call = call_fn or _tiktok_call
     outcome = "read_only"
+    live_order_status = None
+    live_has_tracking = None
     with requests.Session() as session:
         session.headers["x-api-key"] = veeqo_key
-        if push:
+        if reconcile_only:
             outcome = _sync_one(
                 session,
                 order_id,
                 dry_run=False,
-                call_fn=call_fn,
+                call_fn=api_call,
+                ignore_grace=False,
+                allow_cancel=False,
+                raise_on_upstream_error=True,
+                reconcile_only=True,
+            )
+        elif push:
+            outcome = _sync_one(
+                session,
+                order_id,
+                dry_run=False,
+                call_fn=api_call,
                 ignore_grace=ignore_grace,
                 allow_cancel=False,
                 raise_on_upstream_error=True,
             )
+        elif verify_live:
+            res = api_call("GET", "/order/202309/orders", query={"ids": order_id})
+            if not isinstance(res, dict) or res.get("code") != 0:
+                raise RuntimeError("TikTok live order read unavailable")
+            orders = (res.get("data") or {}).get("orders") or []
+            tt_order = next((o for o in orders if str(o.get("id") or "").strip() == order_id), None)
+            if not tt_order:
+                raise RuntimeError("TikTok order missing")
+            live_order_status = str(tt_order.get("status") or "").strip().upper() or None
+            if not live_order_status:
+                raise RuntimeError("TikTok live order status missing")
+            active_lines = _active_line_items(tt_order)
+            top_tracking = str(tt_order.get("tracking_number") or "").strip()
+            line_tracking = any(str(li.get("tracking_number") or "").strip() for li in active_lines)
+            pkg_tracking = any(
+                isinstance(pkg, dict) and str(pkg.get("tracking_number") or "").strip()
+                for pkg in (tt_order.get("packages") or [])
+            )
+            live_has_tracking = bool(top_tracking or line_tracking or pkg_tracking)
+            outcome = "live_checked"
         ledger = read_ledger(order_id) or {}
     return {
         "orderId": order_id,
@@ -599,6 +657,8 @@ def sync_order_status(veeqo_key, order_id, push=False, ignore_grace=False, call_
         "multiPackageHold": bool(ledger.get("multiPackageHold")),
         "carrierMismatchHold": bool(ledger.get("carrierMismatchHold")),
         "externalFulfillmentStatus": ledger.get("externalFulfillmentStatus"),
+        "liveOrderStatus": live_order_status,
+        "liveHasTracking": live_has_tracking,
     }
 
 

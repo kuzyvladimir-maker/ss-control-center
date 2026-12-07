@@ -911,12 +911,32 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 push = body.get("push", False)
                 ignore_grace = body.get("ignoreGrace", False)
-                if not isinstance(push, bool) or not isinstance(ignore_grace, bool):
-                    self.send_json(400, {"error": "push and ignoreGrace must be booleans"})
+                verify_live = body.get("verifyLive", False)
+                reconcile_only = body.get("reconcileOnly", False)
+                if (
+                    not isinstance(push, bool)
+                    or not isinstance(ignore_grace, bool)
+                    or not isinstance(verify_live, bool)
+                    or not isinstance(reconcile_only, bool)
+                ):
+                    self.send_json(400, {"error": "push, ignoreGrace, verifyLive, and reconcileOnly must be booleans"})
+                    return
+                if ignore_grace and not push:
+                    self.send_json(400, {"error": "ignoreGrace requires push=true"})
+                    return
+                if reconcile_only and (push or ignore_grace or verify_live):
+                    self.send_json(400, {"error": "reconcileOnly cannot be combined with push, ignoreGrace, or verifyLive"})
                     return
                 try:
                     veeqo_key = load_env_file(f"{WS}/.secrets/veeqo_api.env")["VEEQO_API_KEY"]
-                    status = sync_order_status(veeqo_key, order_id, push=push, ignore_grace=ignore_grace)
+                    status = sync_order_status(
+                        veeqo_key,
+                        order_id,
+                        push=push,
+                        ignore_grace=ignore_grace,
+                        verify_live=verify_live,
+                        reconcile_only=reconcile_only,
+                    )
                 except Exception:
                     self.send_json(502, {"error": "TikTok tracking sync unavailable"})
                 else:

@@ -776,6 +776,145 @@ class TikTokVeeqoSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             sync.list_awaiting_tiktok_orders(call_fn=fake_call, max_pages=3)
 
+    def test_sync_order_status_verify_live_reads_tiktok_status_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp):
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9997,
+                    "tiktokOrderId": "577739848470073678",
+                })
+                st_ok = sync.sync_order_status(
+                    "veeqo-key",
+                    "577739848470073678",
+                    push=False,
+                    verify_live=True,
+                    call_fn=lambda m, p, query=None, body=None: {
+                        "code": 0,
+                        "data": {"orders": [sample_tiktok_order(status="AWAITING_SHIPMENT")]},
+                    },
+                )
+                self.assertEqual(st_ok["outcome"], "live_checked")
+                self.assertEqual(st_ok["liveOrderStatus"], "AWAITING_SHIPMENT")
+                self.assertFalse(st_ok["liveHasTracking"])
+
+                cancelled = sample_tiktok_order(status="CANCELLED")
+                st_cancel = sync.sync_order_status(
+                    "veeqo-key",
+                    "577739848470073678",
+                    push=False,
+                    verify_live=True,
+                    call_fn=lambda m, p, query=None, body=None: {
+                        "code": 0,
+                        "data": {"orders": [cancelled]},
+                    },
+                )
+                self.assertEqual(st_cancel["liveOrderStatus"], "CANCELLED")
+                self.assertFalse(st_cancel["liveHasTracking"])
+
+                with_trk = sample_tiktok_order(status="AWAITING_COLLECTION")
+                with_trk["line_items"][0]["tracking_number"] = "1ZLIVE999"
+                st_trk = sync.sync_order_status(
+                    "veeqo-key",
+                    "577739848470073678",
+                    push=False,
+                    verify_live=True,
+                    call_fn=lambda m, p, query=None, body=None: {
+                        "code": 0,
+                        "data": {"orders": [with_trk]},
+                    },
+                )
+                self.assertEqual(st_trk["liveOrderStatus"], "AWAITING_COLLECTION")
+                self.assertTrue(st_trk["liveHasTracking"])
+
+                with self.assertRaises(RuntimeError):
+                    sync.sync_order_status(
+                        "veeqo-key",
+                        "577739848470073678",
+                        push=False,
+                        verify_live=True,
+                        call_fn=lambda m, p, query=None, body=None: {"code": 500, "data": None},
+                    )
+
+                with self.assertRaises(ValueError):
+                    sync.sync_order_status("veeqo-key", "577739848470073678", verify_live="false")
+                with self.assertRaises(ValueError):
+                    sync.sync_order_status("veeqo-key", "577739848470073678", push=False, ignore_grace=True)
+
+    def test_reconcile_only_confirms_pending_via_get_and_never_posts_when_pending_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.headers = {}
+            v_resp = MagicMock(status_code=200)
+            v_resp.json.return_value = {
+                "id": 9998,
+                "number": "577739848470073678",
+                "status": "shipped",
+                "channel": {"id": imp.TIKTOK_CHANNEL_ID},
+                "allocations": [{
+                    "shipment": {
+                        "created_at": "2026-12-01T12:00:00Z",
+                        "sub_carrier_id": "UPS",
+                        "tracking_number": {"tracking_number": "1ZNEWLABEL12345678"},
+                    }
+                }],
+            }
+            session.get.return_value = v_resp
+            session.put.return_value = MagicMock(status_code=200)
+            calls = []
+
+            def fake_tt(method, path, query=None, body=None):
+                calls.append((method, path))
+                if path == "/order/202309/orders":
+                    o = sample_tiktok_order(status="AWAITING_COLLECTION")
+                    o["line_items"][0]["tracking_number"] = "1ZPEND123456789012"
+                    return {"code": 0, "data": {"orders": [o]}}
+                raise AssertionError(f"Unexpected mutating call: {method} {path}")
+
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp), \
+                 patch.object(sync.requests, "Session", return_value=session):
+                # 1) Pending marker present -> reconciles via GET only, zero POST.
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9998,
+                    "tiktokOrderId": "577739848470073678",
+                    "pushPendingTracking": "1ZPEND123456789012",
+                    "pushPendingLineIds": ["577739848470139214"],
+                    "pushPendingCarrier": "UPS",
+                    "pushErrorCode": "unknown",
+                })
+                st1 = sync.sync_order_status(
+                    "veeqo-key",
+                    "577739848470073678",
+                    reconcile_only=True,
+                    call_fn=fake_tt,
+                )
+                self.assertEqual(st1["outcome"], "synced")
+                self.assertEqual(st1["pushedTracking"], "1ZPEND123456789012")
+                self.assertIsNone(st1["pushPendingTracking"])
+
+                # 2) Pending already cleared AND Veeqo has a brand-new label -> ZERO TikTok POST!
+                calls.clear()
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9998,
+                    "tiktokOrderId": "577739848470073678",
+                })
+                st2 = sync.sync_order_status(
+                    "veeqo-key",
+                    "577739848470073678",
+                    reconcile_only=True,
+                    call_fn=fake_tt,
+                )
+                self.assertEqual(st2["outcome"], "not_pending")
+                self.assertEqual(calls, [])
+
+                with self.assertRaises(ValueError):
+                    sync.sync_order_status("veeqo-key", "577739848470073678", push=True, reconcile_only=True)
+                with self.assertRaises(ValueError):
+                    sync.sync_order_status("veeqo-key", "577739848470073678", verify_live=True, reconcile_only=True)
+
 
 if __name__ == "__main__":
     unittest.main()
