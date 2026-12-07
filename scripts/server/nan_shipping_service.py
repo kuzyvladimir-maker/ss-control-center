@@ -891,13 +891,36 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order",
                     "/still-frozen-open-orders", "/nan-shipping/still-frozen-open-orders",
                     "/still-frozen-sales", "/nan-shipping/still-frozen-sales",
-                    "/tiktok-sales", "/nan-shipping/tiktok-sales"):
+                    "/tiktok-sales", "/nan-shipping/tiktok-sales",
+                    "/tiktok-sync-tracking", "/nan-shipping/tiktok-sync-tracking"):
             # NAN session and rate-ingest credentials do not authorize reading gift notes.
             auth = self.headers.get("Authorization", "")
             keys = load_env_file(API_KEYS_ENV_PATH)
             if not any(value and hmac.compare_digest(auth.encode(), ("Bearer " + value).encode())
                        for value in (keys.get("JACKIE_API_TOKEN_SSCC"), keys.get("JACKIE_API_TOKEN"))):
                 self.send_json(403, {"error": "Command Center authorization required"})
+                return
+            if path.endswith("/tiktok-sync-tracking"):
+                from tiktok_veeqo_sync import sync_order_status
+                if not isinstance(body, dict):
+                    self.send_json(400, {"error": "JSON object body required"})
+                    return
+                order_id = body.get("orderId")
+                if not isinstance(order_id, str) or not re.fullmatch(r"\d{6,30}", order_id):
+                    self.send_json(400, {"error": "Invalid TikTok order ID"})
+                    return
+                push = body.get("push", False)
+                ignore_grace = body.get("ignoreGrace", False)
+                if not isinstance(push, bool) or not isinstance(ignore_grace, bool):
+                    self.send_json(400, {"error": "push and ignoreGrace must be booleans"})
+                    return
+                try:
+                    veeqo_key = load_env_file(f"{WS}/.secrets/veeqo_api.env")["VEEQO_API_KEY"]
+                    status = sync_order_status(veeqo_key, order_id, push=push, ignore_grace=ignore_grace)
+                except Exception:
+                    self.send_json(502, {"error": "TikTok tracking sync unavailable"})
+                else:
+                    self.send_json(200, status)
                 return
             if path.endswith("/tiktok-sales"):
                 from tiktok_sales import instant, read_sales

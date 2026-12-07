@@ -19,6 +19,10 @@ import { utcToPacificYMD } from "./dates";
 /** Window for channels without a delivery promise: ship day + this many days. */
 export const NO_PROMISE_WINDOW_DAYS = 10;
 
+/** Window for TikTok Standard Shipping: ship day + 7 days stays within TikTok's
+ *  ~8-day delivery_sla_time while letting Ground rates (3–5 days) win over Air. */
+export const TIKTOK_DELIVERY_WINDOW_DAYS = 7;
+
 function addDays(ymd: string, days: number): string {
   const d = new Date(`${ymd}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);
@@ -34,13 +38,26 @@ export function resolveDeliveryBy(args: {
   shipDay: string;
   /** true for Amazon / Walmart: their due_date is an enforced promise. */
   enforcedDeadline: boolean;
+  /** true for TikTok: Veeqo ignores dispatch_date on custom_integration, so
+   *  due_date stores TikTok's rts_sla_time (Ship-By), never Deliver-By. */
+  dueDateIsShipBy?: boolean;
+  /** Optional custom window length (days) when falling back to window mode. */
+  windowDays?: number;
 }): { deliveryBy: string; source: "due_date" | "window" } {
   const due = args.dueDate ? utcToPacificYMD(args.dueDate) : null;
-  if (due && (args.enforcedDeadline || due > args.shipDay)) {
+  if (!args.dueDateIsShipBy && due && (args.enforcedDeadline || due > args.shipDay)) {
     return { deliveryBy: due, source: "due_date" };
   }
-  const base = args.dispatchDate ? utcToPacificYMD(args.dispatchDate) : args.shipDay;
+  const effectiveDispatch = args.dispatchDate ?? (args.dueDateIsShipBy ? args.dueDate : null);
+  const base = effectiveDispatch ? utcToPacificYMD(effectiveDispatch) : args.shipDay;
   // Never anchor the window before the day we actually ship.
-  const anchor = base > args.shipDay ? base : args.shipDay;
-  return { deliveryBy: addDays(anchor, NO_PROMISE_WINDOW_DAYS), source: "window" };
+  const anchor = args.dueDateIsShipBy
+    ? args.shipDay
+    : base > args.shipDay
+      ? base
+      : args.shipDay;
+  return {
+    deliveryBy: addDays(anchor, args.windowDays ?? NO_PROMISE_WINDOW_DAYS),
+    source: "window",
+  };
 }

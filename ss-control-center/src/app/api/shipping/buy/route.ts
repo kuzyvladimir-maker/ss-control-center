@@ -1003,7 +1003,13 @@ export async function POST(request: NextRequest) {
         // "[ice +N]"; the label weight already includes them).
         const iceExtra = iceExtraFromNotes(item.notes);
         const iceNote = iceExtra > 0 ? ` | ADD ${iceExtra} EXTRA ICE` : "";
-        const noteText = `✅ Label Purchased: ${item.carrier} ${boughtService} $${boughtPrice ?? "?"} | Tracking: ${tracking}${shipDayNote}${iceNote}`;
+        const isTikTokBuy =
+          (rawItem.channelKind ?? "").toLowerCase() === "tiktok" ||
+          (item.channel ?? "").toLowerCase().includes("tiktok");
+        const tiktokNote = isTikTokBuy
+          ? " | TikTok tracking auto-sync queued (~2-5m)"
+          : "";
+        const noteText = `✅ Label Purchased: ${item.carrier} ${boughtService} $${boughtPrice ?? "?"} | Tracking: ${tracking}${shipDayNote}${iceNote}${tiktokNote}`;
         after(async () => {
           try {
             await addEmployeeNote(parseInt(item.orderId), noteText);

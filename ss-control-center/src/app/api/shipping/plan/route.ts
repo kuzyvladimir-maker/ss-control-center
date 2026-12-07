@@ -26,7 +26,8 @@ import {
 import { computeLabelDate, nextMondayFrom } from "@/lib/shipping/dates";
 import { resolveBoxDimensions } from "@/lib/shipping/box-presets";
 import { findShippedPackage } from "@/lib/shipping/package-history";
-import { resolveDeliveryBy } from "@/lib/shipping/delivery-by";
+import { resolveDeliveryBy, TIKTOK_DELIVERY_WINDOW_DAYS } from "@/lib/shipping/delivery-by";
+import { pickVeeqoShipByRaw } from "@/lib/shipping/ship-by";
 import { normalizeChannelKind } from "@/lib/shipping-label-files";
 import { computeFedexWeight } from "@/lib/shipping/fedex-weight";
 import { mergeMissingRates } from "@/lib/shipping/rate-pool-merge";
@@ -377,10 +378,14 @@ export async function GET(request: NextRequest) {
           isProcurementPlaced(order) ||
           (ct === "shopify" && !isStillFrozenChannelOrder(order));
         if (!placed) continue;
+        const warmChannel = ct || (Number(order.channel?.id) === 1013701 ? "tiktok" : "");
+        const warmShipByRaw =
+          warmChannel === "tiktok"
+            ? pickVeeqoShipByRaw(order, warmChannel)
+            : order.dispatch_date ?? null;
         if (
           !orderIdFilter &&
-          (!order.dispatch_date ||
-            veeqoDateToLocal(order.dispatch_date) !== dispatchTarget)
+          (!warmShipByRaw || veeqoDateToLocal(warmShipByRaw) !== dispatchTarget)
         )
           continue;
         if (String(order.status ?? "").toLowerCase() === "shipped") continue;
@@ -429,11 +434,16 @@ export async function GET(request: NextRequest) {
       if (!hasPlaced && !planIsShopify) return;
       debug.filters.afterPlacedTag++;
 
-      const shipBy = veeqoDateToLocal(order.dispatch_date);
+      const planIsTikTok =
+        planChannelType === "tiktok" || Number(order.channel?.id) === 1013701;
+      const shipByRaw = planIsTikTok
+        ? pickVeeqoShipByRaw(order, "tiktok")
+        : order.dispatch_date ?? null;
+      const shipBy = shipByRaw ? veeqoDateToLocal(shipByRaw) : null;
       // The orderIds filter overrides the "today only" gate so refreshes
       // work for orders that aren't on today's dispatch date (e.g. a card
       // the operator just changed packing for).
-      if (!orderIdFilter && shipBy !== dispatchTarget) return;
+      if (!orderIdFilter && (!shipBy || shipBy !== dispatchTarget)) return;
       debug.filters.afterDispatchDate++;
 
       const channel = order.channel?.name || "";
@@ -446,6 +456,7 @@ export async function GET(request: NextRequest) {
       const isMergedAmazon = channel === "Merged Orders";
       const isAmazon = channelType === "amazon" || isMergedAmazon;
       const isWalmart = channelType === "walmart";
+      const isTikTok = channelType === "tiktok" || Number(order.channel?.id) === 1013701;
       // Still Frozen is our own cold-chain store: its orders are packed and
       // rate-picked exactly like frozen Amazon orders (owner, 2026-12-01) —
       // our catalog box/weight, date-anchored quotes, the temperature engine.
@@ -886,25 +897,25 @@ export async function GET(request: NextRequest) {
         }
       }
 
+      // v3.3 §0.1 — derive labelDate per-order from shipBy + cutoff UP FRONT so
+      // post-cutoff orders with slack (shipBy > today after 15:00 ET) quote on
+      // their real next-business-day ship date instead of quoting Friday and
+      // stamping Monday onto the result (2026-11-27).
+      const labelDate = computeLabelDate(shipBy ?? actualShipDay);
+      const baseShipDay = labelDate > actualShipDay ? labelDate : actualShipDay;
+      const effectiveShipDay = shipDateOverride || baseShipDay;
+
       // due_date is the Amazon-promised deliver-by deadline; on TikTok
-      // and eBay orders Veeqo doesn't get one back (the platforms don't
-      // expose a per-order delivery deadline the way Amazon does), so the
-      // field comes back null. Passing that to `veeqoDateToLocal` produces
-      // "1969-12-31" (epoch zero in PT) and the rate filter then rejects
-      // every rate because no EDD is ≤ 1969 — that's the
-      // "No rate where EDD ≤ Delivery By (1969-12-31)" stop the operator
-      // sees on TikTok rows. For non-Amazon channels, fall back to a
-      // generous deliver-by window anchored on dispatch_date — gives
-      // selectBestRate freedom to pick cheapest without a hard deadline
-      // (TikTok/eBay don't enforce marketplace deadlines like Amazon).
-      // Only Amazon / Walmart due_date is an enforced delivery promise. On
-      // Shopify (NAN health) etc. Veeqo puts the SHIP-BY there, and a
-      // "deliver by today" filter stopped every rate — see delivery-by.ts.
+      // Veeqo ignores dispatch_date on custom_integration, so due_date holds
+      // Ship-By (rts_sla_time), never Deliver-By. Anchor TikTok's 7-day Ground
+      // window on the same effectiveShipDay used to select rates.
       const resolvedDeliveryBy = resolveDeliveryBy({
         dueDate: order.due_date,
         dispatchDate: order.dispatch_date,
-        shipDay: actualShipDay,
+        shipDay: isTikTok ? effectiveShipDay : actualShipDay,
         enforcedDeadline: isAmazon || isWalmart,
+        dueDateIsShipBy: isTikTok,
+        windowDays: isTikTok ? TIKTOK_DELIVERY_WINDOW_DAYS : undefined,
       });
       let deliveryBy = resolvedDeliveryBy.deliveryBy;
       // Still Frozen: the arrival date the customer picked at checkout is the
@@ -1036,13 +1047,6 @@ export async function GET(request: NextRequest) {
         }
       }
 
-      // v3.3 §0.1 — derive labelDate per-order from shipBy + cutoff UP FRONT so
-      // post-cutoff orders with slack (shipBy > today after 15:00 ET) quote on
-      // their real next-business-day ship date instead of quoting Friday and
-      // stamping Monday onto the result (2026-11-27).
-      const labelDate = computeLabelDate(shipBy);
-      const baseShipDay = labelDate > actualShipDay ? labelDate : actualShipDay;
-
       // For a shipDate override on the OLD path we move dispatch_date and
       // restore it in the finally below; the new Rate Shopping API needs no
       // such mutation.
@@ -1056,10 +1060,6 @@ export async function GET(request: NextRequest) {
           // selectBestRate's default ≤3-day cap applies.
           const frozenRiskLevel =
             frozenRiskByOrderNumber.get(String(order.number)) ?? null;
-          // Ship day driving the rate math: operator's forced date when present,
-          // else the order's computed base ship day (today, or next business day
-          // on weekends / post-cutoff orders with slack).
-          const effectiveShipDay = shipDateOverride || baseShipDay;
           const effectiveDayName = getDayInfo(effectiveShipDay).dayName;
 
           // Frozen Amazon quotes through the NEW Rate Shopping API

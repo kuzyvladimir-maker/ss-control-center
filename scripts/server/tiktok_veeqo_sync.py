@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 
 import requests
 
@@ -26,7 +27,7 @@ from tiktok_veeqo_import import (  # noqa: E402
     import_order, order_lock, read_ledger, write_ledger,
 )
 
-GRACE_SECONDS = 10 * 60  # do not push a label voided right after purchase
+GRACE_SECONDS = 2 * 60  # short void window before pushing tracking to TikTok Shop
 QUIET_REFUSALS = {
     "ALREADY_IMPORTED", "FBT_ORDER", "NOT_AWAITING_SHIPMENT",
     "VEEQO_REJECTED_EARLIER",
@@ -38,6 +39,7 @@ DEFAULT_PROVIDERS = {
     "UPS": "7117859084333745966",
     "FEDEX": "7129720299146184490",
     "DHL": "7213986298535610158",
+    "AMAZON": "7248600717110282027",
 }
 
 
@@ -127,8 +129,101 @@ def _ledgers():
                 yield order_id, ledger
 
 
+TRACKING_URL_HOSTS = {
+    "ups.com": "UPS",
+    "www.ups.com": "UPS",
+    "usps.com": "USPS",
+    "www.usps.com": "USPS",
+    "tools.usps.com": "USPS",
+    "fedex.com": "FEDEX",
+    "www.fedex.com": "FEDEX",
+    "dhl.com": "DHL",
+    "www.dhl.com": "DHL",
+    "track.amazon.com": "AMAZON",
+    "shipping.amazon.com": "AMAZON",
+}
+RESELLER_INTEGRATION_TOKENS = {
+    "amazon_shipping_v2", "amazon_shipping", "amazon_buy_shipping",
+    "amazon shipping", "veeqo_shipping", "veeqo",
+}
+
+
+def _infer_carrier_from_tracking(tracking):
+    """Unambiguous carrier prefix inference used both as fallback and mismatch guard."""
+    t = str(tracking or "").strip().upper()
+    if re.fullmatch(r"1Z[0-9A-Z]{16}", t):
+        return "UPS"
+    if re.fullmatch(r"(92|93|94|95)\d{18,24}", t):
+        return "USPS"
+    if re.fullmatch(r"TBA\d{10,}", t):
+        return "AMAZON"
+    return None
+
+
+def _carriers_in_text(text, allow_amazon=False):
+    upper = str(text or "").upper()
+    found = set()
+    for key in ("UPS", "FEDEX", "USPS", "DHL"):
+        if re.search(rf"(?<![A-Z0-9]){key}(?![A-Z0-9])", upper) or (
+            key == "UPS" and "UPS_" in upper
+        ):
+            found.add(key)
+    if allow_amazon and not found and "AMAZON" in upper:
+        found.add("AMAZON")
+    return found
+
+
+def _carrier_from_tracking_url(url):
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        host = (urllib.parse.urlparse(raw).hostname or "").lower()
+    except ValueError:
+        return None
+    return TRACKING_URL_HOSTS.get(host)
+
+
+def _detect_carrier(shipment, tracking):
+    """Resolve canonical carrier key ('UPS'|'USPS'|'FEDEX'|'DHL'|'AMAZON') or 'MISMATCH'."""
+    signals = set()
+    inferred = _infer_carrier_from_tracking(tracking)
+    if inferred:
+        signals.add(inferred)
+
+    # 1. Explicit shipment carrier/service fields (never reseller wrapper).
+    for field in ("sub_carrier_id", "service_carrier_name", "carrier_name", "service_name", "service_type"):
+        val = str(shipment.get(field) or "").strip()
+        if not val:
+            continue
+        is_reseller_label = val.lower() in RESELLER_INTEGRATION_TOKENS
+        signals.update(_carriers_in_text(val, allow_amazon=(not is_reseller_label)))
+
+    # 2. Nested Veeqo shipment.carrier object (ignore reseller wrappers like
+    # amazon_shipping_v2, but preserve direct carrier names like UPS / Amazon Logistics).
+    nested = shipment.get("carrier") if isinstance(shipment.get("carrier"), dict) else {}
+    nested_vals = [str(nested.get(k) or "").strip() for k in ("name", "slug", "provider_type")]
+    for v in nested_vals:
+        if not v or v.lower() in RESELLER_INTEGRATION_TOKENS:
+            continue
+        signals.update(_carriers_in_text(v, allow_amazon=True))
+
+    # 3. Allowlisted tracking URL hostnames only (never query params or paths).
+    for url_field in ("tracking_url", "aftership_url"):
+        host_carrier = _carrier_from_tracking_url(shipment.get(url_field))
+        if host_carrier:
+            signals.add(host_carrier)
+
+    if len(signals) > 1:
+        # Never burn TikTok's 1-time tracking edit limit when concrete signals disagree.
+        return "MISMATCH"
+    if len(signals) == 1:
+        return next(iter(signals))
+    return None
+
+
 def _inspect_shipments(veeqo_order):
-    """Return ('none', None), ('multi_package', None), or ('single', (tracking, carrier, created_at))."""
+    """Return ('none', None), ('multi_package', None), ('carrier_mismatch', None), or ('single', (tracking, carrier, created_at))."""
     if str(veeqo_order.get("status") or "") != "shipped":
         return "none", None
     allocations = veeqo_order.get("allocations") or []
@@ -139,15 +234,9 @@ def _inspect_shipments(veeqo_order):
         tracking = str(info.get("tracking_number") or "").strip()
         if not tracking or info.get("cancelled") or info.get("cancelled_at"):
             continue
-        raw_carrier = " ".join(
-            str(shipment.get(k) or "")
-            for k in ("sub_carrier_id", "service_carrier_name", "carrier_name")
-        ).upper()
-        carrier = None
-        for key in ("UPS", "FEDEX", "USPS", "DHL"):
-            if key in raw_carrier:
-                carrier = key
-                break
+        carrier = _detect_carrier(shipment, tracking)
+        if carrier == "MISMATCH":
+            return "carrier_mismatch", None
         active.append((tracking, carrier, shipment.get("created_at")))
     if not active:
         return "none", None
@@ -213,21 +302,49 @@ def _resolve_provider_id(delivery_option_id, carrier_key, call_fn=None):
                 providers = (res.get("data") or {}).get("shipping_providers") or []
                 for p in providers:
                     name = str(p.get("name") or "").strip().upper()
-                    if name == carrier_key or (carrier_key == "DHL" and name == "DHL EXPRESS"):
+                    if (
+                        name == carrier_key
+                        or (carrier_key == "DHL" and name == "DHL EXPRESS")
+                        or (carrier_key == "AMAZON" and name.startswith("AMAZON SHIPPING"))
+                    ):
                         return str(p.get("id"))
         except Exception:
             pass
     return DEFAULT_PROVIDERS.get(carrier_key)
 
 
-def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
+def _record_veeqo_sync_note(session, veeqo_order_id, carrier, tracking):
+    """Best-effort confirmation note on the Veeqo order once TikTok GET confirms tracking."""
+    try:
+        session.put(
+            f"{VEEQO}/orders/{veeqo_order_id}",
+            json={"order": {"employee_notes_attributes": [{
+                "text": f"✅ TikTok Shop tracking synced: {carrier or 'Carrier'} {tracking}",
+            }]}},
+            timeout=(5, 20),
+            allow_redirects=False,
+        )
+    except Exception:
+        pass
+
+
+def _sync_one(
+    session,
+    order_id,
+    ledger=None,
+    dry_run=False,
+    call_fn=None,
+    ignore_grace=False,
+    allow_cancel=True,
+    raise_on_upstream_error=False,
+):
     api_call = call_fn or _tiktok_call
     with order_lock(order_id):
         current = read_ledger(order_id)
         if not current:
-            return
+            return "no_ledger"
         if current.get("state") != "created" or not current.get("veeqoOrderId"):
-            return
+            return "not_active"
         ledger = current
 
         response = session.get(
@@ -237,68 +354,94 @@ def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
         )
         if response.status_code != 200:
             log("sync", order_id, "Veeqo read failed", response.status_code)
-            return
+            if raise_on_upstream_error:
+                raise RuntimeError("Veeqo order read unavailable")
+            return "veeqo_error"
         veeqo_order = response.json()
         if (veeqo_order.get("channel") or {}).get("id") != TIKTOK_CHANNEL_ID \
                 or str(veeqo_order.get("number") or "").strip() != order_id:
             log("sync", order_id, "Veeqo order does not match ledger; skipped")
-            return
+            return "veeqo_mismatch"
         veeqo_status = str(veeqo_order.get("status") or "")
         if veeqo_status == "cancelled":
-            return
+            return "veeqo_cancelled"
 
+        pending_tracking = ledger.get("pushPendingTracking")
         ship_kind, shipment = _inspect_shipments(veeqo_order)
-        if ship_kind == "multi_package":
-            if not ledger.get("multiPackageHold"):
-                log("tracking", order_id, "multiple packages/allocations; held for manual review")
-                if not dry_run:
-                    write_ledger(order_id, {
-                        **ledger,
-                        "multiPackageHold": True,
-                        "multiPackageHeldAt": time.time(),
-                    })
-            return
+        if not pending_tracking:
+            if ship_kind == "multi_package":
+                if not ledger.get("multiPackageHold"):
+                    log("tracking", order_id, "multiple packages/allocations; held for manual review")
+                    if not dry_run:
+                        write_ledger(order_id, {
+                            **ledger,
+                            "multiPackageHold": True,
+                            "multiPackageHeldAt": time.time(),
+                        })
+                return "held_multi_package"
+            if ship_kind == "carrier_mismatch":
+                if not ledger.get("carrierMismatchHold"):
+                    log("tracking", order_id, "carrier metadata conflicts with tracking format; held for review")
+                    if not dry_run:
+                        write_ledger(order_id, {
+                            **ledger,
+                            "carrierMismatchHold": True,
+                            "carrierMismatchHeldAt": time.time(),
+                        })
+                return "held_carrier_mismatch"
 
-        if shipment and not ledger.get("pushPendingTracking"):
-            if ledger.get("pushedTracking") == shipment[0] or ledger.get("externalFulfillmentStatus"):
-                return
+        if shipment and not pending_tracking:
+            if ledger.get("pushedTracking") == shipment[0]:
+                return "synced"
+            if ledger.get("externalFulfillmentStatus"):
+                return "external_fulfilled"
 
         res = api_call("GET", "/order/202309/orders", query={"ids": order_id})
         if not isinstance(res, dict) or res.get("code") != 0:
             log("sync", order_id, "TikTok read failed")
-            return
+            if raise_on_upstream_error:
+                raise RuntimeError("TikTok order read unavailable")
+            return "tiktok_error"
         orders = (res.get("data") or {}).get("orders") or []
         tt_order = next((o for o in orders if str(o.get("id") or "").strip() == order_id), None)
         if not tt_order:
             log("sync", order_id, "TikTok order missing; skipped")
-            return
+            if raise_on_upstream_error:
+                raise RuntimeError("TikTok order missing")
+            return "tiktok_missing"
         tt_status = str(tt_order.get("status") or "").strip().upper()
         line_item_ids = [str(li["id"]) for li in _active_line_items(tt_order)]
 
         # Reconcile an earlier pending tracking POST strictly via GET — never resend POST.
-        pending_tracking = ledger.get("pushPendingTracking")
         if pending_tracking:
             expected_lines = ledger.get("pushPendingLineIds")
+            pending_carrier = ledger.get("pushPendingCarrier")
             if expected_lines and _tiktok_confirms_tracking(tt_order, pending_tracking, expected_lines):
                 if not dry_run:
                     updated = {
                         k: v for k, v in ledger.items()
-                        if k not in ("pushPendingTracking", "pushPendingLineIds", "pushPendingAt", "pushAcknowledgedAt")
+                        if k not in (
+                            "pushPendingTracking", "pushPendingLineIds",
+                            "pushPendingCarrier", "pushPendingAt", "pushAcknowledgedAt",
+                        )
                     }
                     updated["pushedTracking"] = pending_tracking
+                    if pending_carrier:
+                        updated["pushedCarrier"] = pending_carrier
                     updated["pushedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                     write_ledger(order_id, updated)
+                    _record_veeqo_sync_note(session, ledger["veeqoOrderId"], pending_carrier, pending_tracking)
                 log("tracking", order_id, "reconciled pending tracking via TikTok GET", "…" + pending_tracking[-4:])
-            else:
-                log("tracking", order_id, "earlier tracking push unconfirmed; manual check required")
-            return
+                return "synced"
+            log("tracking", order_id, "earlier tracking push unconfirmed; manual check required")
+            return "pending"
 
         if not shipment:
-            if tt_status in ("CANCELLED", "CANCEL") \
+            if allow_cancel and tt_status in ("CANCELLED", "CANCEL") \
                     and veeqo_status in ("awaiting_fulfillment", "awaiting_payment", "awaiting_stock", "on_hold"):
                 if dry_run:
                     log("stale", order_id, "would cancel Veeqo copy (cancelled in TikTok Shop)")
-                    return
+                    return "would_cancel"
                 cancel_resp = session.put(
                     f"{VEEQO}/orders/{veeqo_order['id']}/cancel",
                     timeout=(5, 40),
@@ -306,20 +449,26 @@ def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
                 )
                 if cancel_resp.status_code not in (200, 204):
                     log("stale", order_id, "Veeqo cancel failed", cancel_resp.status_code)
-                    return
+                    return "veeqo_error"
                 write_ledger(order_id, {**ledger, "state": "cancelled", "cancelledAt": time.time()})
                 log("stale", order_id, "cancelled in TikTok Shop -> Veeqo copy cancelled")
-            return
+                return "cancelled"
+            return "not_shipped"
 
         if tt_status in ("CANCELLED", "CANCEL"):
             log("tracking", order_id, "label exists but TikTok order is cancelled; nothing sent")
-            return
+            return "tiktok_cancelled"
 
         tracking, carrier, created = shipment
         if _tiktok_confirms_tracking(tt_order, tracking, line_item_ids):
             if not dry_run:
-                write_ledger(order_id, {**ledger, "pushedTracking": tracking, "pushedAt": time.time()})
-            return
+                write_ledger(order_id, {
+                    **ledger,
+                    "pushedTracking": tracking,
+                    **({"pushedCarrier": carrier} if carrier else {}),
+                    "pushedAt": time.time(),
+                })
+            return "synced"
         if tt_status != "AWAITING_SHIPMENT":
             if not dry_run and ledger.get("externalFulfillmentStatus") != tt_status:
                 write_ledger(order_id, {
@@ -327,33 +476,33 @@ def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
                     "externalFulfillmentStatus": tt_status,
                     "externalFulfillmentAt": time.time(),
                 })
-            return
+            return "external_fulfilled"
 
         if not created:
-            return
+            return "missing_timestamp"
         made = datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))
-        if (datetime.datetime.now(datetime.timezone.utc) - made).total_seconds() < GRACE_SECONDS:
-            return
+        if not ignore_grace and (datetime.datetime.now(datetime.timezone.utc) - made).total_seconds() < GRACE_SECONDS:
+            return "waiting_grace"
         if ledger.get("pushFailedTracking") == tracking:
-            return  # already logged permanent TikTok refusal for this tracking number
+            return "failed"  # already logged permanent TikTok refusal for this tracking number
 
         provider_id = _resolve_provider_id(tt_order.get("delivery_option_id"), carrier, call_fn=api_call)
         if not provider_id:
             log("tracking", order_id, "unknown TikTok shipping provider for carrier:", carrier)
-            return
+            return "unknown_provider"
         if not line_item_ids:
-            return
+            return "no_lines"
         if dry_run:
             log("tracking", order_id, "would send to TikTok Shop:", carrier, "…" + tracking[-4:])
-            return
+            return "would_push"
 
-        # Persist pre-POST marker before mutating TikTok so timeouts or ambiguous
-        # responses never duplicate POST. Keep marker until TikTok GET confirms
-        # package contents or a recognized rejection code proves nothing was created.
+        # Persist pre-POST marker (including carrier snapshot) before mutating TikTok
+        # so timeouts, ambiguous responses, or Veeqo relabels never corrupt reconciliation.
         pending_ledger = {
             **ledger,
             "pushPendingTracking": tracking,
             "pushPendingLineIds": line_item_ids,
+            "pushPendingCarrier": carrier,
             "pushPendingAt": time.time(),
         }
         write_ledger(order_id, pending_ledger)
@@ -367,9 +516,8 @@ def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
             },
         )
         if isinstance(push_res, dict) and push_res.get("code") == 0:
-            # Verify package contents via GET before marking pushed; if not yet visible,
-            # retain pushPendingTracking for GET reconciliation on the next run.
             confirmed = False
+            verify_failed = False
             try:
                 verify_res = api_call("GET", "/order/202309/orders", query={"ids": order_id})
                 if isinstance(verify_res, dict) and verify_res.get("code") == 0:
@@ -377,22 +525,29 @@ def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
                     verify_order = next((o for o in verify_orders if str(o.get("id") or "").strip() == order_id), None)
                     if verify_order and _tiktok_confirms_tracking(verify_order, tracking, line_item_ids):
                         confirmed = True
+                else:
+                    verify_failed = True
             except Exception:
                 confirmed = False
+                verify_failed = True
             if confirmed:
                 write_ledger(order_id, {
                     **ledger,
                     "pushedTracking": tracking,
+                    "pushedCarrier": carrier,
                     "pushedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 })
+                _record_veeqo_sync_note(session, ledger["veeqoOrderId"], carrier, tracking)
                 log("tracking", order_id, "sent and verified on TikTok Shop", carrier, "…" + tracking[-4:])
-            else:
-                write_ledger(order_id, {
-                    **pending_ledger,
-                    "pushAcknowledgedAt": time.time(),
-                })
-                log("tracking", order_id, "sent to TikTok Shop; awaiting GET confirmation", carrier, "…" + tracking[-4:])
-            return
+                return "synced"
+            write_ledger(order_id, {
+                **pending_ledger,
+                "pushAcknowledgedAt": time.time(),
+            })
+            log("tracking", order_id, "sent to TikTok Shop; awaiting GET confirmation", carrier, "…" + tracking[-4:])
+            if verify_failed and raise_on_upstream_error:
+                raise RuntimeError("TikTok tracking verification read unavailable")
+            return "pending"
 
         rejection_code = _recognized_tiktok_rejection(push_res)
         if rejection_code:
@@ -402,35 +557,89 @@ def _sync_one(session, order_id, ledger=None, dry_run=False, call_fn=None):
                 "pushFailedTracking": tracking,
                 "pushErrorCode": rejection_code,
             })
-        else:
-            log("tracking", order_id, "ambiguous TikTok tracking response (code=unknown); awaiting GET reconciliation")
-            write_ledger(order_id, {
-                **pending_ledger,
-                "pushErrorCode": "unknown",
-            })
+            return "failed"
+        log("tracking", order_id, "ambiguous TikTok tracking response (code=unknown); awaiting GET reconciliation")
+        write_ledger(order_id, {
+            **pending_ledger,
+            "pushErrorCode": "unknown",
+        })
+        return "pending"
 
 
-def sync_existing(veeqo_key, dry_run=False, call_fn=None):
+def sync_order_status(veeqo_key, order_id, push=False, ignore_grace=False, call_fn=None):
+    """Read (and optionally push/reconcile) TikTok tracking sync state for one order (zero PII)."""
+    if not isinstance(order_id, str) or not re.fullmatch(r"\d{6,30}", order_id):
+        raise ValueError("Invalid TikTok order ID")
+    if not isinstance(push, bool) or not isinstance(ignore_grace, bool):
+        raise ValueError("Boolean flags required")
+    outcome = "read_only"
+    with requests.Session() as session:
+        session.headers["x-api-key"] = veeqo_key
+        if push:
+            outcome = _sync_one(
+                session,
+                order_id,
+                dry_run=False,
+                call_fn=call_fn,
+                ignore_grace=ignore_grace,
+                allow_cancel=False,
+                raise_on_upstream_error=True,
+            )
+        ledger = read_ledger(order_id) or {}
+    return {
+        "orderId": order_id,
+        "outcome": outcome,
+        "state": ledger.get("state"),
+        "veeqoOrderId": ledger.get("veeqoOrderId"),
+        "pushedTracking": ledger.get("pushedTracking"),
+        "pushedCarrier": ledger.get("pushedCarrier"),
+        "pushedAt": ledger.get("pushedAt"),
+        "pushPendingTracking": ledger.get("pushPendingTracking"),
+        "pushErrorCode": ledger.get("pushErrorCode"),
+        "multiPackageHold": bool(ledger.get("multiPackageHold")),
+        "carrierMismatchHold": bool(ledger.get("carrierMismatchHold")),
+        "externalFulfillmentStatus": ledger.get("externalFulfillmentStatus"),
+    }
+
+
+def sync_existing(veeqo_key, dry_run=False, call_fn=None, ignore_grace=False):
     with requests.Session() as session:
         session.headers["x-api-key"] = veeqo_key
         for order_id, ledger in _ledgers():
             if ledger.get("state") != "created" or not ledger.get("veeqoOrderId"):
                 continue
             try:
-                _sync_one(session, order_id, ledger, dry_run=dry_run, call_fn=call_fn)
+                _sync_one(
+                    session, order_id, ledger, dry_run=dry_run,
+                    call_fn=call_fn, ignore_grace=ignore_grace,
+                )
             except Exception as error:
                 log("sync", order_id, "failed:", type(error).__name__)
 
 
 def main():
     dry_run = "--dry-run" in sys.argv
+    ignore_grace = "--now" in sys.argv
     veeqo_key = load_env_file(f"{WS}/.secrets/veeqo_api.env")["VEEQO_API_KEY"]
+    if "--order" in sys.argv:
+        idx = sys.argv.index("--order")
+        if idx + 1 >= len(sys.argv):
+            raise SystemExit("--order requires a TikTok order ID")
+        oid = sys.argv[idx + 1].strip()
+        if not re.fullmatch(r"\d{6,30}", oid):
+            raise SystemExit("Invalid TikTok order ID")
+        with requests.Session() as session:
+            session.headers["x-api-key"] = veeqo_key
+            _sync_one(
+                session, oid, dry_run=dry_run, ignore_grace=ignore_grace, allow_cancel=False,
+            )
+        return
     try:
         import_missing(veeqo_key, dry_run=dry_run)
     except Exception as error:
         log("import step failed:", type(error).__name__)
     try:
-        sync_existing(veeqo_key, dry_run=dry_run)
+        sync_existing(veeqo_key, dry_run=dry_run, ignore_grace=ignore_grace)
     except Exception as error:
         log("sync step failed:", type(error).__name__)
 

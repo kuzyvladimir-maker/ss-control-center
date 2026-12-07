@@ -484,6 +484,288 @@ class TikTokVeeqoSyncTests(unittest.TestCase):
             self.assertEqual(legacy_ledger.get("pushPendingTracking"), "1ZPARTIAL")
             self.assertNotIn("pushedTracking", legacy_ledger)
 
+    def test_reseller_nested_carrier_and_amazon_shipping_detected_and_mismatch_held(self):
+        # Real Veeqo reseller shape: sub_carrier_id/carrier_name are None, carrier lives in shipment.carrier.
+        ups_order = {
+            "status": "shipped",
+            "allocations": [{
+                "shipment": {
+                    "created_at": "2026-11-10T19:18:01Z",
+                    "sub_carrier_id": None,
+                    "service_carrier_name": None,
+                    "carrier_name": None,
+                    "carrier": {"slug": "ups", "name": "UPS", "provider_type": "ups_reseller"},
+                    "tracking_url": "https://www.ups.com/track?trackingNumber=1ZK11711YN30422287",
+                    "tracking_number": {"tracking_number": "1ZK11711YN30422287"},
+                }
+            }],
+        }
+        kind, info = sync._inspect_shipments(ups_order)
+        self.assertEqual(kind, "single")
+        self.assertEqual(info[0], "1ZK11711YN30422287")
+        self.assertEqual(info[1], "UPS")
+
+        # Amazon Shipping reseller buying USPS label (even without sub_carrier_id) must resolve to USPS.
+        amz_usps_order = {
+            "status": "shipped",
+            "allocations": [{
+                "shipment": {
+                    "created_at": "2026-12-06T19:00:00Z",
+                    "sub_carrier_id": None,
+                    "carrier": {"slug": "amazon_shipping_v2", "name": "Amazon Shipping"},
+                    "tracking_number": {"tracking_number": "9300110990513382386384"},
+                }
+            }],
+        }
+        kind2, info2 = sync._inspect_shipments(amz_usps_order)
+        self.assertEqual(kind2, "single")
+        self.assertEqual(info2[1], "USPS")
+
+        # Query param mentioning another carrier must not override FedEx or trigger false mismatch.
+        fedex_query_order = {
+            "status": "shipped",
+            "allocations": [{
+                "shipment": {
+                    "created_at": "2026-12-06T19:00:00Z",
+                    "sub_carrier_id": "FEDEX",
+                    "tracking_url": "https://www.fedex.com/fedextrack/?ref=UPS_TEST",
+                    "tracking_number": {"tracking_number": "383515760690"},
+                }
+            }],
+        }
+        kind_fq, info_fq = sync._inspect_shipments(fedex_query_order)
+        self.assertEqual(kind_fq, "single")
+        self.assertEqual(info_fq[1], "FEDEX")
+
+        # Concrete conflicting tracking URL hostname must be held as carrier_mismatch.
+        host_conflict_order = {
+            "status": "shipped",
+            "allocations": [{
+                "shipment": {
+                    "created_at": "2026-12-06T19:00:00Z",
+                    "sub_carrier_id": "FEDEX",
+                    "tracking_url": "https://www.ups.com/track?tracknum=383515760690",
+                    "tracking_number": {"tracking_number": "383515760690"},
+                }
+            }],
+        }
+        kind_hc, info_hc = sync._inspect_shipments(host_conflict_order)
+        self.assertEqual(kind_hc, "carrier_mismatch")
+        self.assertIsNone(info_hc)
+
+        # Carrier metadata conflicting with tracking format must be held (never burn TikTok 1-edit limit).
+        mismatch_order = {
+            "status": "shipped",
+            "allocations": [{
+                "shipment": {
+                    "created_at": "2026-12-06T19:00:00Z",
+                    "sub_carrier_id": "USPS",
+                    "tracking_number": {"tracking_number": "1ZK11711YN30422287"},
+                }
+            }],
+        }
+        kind3, info3 = sync._inspect_shipments(mismatch_order)
+        self.assertEqual(kind3, "carrier_mismatch")
+        self.assertIsNone(info3)
+
+        # Direct nested Amazon Logistics conflicting with explicit FEDEX must also be held.
+        amz_logistics_conflict = {
+            "status": "shipped",
+            "allocations": [{
+                "shipment": {
+                    "created_at": "2026-12-06T19:00:00Z",
+                    "sub_carrier_id": "FEDEX",
+                    "carrier": {"name": "Amazon Logistics", "slug": "amazon_logistics"},
+                    "tracking_number": {"tracking_number": "383515760690"},
+                }
+            }],
+        }
+        kind4, info4 = sync._inspect_shipments(amz_logistics_conflict)
+        self.assertEqual(kind4, "carrier_mismatch")
+        self.assertIsNone(info4)
+
+    def test_reconciliation_preserves_original_pending_carrier_even_if_relabel_conflicts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = MagicMock()
+            v_resp = MagicMock(status_code=200)
+            # Veeqo was relabeled with conflicting carrier metadata while original UPS push was pending.
+            v_resp.json.return_value = {
+                "id": 9998,
+                "number": "577739848470073678",
+                "status": "shipped",
+                "channel": {"id": imp.TIKTOK_CHANNEL_ID},
+                "allocations": [{
+                    "shipment": {
+                        "created_at": "2026-12-06T12:00:00Z",
+                        "sub_carrier_id": "USPS",
+                        "tracking_number": {"tracking_number": "1ZOTHER99999999999"},
+                    }
+                }],
+            }
+            session.get.return_value = v_resp
+            session.put.return_value = MagicMock(status_code=200)
+
+            tt_order = sample_tiktok_order(status="AWAITING_COLLECTION")
+            tt_order["line_items"][0]["tracking_number"] = "1ZK11711YN30422287"
+
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp):
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9998,
+                    "tiktokOrderId": "577739848470073678",
+                    "pushPendingTracking": "1ZK11711YN30422287",
+                    "pushPendingCarrier": "UPS",
+                    "pushPendingLineIds": ["577739848470139214"],
+                })
+                outcome = sync._sync_one(
+                    session,
+                    "577739848470073678",
+                    dry_run=False,
+                    call_fn=lambda *a, **kw: {"code": 0, "data": {"orders": [tt_order]}},
+                )
+                ledger = imp.read_ledger("577739848470073678")
+            self.assertEqual(outcome, "synced")
+            self.assertEqual(ledger["pushedTracking"], "1ZK11711YN30422287")
+            self.assertEqual(ledger["pushedCarrier"], "UPS")
+            self.assertIn("UPS 1ZK11711YN30422287", str(session.put.call_args))
+
+    def test_verify_get_timeout_keeps_pending_marker_and_raises_502_on_api_push(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.headers = {}
+            v_resp = MagicMock(status_code=200)
+            v_resp.json.return_value = {
+                "id": 9997,
+                "number": "577739848470073678",
+                "status": "shipped",
+                "channel": {"id": imp.TIKTOK_CHANNEL_ID},
+                "allocations": [{
+                    "shipment": {
+                        "created_at": "2026-12-01T12:00:00Z",
+                        "carrier": {"slug": "ups", "name": "UPS", "provider_type": "ups_reseller"},
+                        "tracking_number": {"tracking_number": "1ZK11711YN30422287"},
+                    }
+                }],
+            }
+            session.get.return_value = v_resp
+            get_count = {"n": 0}
+
+            def fake_tt(method, path, query=None, body=None):
+                if path == "/order/202309/orders":
+                    get_count["n"] += 1
+                    if get_count["n"] == 1:
+                        return {"code": 0, "data": {"orders": [sample_tiktok_order(status="AWAITING_SHIPMENT")]}}
+                    raise TimeoutError("verification GET timed out")
+                if "shipping_providers" in path:
+                    return {"code": 0, "data": {"shipping_providers": [{"id": "7117859084333745966", "name": "UPS"}]}}
+                return {"code": 0, "data": {"package_id": "pkg-99"}}
+
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp), \
+                 patch.object(sync.requests, "Session", return_value=session):
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9997,
+                    "tiktokOrderId": "577739848470073678",
+                })
+                with self.assertRaises(RuntimeError):
+                    sync.sync_order_status("veeqo-key", "577739848470073678", push=True, ignore_grace=True, call_fn=fake_tt)
+                ledger = imp.read_ledger("577739848470073678")
+            self.assertEqual(ledger.get("pushPendingTracking"), "1ZK11711YN30422287")
+            self.assertEqual(ledger.get("pushPendingCarrier"), "UPS")
+            self.assertIn("pushAcknowledgedAt", ledger)
+
+    def test_sync_order_status_validates_booleans_blocks_cancel_and_propagates_503(self):
+        with self.assertRaises(ValueError):
+            sync.sync_order_status("veeqo-key", "577739848470073678", push="false")
+        with self.assertRaises(ValueError):
+            sync.sync_order_status("veeqo-key", "577739848470073678", push=False, ignore_grace="false")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.headers = {}
+            # 1) Veeqo 503 must raise RuntimeError (so HTTP bridge returns 502, not stale 200).
+            session.get.return_value = MagicMock(status_code=503)
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp), \
+                 patch.object(sync.requests, "Session", return_value=session):
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9999,
+                    "tiktokOrderId": "577739848470073678",
+                })
+                with self.assertRaises(RuntimeError):
+                    sync.sync_order_status("veeqo-key", "577739848470073678", push=True)
+
+            # 2) Unshipped Veeqo copy with cancelled TikTok order must NOT cancel via tracking endpoint.
+            v_ok = MagicMock(status_code=200)
+            v_ok.json.return_value = {
+                "id": 9999,
+                "number": "577739848470073678",
+                "status": "awaiting_fulfillment",
+                "channel": {"id": imp.TIKTOK_CHANNEL_ID},
+                "allocations": [],
+            }
+            session.get.return_value = v_ok
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp), \
+                 patch.object(sync.requests, "Session", return_value=session):
+                st = sync.sync_order_status(
+                    "veeqo-key",
+                    "577739848470073678",
+                    push=True,
+                    call_fn=lambda *a, **kw: {"code": 0, "data": {"orders": [sample_tiktok_order(status="CANCELLED")]}},
+                )
+            session.put.assert_not_called()
+            self.assertEqual(st["outcome"], "not_shipped")
+
+    def test_sync_order_status_ignores_grace_when_requested_and_writes_veeqo_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.headers = {}
+            now_iso = sync.datetime.datetime.now(sync.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+            v_resp = MagicMock(status_code=200)
+            v_resp.json.return_value = {
+                "id": 9997,
+                "number": "577739848470073678",
+                "status": "shipped",
+                "channel": {"id": imp.TIKTOK_CHANNEL_ID},
+                "allocations": [{
+                    "shipment": {
+                        "created_at": now_iso,
+                        "carrier": {"slug": "ups", "name": "UPS", "provider_type": "ups_reseller"},
+                        "tracking_number": {"tracking_number": "1ZK11711YN30422287"},
+                    }
+                }],
+            }
+            session.get.return_value = v_resp
+            session.put.return_value = MagicMock(status_code=200)
+            pushed = {"done": False}
+
+            def fake_tt(method, path, query=None, body=None):
+                if path == "/order/202309/orders":
+                    o = sample_tiktok_order(status="AWAITING_COLLECTION" if pushed["done"] else "AWAITING_SHIPMENT")
+                    if pushed["done"]:
+                        o["line_items"][0]["tracking_number"] = "1ZK11711YN30422287"
+                    return {"code": 0, "data": {"orders": [o]}}
+                if "shipping_providers" in path:
+                    return {"code": 0, "data": {"shipping_providers": [{"id": "7117859084333745966", "name": "UPS"}]}}
+                pushed["done"] = True
+                return {"code": 0, "data": {"package_id": "pkg-99"}}
+
+            with patch.object(imp, "STATE_DIR", tmp), patch.object(sync, "STATE_DIR", tmp), \
+                 patch.object(sync.requests, "Session", return_value=session):
+                imp.write_ledger("577739848470073678", {
+                    "state": "created",
+                    "veeqoOrderId": 9997,
+                    "tiktokOrderId": "577739848470073678",
+                })
+                st = sync.sync_order_status("veeqo-key", "577739848470073678", push=True, ignore_grace=True, call_fn=fake_tt)
+            self.assertEqual(st["pushedTracking"], "1ZK11711YN30422287")
+            self.assertEqual(st["pushedCarrier"], "UPS")
+            session.put.assert_called_once()
+            self.assertIn("TikTok Shop tracking synced", str(session.put.call_args))
+
     def test_incomplete_awaiting_scan_raises_instead_of_returning_partial(self):
         counter = {"n": 0}
 
