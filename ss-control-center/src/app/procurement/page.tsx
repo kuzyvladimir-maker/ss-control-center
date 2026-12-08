@@ -34,6 +34,19 @@ import type {
   ActionResult,
   QuantityInquiryFlag,
 } from "./components/ProcurementCard";
+import {
+  emptyPackagingNeeds,
+  PACKAGING_CODES,
+  type PackagingAction,
+  type PackagingCode,
+  type PackagingNeedsMap,
+} from "@/lib/procurement/packaging-needs";
+import {
+  PackagingBuyCards,
+  PackagingHeaderStrip,
+  type PackagingDispatchResult,
+  type PackagingUndoSnapshot,
+} from "./components/PackagingSuppliesBar";
 
 type SortKey = "shipBy" | "title";
 
@@ -148,6 +161,152 @@ export default function ProcurementPage() {
     void load();
   });
 
+  // Packaging supplies need tracker (XS Publix green bags + S/M/L/XL foam coolers)
+  const [packagingNeeds, setPackagingNeeds] = useState<PackagingNeedsMap>(
+    () => emptyPackagingNeeds(),
+  );
+  const [packagingStatus, setPackagingStatus] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
+  const [packagingError, setPackagingError] = useState<string | null>(null);
+  const [packagingNotice, setPackagingNotice] = useState<string | null>(null);
+  const packagingRevRef = useRef<number>(-1);
+  const [sessionBoughtPackaging, setSessionBoughtPackaging] = useState<
+    Partial<Record<PackagingCode, PackagingUndoSnapshot>>
+  >({});
+  const [sessionPartialUndoPackaging, setSessionPartialUndoPackaging] = useState<
+    Partial<Record<PackagingCode, PackagingUndoSnapshot>>
+  >({});
+
+  const applyServerPackagingSnapshot = useCallback(
+    (revision: number, items: PackagingNeedsMap) => {
+      // Reject late GETs or out-of-order PATCH responses whose revision is older
+      // than the newest server state already applied in this tab.
+      if (revision < packagingRevRef.current) return false;
+      packagingRevRef.current = revision;
+      setPackagingNeeds(items);
+      setPackagingStatus("ready");
+      setPackagingError(null);
+      return true;
+    },
+    [],
+  );
+
+  const loadPackaging = useCallback(async () => {
+    setPackagingStatus((prev) => (prev === "ready" ? "ready" : "loading"));
+    try {
+      const r = await fetch("/api/procurement/packaging", { cache: "no-store" });
+      const d = (await r.json().catch(() => null)) as {
+        revision?: number;
+        items?: PackagingNeedsMap;
+        error?: string;
+      } | null;
+      if (!r.ok || !d?.items || typeof d.revision !== "number") {
+        setPackagingStatus("error");
+        setPackagingError(
+          d?.error ?? `Could not load packaging needs (HTTP ${r.status})`,
+        );
+        return;
+      }
+      applyServerPackagingSnapshot(d.revision, d.items);
+    } catch (e: unknown) {
+      setPackagingStatus("error");
+      setPackagingError(
+        e instanceof Error ? e.message : "Could not load packaging needs",
+      );
+    }
+  }, [applyServerPackagingSnapshot]);
+  const loadPackagingRef = useRef(loadPackaging);
+  loadPackagingRef.current = loadPackaging;
+
+  const handlePackagingDispatch = useCallback(
+    async (
+      action: PackagingAction,
+      undoBase?: { requested: number; remaining: number },
+    ): Promise<PackagingDispatchResult> => {
+      setPackagingNotice(null);
+      try {
+        const res = await fetch("/api/procurement/packaging", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(action),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          revision?: number;
+          items?: PackagingNeedsMap;
+          conflict?: boolean;
+          error?: string;
+        } | null;
+        if (res.status === 409 && data?.items && typeof data.revision === "number") {
+          applyServerPackagingSnapshot(data.revision, data.items);
+          setSessionBoughtPackaging((prev) => {
+            const next = { ...prev };
+            delete next[action.code];
+            return next;
+          });
+          setSessionPartialUndoPackaging((prev) => {
+            const next = { ...prev };
+            delete next[action.code];
+            return next;
+          });
+          const conflictMsg =
+            data.error ??
+            "This item was updated elsewhere — refreshed to the latest count.";
+          setPackagingNotice(conflictMsg);
+          return { ok: false, error: conflictMsg };
+        }
+        if (!res.ok || !data?.items || typeof data.revision !== "number") {
+          return {
+            ok: false,
+            error: data?.error ?? `HTTP ${res.status}`,
+          };
+        }
+        applyServerPackagingSnapshot(data.revision, data.items);
+        const producedRevision = data.items[action.code].revision;
+        if (action.action === "bought_all" && undoBase) {
+          setSessionBoughtPackaging((prev) => ({
+            ...prev,
+            [action.code]: { ...undoBase, producedRevision },
+          }));
+          setSessionPartialUndoPackaging((prev) => {
+            const next = { ...prev };
+            delete next[action.code];
+            return next;
+          });
+        } else if (action.action === "bought_some" && undoBase) {
+          setSessionPartialUndoPackaging((prev) => ({
+            ...prev,
+            [action.code]: { ...undoBase, producedRevision },
+          }));
+          setSessionBoughtPackaging((prev) => {
+            const next = { ...prev };
+            delete next[action.code];
+            return next;
+          });
+        } else {
+          // `set` or `restore` clears session bought/partial undo state for this code
+          setSessionBoughtPackaging((prev) => {
+            const next = { ...prev };
+            delete next[action.code];
+            return next;
+          });
+          setSessionPartialUndoPackaging((prev) => {
+            const next = { ...prev };
+            delete next[action.code];
+            return next;
+          });
+        }
+        return { ok: true };
+      } catch (e: unknown) {
+        return {
+          ok: false,
+          error: e instanceof Error ? e.message : "Network error",
+        };
+      }
+    },
+    [applyServerPackagingSnapshot],
+  );
+
   // Bulk-select state
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkProgress, setBulkProgress] = useState<{
@@ -174,6 +333,12 @@ export default function ProcurementPage() {
   async function load(opts?: { fresh?: boolean }) {
     setLoading(true);
     setError(null);
+    // Deliberate refresh settles just-bought packaging cards cleanly, matching
+    // how product cards settle out of the queue on refresh.
+    setSessionBoughtPackaging({});
+    setSessionPartialUndoPackaging({});
+    setPackagingNotice(null);
+    void loadPackagingRef.current();
     try {
       const res = await fetch(
         opts?.fresh ? "/api/procurement/items?fresh=1" : "/api/procurement/items",
@@ -961,6 +1126,12 @@ export default function ProcurementPage() {
           })}
         </div>
 
+        {/* Row 2.5: Packaging supplies strip (XS Publix green bags + S/M/L/XL coolers) */}
+        <PackagingHeaderStrip
+          items={packagingNeeds}
+          onDispatch={handlePackagingDispatch}
+        />
+
         {/* Row 3: Sort tabs */}
         <FilterTabs
           tabs={SORT_TABS}
@@ -1036,30 +1207,83 @@ export default function ProcurementPage() {
         </section>
       ))}
 
+      {packagingStatus === "error" && (
+        <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-warn/30 bg-warn-tint px-3 py-2 text-[12.5px] text-warn-strong">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="shrink-0" />
+            <span>
+              {packagingError ?? "Could not load packaging supplies list"}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadPackaging()}
+            className="shrink-0 font-semibold underline underline-offset-2 hover:opacity-80"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {packagingNotice && (
+        <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-warn/30 bg-warn-tint px-3 py-2 text-[12.5px] text-warn-strong">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="shrink-0" />
+            <span>{packagingNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPackagingNotice(null)}
+            aria-label="Dismiss packaging notice"
+            className="shrink-0 rounded p-0.5 hover:bg-black/5"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      <PackagingBuyCards
+        items={packagingNeeds}
+        sessionBought={sessionBoughtPackaging}
+        sessionPartialUndo={sessionPartialUndoPackaging}
+        onDispatch={handlePackagingDispatch}
+      />
+
       {loading && cards.length === 0 ? (
         <div className="flex items-center justify-center gap-2 rounded-lg border border-rule bg-surface px-4 py-12 text-[13px] text-ink-3">
           <Loader2 size={16} className="animate-spin" />
           Loading the list from Veeqo…
         </div>
-      ) : !loading && cards.length === 0 && !error && missingInVeeqo.length === 0 ? (
+      ) : !loading &&
+        cards.length === 0 &&
+        !error &&
+        missingInVeeqo.length === 0 &&
+        packagingStatus === "ready" &&
+        !PACKAGING_CODES.some(
+          (code) =>
+            packagingNeeds[code].remaining > 0 ||
+            sessionBoughtPackaging[code] !== undefined,
+        ) ? (
         <div className="rounded-lg border border-rule bg-surface px-4 py-12 text-center text-[13px] text-ink-3">
           The list is empty — everything is bought
         </div>
       ) : (
-        <ProcurementList
-          cards={sortedCards}
-          onAction={handleAction}
-          prioritiesBySku={prioritiesBySku}
-          selected={selected}
-          onToggleSelect={toggleSelect}
-          onPrioritiesSaved={(sku, storeNames) =>
-            setPrioritiesBySku((prev) => ({ ...prev, [sku]: [...storeNames] }))
-          }
-          cancellationFlags={cancellationFlags}
-          onCancelWalmartOrder={handleCancelWalmartOrder}
-          inquiryFlags={inquiryFlags}
-          onInquirySent={handleInquirySent}
-        />
+        cards.length > 0 && (
+          <ProcurementList
+            cards={sortedCards}
+            onAction={handleAction}
+            prioritiesBySku={prioritiesBySku}
+            selected={selected}
+            onToggleSelect={toggleSelect}
+            onPrioritiesSaved={(sku, storeNames) =>
+              setPrioritiesBySku((prev) => ({ ...prev, [sku]: [...storeNames] }))
+            }
+            cancellationFlags={cancellationFlags}
+            onCancelWalmartOrder={handleCancelWalmartOrder}
+            inquiryFlags={inquiryFlags}
+            onInquirySent={handleInquirySent}
+          />
+        )
       )}
 
       {/* Bulk action bar — appears when 1+ selected */}
