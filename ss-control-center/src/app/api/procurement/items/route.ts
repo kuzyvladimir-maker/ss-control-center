@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { type NextRequest, NextResponse } from "next/server";
 import { procurementShipBySortKey } from "@/lib/procurement/still-frozen";
 import {
   isVeeqoAuthError,
@@ -8,9 +8,11 @@ import { fetchProcurementCardsWithWarnings } from "@/lib/veeqo/orders-procuremen
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request?: NextRequest) {
   try {
-    const { cards, warnings, missingInVeeqo, missingInVeeqoError } = await fetchProcurementCardsWithWarnings();
+    const bypassAmazonCache = request?.nextUrl.searchParams.get("fresh") === "1";
+    const { cards, warnings, missingInVeeqo, missingInVeeqoError } =
+      await fetchProcurementCardsWithWarnings({ bypassAmazonCache });
 
     // Default sort: most-urgent ship-by first; orders with no ship-by date
     // sink to the bottom.

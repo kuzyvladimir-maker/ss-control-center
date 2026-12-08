@@ -44,6 +44,16 @@ import { buildVeeqoItemTitle } from "@/lib/veeqo/item-title";
 import { utcToPacificYMD } from "@/lib/shipping/dates";
 import { trackingString } from "@/lib/veeqo/tracking";
 import { normTracking, readDiscards } from "@/lib/shipping/label-discard";
+import { salesChannelKey } from "@/lib/sales/channel-identity";
+import { isAmazonShippingChannel } from "@/lib/shipping/ship-by";
+import {
+  extractAsinFromVeeqoSellable,
+  inferAmazonStoreIndex,
+  lookupLiveAmazonContent,
+  normalizeAsin,
+  resolveLiveAmazonBuyerCatalog,
+  type LiveAmazonLookupItem,
+} from "@/lib/amazon/live-buyer-catalog";
 
 // Below 3 characters the result set is meaningless (every order matches
 // "1") and the DB does a full-table LIKE scan for nothing.
@@ -187,7 +197,7 @@ function veeqoTracking(o: any): Tracking[] {
   return out;
 }
 
-function fromVeeqo(o: any): SearchHit {
+function fromVeeqo(o: any, itemAsins: WeakMap<HitItem, string>): SearchHit {
   const dt = o?.deliver_to ?? {};
   const name =
     [dt.first_name, dt.last_name]
@@ -229,13 +239,16 @@ function fromVeeqo(o: any): SearchHit {
     items: (o?.line_items ?? []).map((li: any): HitItem => {
       const sellable = li?.sellable ?? {};
       const sku = String(sellable?.sku_code ?? sellable?.sku ?? "").trim();
-      return {
+      const hitItem: HitItem = {
         sku: sku || null,
         // Same two-field name as the dashboard — keep the pack size visible.
         title: buildVeeqoItemTitle(sellable) || sku || "",
         quantity: Number(li?.quantity ?? 1) || 1,
         imageUrl: pickImage(li),
       };
+      const asin = extractAsinFromVeeqoSellable(sellable);
+      if (asin) itemAsins.set(hitItem, asin);
+      return hitItem;
     }),
     tracking: veeqoTracking(o),
     labelPdfUrl: null,
@@ -518,11 +531,14 @@ export async function GET(request: NextRequest) {
   const degraded: string[] = [];
 
   const acc = new Map<string, SearchHit>();
+  const itemAsins = new WeakMap<HitItem, string>();
+  const asinByOrderSku = new Map<string, string>();
+  const storeIndexByOrder = new Map<string, number>();
 
   // Veeqo first — richest record, so it seeds identity for each order.
   if (veeqoRes.status === "fulfilled") {
     const enriched = await Promise.all(veeqoRes.value.map(async (order) => {
-      const hit = fromVeeqo(order);
+      const hit = fromVeeqo(order, itemAsins);
       const { stillFrozen, stillFrozenUnavailable, stillFrozenCancelled } =
         await shippingGiftDetails(order, { skipCache: true });
       if (stillFrozenCancelled) {
@@ -551,8 +567,21 @@ export async function GET(request: NextRequest) {
       const list = shipmentsByOrder.get(s.amazonOrderId) ?? [];
       list.push(s);
       shipmentsByOrder.set(s.amazonOrderId, list);
+      const a = normalizeAsin(s.asin);
+      const ordKey = norm(s.amazonOrderId);
+      if (a) {
+        const skuKey = (s.sku ?? "").trim();
+        if (skuKey) asinByOrderSku.set(`${ordKey}|${skuKey}`, a);
+        else if (!asinByOrderSku.has(`${ordKey}|*`)) asinByOrderSku.set(`${ordKey}|*`, a);
+      }
+      if (typeof s.storeIndex === "number" && s.storeIndex > 0) {
+        storeIndexByOrder.set(ordKey, s.storeIndex);
+      }
     }
     for (const o of db.amazonOrders) {
+      if (typeof o.storeIndex === "number" && o.storeIndex > 0) {
+        storeIndexByOrder.set(norm(o.amazonOrderId), o.storeIndex);
+      }
       const shipments = shipmentsByOrder.get(o.amazonOrderId) ?? [];
       const meta = statusMeta(o.status);
       mergeHit(acc, {
@@ -918,6 +947,62 @@ export async function GET(request: NextRequest) {
       }
     }
   }
+
+  // Overlay live buyer-facing Amazon.com title + MAIN image so archive hits
+  // (e.g. already-shipped orders whose Veeqo snapshot is frozen on an old
+  // infographic) match what shoppers actually see on amazon.com/dp/{ASIN}.
+  const tAmzLive = Date.now();
+  const amazonSearchTargets: Array<{ item: HitItem; lookup: LiveAmazonLookupItem }> = [];
+  for (const hit of hits) {
+    const channelKey = salesChannelKey({
+      name: hit.channel ?? hit.storeName ?? undefined,
+      type_code: hit.channelKind ?? undefined,
+    });
+    const isAmazonHit =
+      isAmazonShippingChannel(channelKey) ||
+      (hit.channelKind ?? "").includes("amazon") ||
+      hit.sources.includes("amazon-db") ||
+      hit.sources.includes("amazon-shipment");
+    if (!isAmazonHit) continue;
+    const ordKey = norm(hit.orderNumber);
+    const inferredStore = inferAmazonStoreIndex(
+      hit.channel ?? hit.storeName,
+      hit.channelKind ?? (hit.sources.includes("amazon-db") || hit.sources.includes("amazon-shipment") ? "amazon" : null),
+    );
+    const storeIndex = storeIndexByOrder.get(ordKey) ?? inferredStore ?? null;
+    for (const item of hit.items) {
+      const sku = (item.sku ?? "").trim();
+      const shipmentAsin =
+        (sku ? asinByOrderSku.get(`${ordKey}|${sku}`) : undefined) ??
+        (hit.items.length === 1 ? asinByOrderSku.get(`${ordKey}|*`) : undefined) ??
+        null;
+      const veeqoAsin = itemAsins.get(item) ?? null;
+      const asin = shipmentAsin ?? veeqoAsin;
+      if (!sku && !asin) continue;
+      amazonSearchTargets.push({
+        item,
+        lookup: {
+          storeIndex,
+          sku: sku || null,
+          asin,
+          asinSource: shipmentAsin ? "authoritative" : "veeqo",
+        },
+      });
+    }
+  }
+  if (amazonSearchTargets.length > 0) {
+    const liveMap = await resolveLiveAmazonBuyerCatalog(
+      amazonSearchTargets.map((t) => t.lookup),
+      { timeoutMs: 5000 },
+    ).catch(() => new Map());
+    for (const { item, lookup } of amazonSearchTargets) {
+      const live = lookupLiveAmazonContent(liveMap, lookup);
+      if (!live) continue;
+      if (live.title) item.title = live.title;
+      if (live.mainImageUrl) item.imageUrl = live.mainImageUrl;
+    }
+  }
+  timings.amazonLiveCatalog = Date.now() - tAmzLive;
 
   timings.total = Date.now() - t0;
   if (timings.total > 1500) {

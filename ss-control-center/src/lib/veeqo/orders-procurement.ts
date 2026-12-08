@@ -25,14 +25,21 @@ import { isHiddenVeeqoOrder } from "./hidden-orders";
 import { hasTag, PROCUREMENT_TAGS } from "./tags";
 import { getInternalNotes } from "./notes";
 import { isMalformedVeeqoOrder, ITEM_FIELDS } from "./normalize";
-import { pickProcurementShipBy } from "@/lib/shipping/ship-by";
+import {
+  isAmazonShippingChannel,
+  pickProcurementShipBy,
+} from "@/lib/shipping/ship-by";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
 import {
   parseProcurementBlock,
   type LineItemStatus,
 } from "./procurement-notes-parser";
-import { getListing, flattenListing } from "@/lib/amazon-sp-api/listings";
-import { getMerchantToken } from "@/lib/amazon-sp-api/sellers";
+import {
+  extractAsinFromVeeqoSellable,
+  inferAmazonStoreIndex,
+  lookupLiveAmazonContent,
+  resolveLiveAmazonBuyerCatalog,
+} from "@/lib/amazon/live-buyer-catalog";
 
 export interface ProcurementCard {
   // Stable per-line key
@@ -48,6 +55,9 @@ export interface ProcurementCard {
   // Product
   productId: string;
   productTitle: string;
+  /** Original order-line title preserved for pack-size parsing when live Amazon
+   *  catalog enrichment replaces the display title. */
+  packSourceTitle?: string | null;
   productImageUrl: string | null;
   sku: string;
   /** Set when Veeqo's stale product-master title disagrees on pack size with
@@ -172,6 +182,7 @@ export interface BuildProcurementCardsFromOrdersOptions {
     rawVeeqoOrder: unknown,
   ) => Promise<StillFrozenOrderDetails | null>;
   anchorAmazon?: boolean;
+  bypassAmazonCache?: boolean;
   now?: Date;
 }
 
@@ -226,108 +237,78 @@ function pickCustomerName(order: VeeqoOrder): string | null {
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
-// ── Anchor Amazon cards on the LIVE listing ────────────────────────────────
-// Veeqo's cached `sellable` can drift to a stale/wrong product for a SKU (we
-// hit a "…16 count White Castle Beef Hamburgers" cached title on an order whose
-// real listing was "Gourmet Kitchn Cheese Sliders — 2 Boxes … 64"). For Amazon
-// orders the marketplace itself is the source of truth, so we override the
-// card's title + image from the live Listings API. Any failure (suspended
-// account, no US marketplace, SKU 404, rate limit, network) silently keeps the
-// Veeqo values — enrichment is best-effort and never blocks the page.
+// ── Anchor Amazon cards on LIVE buyer-facing Amazon.com catalog truth ──────
+// Veeqo's cached `sellable` can drift to a stale/wrong product for a SKU (e.g.
+// old "16 count White Castle Beef Hamburgers" title or outdated infographic
+// photo when amazon.com/dp/{ASIN} already shows a 2-flavor cooler pack). For
+// Amazon orders the buyer-facing Catalog Items API (2022-04-01) is the source
+// of truth; any failure silently keeps the Veeqo values.
 
-/** Map a Veeqo Amazon channel to our SP-API store index (1..5). Returns null
- *  for non-Amazon channels or Amazon accounts we can't confidently identify —
- *  the caller then keeps Veeqo's cached title/image. */
 function veeqoAmazonStoreIndex(order: VeeqoOrder): number | null {
-  const type = (order.channel?.type_code ?? "").toLowerCase();
-  const name = (order.channel?.name ?? "").toLowerCase();
-  const looksAmazon =
-    type.includes("amazon") ||
-    /salutem|amz|commerce|sirius|retailer|distributor|personal/.test(name);
-  if (!looksAmazon) return null;
-  if (name.includes("salutem")) return 1;
-  if (name.includes("amz") || name.includes("commerce")) return 3;
-  if (name.includes("personal") || name.includes("vladimir")) return 2;
-  if (name.includes("sirius")) return 4;
-  if (name.includes("retailer") || name.includes("distributor")) return 5;
-  return null;
+  return inferAmazonStoreIndex(order.channel?.name, order.channel?.type_code);
 }
 
-type LiveListing = { title: string | null; image: string | null; at: number };
-
-// Best-effort per-instance cache so we don't re-query SP-API for the same SKU
-// on every procurement page load. Hits are kept longer than misses so a
-// suspended account or transient error can recover on the next load.
-const liveListingCache = new Map<string, LiveListing>();
-const LIVE_HIT_TTL_MS = 6 * 60 * 60 * 1000; // 6h
-const LIVE_MISS_TTL_MS = 20 * 60 * 1000; // 20m
-
-async function fetchLiveListing(
-  storeIndex: number,
-  sku: string,
-): Promise<LiveListing> {
-  const key = `${storeIndex}:${sku}`;
-  const cached = liveListingCache.get(key);
-  if (cached) {
-    const hit = cached.title || cached.image;
-    const ttl = hit ? LIVE_HIT_TTL_MS : LIVE_MISS_TTL_MS;
-    if (Date.now() - cached.at < ttl) return cached;
-  }
-  let result: LiveListing = { title: null, image: null, at: Date.now() };
-  try {
-    const sellerId = await getMerchantToken(storeIndex);
-    const flat = flattenListing(await getListing(storeIndex, sellerId, sku));
-    result = {
-      title: flat.title?.trim() || null,
-      image: flat.main_image_url || null,
-      at: Date.now(),
-    };
-  } catch {
-    // keep the empty (miss) result → caller no-ops → Veeqo values stay
-  }
-  liveListingCache.set(key, result);
-  return result;
-}
-
-/** Override title + image on Amazon cards from their live listing. Runs a
- *  small concurrency pool (SP-API allows 5 req/s) and dedupes by store+SKU. */
+/** Override title + image on Amazon cards from live buyer-facing Amazon.com catalog. */
 async function anchorAmazonCardsOnLiveListing(
-  items: Array<{ card: ProcurementCard; storeIndex: number }>,
+  items: Array<{ card: ProcurementCard; storeIndex: number | null; asin?: string | null }>,
+  opts: { bypassCache?: boolean } = {},
 ): Promise<void> {
-  const bySku = new Map<
-    string,
-    { storeIndex: number; sku: string; cards: ProcurementCard[] }
-  >();
-  for (const { card, storeIndex } of items) {
-    if (!card.sku) continue;
-    const key = `${storeIndex}:${card.sku}`;
-    const entry = bySku.get(key) ?? { storeIndex, sku: card.sku, cards: [] };
-    entry.cards.push(card);
-    bySku.set(key, entry);
-  }
+  const lookups = items
+    .filter((x) => x.card.sku || x.asin)
+    .map((x) => ({
+      storeIndex: x.storeIndex,
+      sku: x.card.sku || null,
+      asin: x.asin ?? null,
+      asinSource: "veeqo" as const,
+    }));
+  if (lookups.length === 0) return;
 
-  const entries = [...bySku.values()];
-  if (entries.length === 0) return;
-
-  let cursor = 0;
-  const CONCURRENCY = 5;
-  const worker = async () => {
-    while (cursor < entries.length) {
-      const e = entries[cursor++];
-      const live = await fetchLiveListing(e.storeIndex, e.sku);
-      if (!live.title && !live.image) continue;
-      for (const c of e.cards) {
-        if (live.title) c.productTitle = live.title;
-        if (live.image) c.productImageUrl = live.image;
-        // The Veeqo-drift warning compared two Veeqo titles; now that we trust
-        // the live listing it's no longer meaningful.
-        if (live.title) c.packSizeWarning = null;
+  const resolved = await resolveLiveAmazonBuyerCatalog(lookups, {
+    bypassCache: opts.bypassCache,
+  });
+  for (const { card, storeIndex, asin } of items) {
+    const live = lookupLiveAmazonContent(resolved, {
+      storeIndex,
+      sku: card.sku || null,
+      asin: asin ?? null,
+      asinSource: "veeqo",
+    });
+    if (!live) continue;
+    if (live.title) {
+      const originalTitle = card.packSourceTitle ?? card.productTitle;
+      if (originalTitle && originalTitle !== live.title) {
+        // Always keep the order-line title as the input to both sync and AI
+        // pack-size parsers so live display-title edits can never underbuy.
+        card.packSourceTitle = originalTitle;
       }
+      const orderPack = parsePackSize(originalTitle);
+      const livePack = parsePackSize(live.title);
+      const packDisagrees =
+        (orderPack !== null && (livePack === null || orderPack.size !== livePack.size)) ||
+        (orderPack === null && livePack !== null && livePack.size > 1);
+      if (packDisagrees) {
+        if (orderPack && card.packSize === undefined) {
+          card.packSize = {
+            size: orderPack.size,
+            label: orderPack.label,
+          };
+        }
+        card.packSizeWarning = orderPack
+          ? livePack
+            ? `Live Amazon listing says ${livePack.size}-pack, while the order line says ${orderPack.size}-pack — we follow the order (${orderPack.size}). Check the quantity.`
+            : `Live Amazon listing omits pack size, while the order line says ${orderPack.size}-pack — we follow the order (${orderPack.size}). Check the quantity.`
+          : `Live Amazon listing says ${livePack!.size}-pack, while the order line has no pack count — check the quantity.`;
+      } else {
+        // The Veeqo-drift warning compared two Veeqo titles; when the live
+        // buyer-facing Amazon listing agrees on pack size it's no longer needed.
+        card.packSizeWarning = null;
+      }
+      card.productTitle = live.title;
     }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, entries.length) }, worker),
-  );
+    if (live.mainImageUrl) {
+      card.productImageUrl = live.mainImageUrl;
+    }
+  }
 }
 
 /** An order Procurement could not turn into cards — shown as a banner. */
@@ -392,13 +373,17 @@ export async function buildProcurementCardsFromOrders(
   });
 
   if (options.anchorAmazon) {
-    await anchorAmazonCardsOnLiveListing(built.enrichable);
+    await anchorAmazonCardsOnLiveListing(built.enrichable, {
+      bypassCache: options.bypassAmazonCache,
+    });
   }
 
   return { cards: built.cards, warnings: built.warnings };
 }
 
-export async function fetchProcurementCardsWithWarnings(): Promise<{
+export async function fetchProcurementCardsWithWarnings(
+  opts: { bypassAmazonCache?: boolean } = {},
+): Promise<{
   cards: ProcurementCard[];
   warnings: ProcurementWarning[];
   missingInVeeqo: MissingInVeeqoOrder[];
@@ -419,7 +404,10 @@ export async function fetchProcurementCardsWithWarnings(): Promise<{
   }
 
   const [built, missing] = await Promise.all([
-    buildProcurementCardsFromOrders(allOrders, { anchorAmazon: true }),
+    buildProcurementCardsFromOrders(allOrders, {
+      anchorAmazon: true,
+      bypassAmazonCache: opts.bypassAmazonCache,
+    }),
     stillFrozenMissingFromVeeqo(allOrders),
   ]);
   return { ...built, ...missing };
@@ -475,11 +463,11 @@ export function buildProcurementCards(
 ): {
   cards: ProcurementCard[];
   warnings: ProcurementWarning[];
-  enrichable: Array<{ card: ProcurementCard; storeIndex: number }>;
+  enrichable: Array<{ card: ProcurementCard; storeIndex: number | null; asin?: string | null }>;
 } {
   const cards: ProcurementCard[] = [];
   const warnings: ProcurementWarning[] = [];
-  const enrichable: Array<{ card: ProcurementCard; storeIndex: number }> = [];
+  const enrichable: Array<{ card: ProcurementCard; storeIndex: number | null; asin?: string | null }> = [];
 
   for (const order of allOrders) {
     if (isHiddenVeeqoOrder(order)) continue;
@@ -708,8 +696,22 @@ export function buildProcurementCards(
   const orderById = new Map(allOrders.map((o) => [String(o.id ?? ""), o]));
   for (const card of kept) {
     const order = orderById.get(card.orderId);
-    const storeIndex = order ? veeqoAmazonStoreIndex(order) : null;
-    if (storeIndex !== null && card.sku) enrichable.push({ card, storeIndex });
+    if (!order) continue;
+    // Use the same canonical Amazon channel classifier as Shipping Labels so
+    // non-Amazon channels (e.g. Walmart SIRIUS or manual orders) never get
+    // misclassified as Amazon.
+    const isAmazon = isAmazonShippingChannel(
+      salesChannelKey(order.channel, order.channel_id),
+    );
+    if (!isAmazon) continue;
+    const storeIndex = veeqoAmazonStoreIndex(order);
+    const matchedLine = (order.line_items ?? []).find(
+      (li) => String(li.id ?? li.remote_id ?? "") === card.lineItemId,
+    );
+    const asin = extractAsinFromVeeqoSellable(matchedLine?.sellable);
+    if (card.sku || asin) {
+      enrichable.push({ card, storeIndex, asin });
+    }
   }
 
   return { cards: kept, warnings, enrichable };

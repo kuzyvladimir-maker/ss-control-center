@@ -57,6 +57,13 @@ import {
   isProcurementPlaced,
   procurementPlacedSource,
 } from "@/lib/procurement/placed";
+import {
+  extractAsinFromVeeqoSellable,
+  inferAmazonStoreIndex,
+  lookupLiveAmazonContent,
+  resolveLiveAmazonBuyerCatalog,
+  type LiveAmazonLookupItem,
+} from "@/lib/amazon/live-buyer-catalog";
 
 // Placed = the Veeqo `Placed` tag OR a [PROCUREMENT] notes block that marks
 // every line bought — the same rule Procurement uses to hide the order. See
@@ -278,6 +285,8 @@ export async function GET(request?: NextRequest) {
     const amazonShipBy = new Map(amazonDeadlines.map(o => [o.amazonOrderId, o.latestShipDate]));
     const todayYmd = todayPacific();
 
+    const bypassAmazonCache = request?.nextUrl.searchParams.get("fresh") === "1";
+
     if (request?.nextUrl.searchParams.get("view") === "overview") {
       const { walmartShippedCustomerIds } = await walmartShippingState(veeqoOrders, mark);
       let activeOrders = veeqoOrders;
@@ -300,7 +309,38 @@ export async function GET(request?: NextRequest) {
         }
       }
       const overview = fulfilmentOverview(activeOrders, walmartShippedCustomerIds, channelToStore, amazonShipBy);
-      await fillOverviewTypes(overview, activeOrders);
+      const orderByVeeqoId = new Map(activeOrders.map((o) => [String(o.id), o]));
+      const overviewAmazonLookups: Array<{ rowIndex: number; lookup: LiveAmazonLookupItem }> = [];
+      overview.rows.forEach((row, rowIndex) => {
+        if (row.marketplace !== "Amazon") return;
+        const ord = orderByVeeqoId.get(row.veeqoId);
+        const firstSellable = ord?.line_items?.[0]?.sellable;
+        const sku = String(firstSellable?.sku_code ?? firstSellable?.sku ?? "").trim();
+        const asin = extractAsinFromVeeqoSellable(firstSellable);
+        if (!sku && !asin) return;
+        const storeIdx =
+          row.storeIndex ??
+          inferAmazonStoreIndex(ord?.channel?.name ?? ord?.channel_name, ord?.channel?.type_code);
+        overviewAmazonLookups.push({
+          rowIndex,
+          lookup: { storeIndex: storeIdx, sku: sku || null, asin, asinSource: "veeqo" },
+        });
+      });
+      const [, liveOverviewCatalog] = await Promise.all([
+        fillOverviewTypes(overview, activeOrders),
+        overviewAmazonLookups.length > 0
+          ? resolveLiveAmazonBuyerCatalog(
+              overviewAmazonLookups.map((x) => x.lookup),
+              { bypassCache: bypassAmazonCache },
+            )
+          : Promise.resolve(new Map()),
+      ]);
+      for (const { rowIndex, lookup } of overviewAmazonLookups) {
+        const live = lookupLiveAmazonContent(liveOverviewCatalog, lookup);
+        if (live?.title) {
+          overview.rows[rowIndex].productName = live.title;
+        }
+      }
       return NextResponse.json(overview, {
         headers: { "Cache-Control": "private, no-store" },
       });
@@ -372,6 +412,7 @@ export async function GET(request?: NextRequest) {
     // ── Bulk-fetch PackingProfile rows for every signature we'll need.
     type LiteItem = {
       sku: string;
+      asin: string | null;
       productId: number | null;
       productTitle: string;
       quantity: number;
@@ -402,11 +443,18 @@ export async function GET(request?: NextRequest) {
     };
     const orderItems = new Map<number | string, LiteItem[]>();
     const signatures = new Set<string>();
+    const amazonLookupItems: LiveAmazonLookupItem[] = [];
     for (const o of veeqoOrders) {
+      const chName: string = o.channel?.name ?? o.channel_name ?? "";
+      const isAmazonOrder = isAmazonShippingChannel(salesChannelKey(o.channel, o.channel_id));
+      const amzStoreIndex = isAmazonOrder
+        ? (channelToStore(chName)?.storeIndex ?? inferAmazonStoreIndex(chName, o.channel?.type_code))
+        : null;
       const items: LiteItem[] = (o.line_items ?? [])
         .map((li: any) => {
           const sellable = li?.sellable ?? {};
           const sku = String(sellable?.sku_code ?? sellable?.sku ?? "");
+          const asin = isAmazonOrder ? extractAsinFromVeeqoSellable(sellable) : null;
           const productId =
             typeof sellable?.product?.id === "number"
               ? sellable.product.id
@@ -417,6 +465,7 @@ export async function GET(request?: NextRequest) {
                   : null;
           return {
             sku,
+            asin,
             productId,
             // Veeqo keeps the pack size ("2-Pack Bundle") in the VARIANT
             // half of the name, so the master title alone would hide it.
@@ -434,6 +483,18 @@ export async function GET(request?: NextRequest) {
           (i: LiteItem) => i.sku || i.productId != null || i.productTitle,
         );
       orderItems.set(o.id, items);
+      if (isAmazonOrder) {
+        for (const it of items) {
+          if (it.sku || it.asin) {
+            amazonLookupItems.push({
+              storeIndex: amzStoreIndex,
+              sku: it.sku || null,
+              asin: it.asin,
+              asinSource: "veeqo",
+            });
+          }
+        }
+      }
       if (requiresPackingProfile(items)) {
         signatures.add(
           buildPackingSignature(
@@ -446,6 +507,16 @@ export async function GET(request?: NextRequest) {
         );
       }
     }
+    // Resolve live buyer-facing Amazon.com titles & MAIN images in parallel
+    // with DB + Walmart + Veeqo product-tag probes so stale Veeqo photos/titles
+    // never show up on Shipping Labels cards.
+    const tAmazonCatalog = Date.now();
+    const amazonCatalogDone = resolveLiveAmazonBuyerCatalog(amazonLookupItems, {
+      bypassCache: bypassAmazonCache,
+    }).then((map) => {
+      mark("amazon_live_catalog", tAmazonCatalog);
+      return map;
+    });
     const tPacking = Date.now();
     const packingProfiles = signatures.size
       ? await prisma.packingProfile.findMany({
@@ -509,6 +580,8 @@ export async function GET(request?: NextRequest) {
     }
     mark("db_temp_class", tTemp);
 
+    const liveAmazonCatalog = await amazonCatalogDone;
+
     const orders = [];
     for (const o of veeqoOrders) {
       // Prune Walmart-direct rows that are already Shipped on Walmart's
@@ -558,6 +631,10 @@ export async function GET(request?: NextRequest) {
         ((o.channel?.type_code as string | undefined) ?? "").toLowerCase() ===
         "walmart";
 
+      const isAmazonOrder = isAmazonShippingChannel(channelKey);
+      const amzStoreIndex = isAmazonOrder
+        ? (store?.storeIndex ?? inferAmazonStoreIndex(channelName, o.channel?.type_code))
+        : null;
       const items = orderItems.get(o.id) ?? [];
       const itemsWithType = items.map((i) => {
         const tagType = walmartChannelForType
@@ -570,12 +647,19 @@ export async function GET(request?: NextRequest) {
           sku: i.sku,
           manualBySku: manualClassBySku,
         });
+        const live = isAmazonOrder
+          ? lookupLiveAmazonContent(liveAmazonCatalog, {
+              storeIndex: amzStoreIndex,
+              sku: i.sku || null,
+              asin: i.asin,
+            })
+          : null;
         return {
           sku: i.sku,
           productId: i.productId,
-          productTitle: i.productTitle,
+          productTitle: live?.title || i.productTitle,
           quantity: i.quantity,
-          imageUrl: i.imageUrl,
+          imageUrl: live?.mainImageUrl || i.imageUrl,
           knownType: cls.knownType,
           tempClass: cls.tempClass,
         };

@@ -171,11 +171,13 @@ export default function ProcurementPage() {
     void load();
   }, []);
 
-  async function load() {
+  async function load(opts?: { fresh?: boolean }) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/procurement/items");
+      const res = await fetch(
+        opts?.fresh ? "/api/procurement/items?fresh=1" : "/api/procurement/items",
+      );
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         throw new Error(body?.error ?? `HTTP ${res.status}`);
@@ -772,7 +774,7 @@ export default function ProcurementPage() {
           </div>
           <button
             type="button"
-            onClick={load}
+            onClick={() => void load({ fresh: true })}
             disabled={loading}
             className="inline-flex h-10 items-center gap-1.5 rounded-md border border-rule bg-surface px-3 text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-bg-elev hover:text-ink disabled:opacity-60 md:h-9"
             aria-label="Refresh the list"

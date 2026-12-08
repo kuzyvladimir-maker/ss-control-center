@@ -1634,7 +1634,7 @@ export default function ShippingLabelsPage() {
     [],
   );
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts?: { fresh?: boolean }) => {
     setLoading(true);
     setError(null);
     const nanRun = ++nanAutoRefreshRunRef.current;
@@ -1655,7 +1655,9 @@ export default function ShippingLabelsPage() {
       // filter — without that, orders shipping tomorrow / day-after look
       // ready in the dashboard but show no rates because plan ignored them.
       setPlanLoading(true);
-      const dashRes = await fetch("/api/shipping/dashboard");
+      const dashRes = await fetch(
+        opts?.fresh ? "/api/shipping/dashboard?fresh=1" : "/api/shipping/dashboard",
+      );
       if (!dashRes.ok) {
         const body = await dashRes.json().catch(() => null);
         throw new Error(body?.error ?? `HTTP ${dashRes.status}`);
@@ -4348,7 +4350,7 @@ export default function ShippingLabelsPage() {
             // reload, and the bought one the operator just settled out of the
             // queue would come back on the next mount instead.
             onClick={() => {
-              void load();
+              void load({ fresh: true });
               void loadMerge();
             }}
             loading={loading}

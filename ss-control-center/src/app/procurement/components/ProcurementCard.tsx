@@ -49,6 +49,9 @@ export interface QuantityInquiryFlag {
 export interface ProcurementCardData {
   lineItemId: string;
   productTitle: string;
+  /** Original order-line title preserved for pack-size parsing when live Amazon
+   *  enrichment updates the display title. */
+  packSourceTitle?: string | null;
   /** Set when Veeqo's stale catalog title disagrees on pack size with the
    *  order-line title — shown as an amber warning so the buy qty gets a
    *  second look. */
@@ -191,14 +194,15 @@ export function ProcurementCard({
   // Frozen `variantTitle`, e.g. "Multipack of 3"), lock to it directly and
   // never re-parse or call AI on `productTitle` (prevents double-multiplying).
   const hasAuthoritativePack = card.packSize !== undefined;
+  const packInputTitle = card.packSourceTitle || card.productTitle;
 
   // Sync-regex pack size — instant, no API. Covers ~80% of titles.
   const syncPack = useMemo(
     () =>
       hasAuthoritativePack
         ? (card.packSize ?? null)
-        : parsePackSize(card.productTitle),
-    [hasAuthoritativePack, card.packSize, card.productTitle]
+        : parsePackSize(packInputTitle),
+    [hasAuthoritativePack, card.packSize, packInputTitle]
   );
   // Async refinement via /api/procurement/pack-size. Hits a DB cache first,
   // then Claude Haiku 4.5 for compound or unrecognised titles
@@ -209,7 +213,7 @@ export function ProcurementCard({
     null,
   );
   useEffect(() => {
-    if (hasAuthoritativePack) return; // Still Frozen pack is authoritative from variantTitle
+    if (hasAuthoritativePack) return; // Still Frozen / locked pack is authoritative
     if (syncPack && !syncPack.ambiguous) return; // confident regex — no need
     let cancelled = false;
     (async () => {
@@ -217,7 +221,7 @@ export function ProcurementCard({
         const r = await fetch("/api/procurement/pack-size", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: card.productTitle }),
+          body: JSON.stringify({ title: packInputTitle }),
         });
         if (!r.ok) return;
         const j = (await r.json()) as { size: number; label: string };
@@ -231,7 +235,7 @@ export function ProcurementCard({
     return () => {
       cancelled = true;
     };
-  }, [hasAuthoritativePack, card.productTitle, syncPack]);
+  }, [hasAuthoritativePack, packInputTitle, syncPack]);
   const pack = hasAuthoritativePack
     ? (card.packSize ?? null)
     : (aiPack ?? syncPack);
