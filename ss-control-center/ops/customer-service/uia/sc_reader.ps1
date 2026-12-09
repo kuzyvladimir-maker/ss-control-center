@@ -224,21 +224,73 @@ function LayoutText([string]$text) {
     # Chrome can use nonbreaking spaces, discretionary hyphens and line breaks when it reflows.
     ([regex]::Replace($text.Replace([string][char]0x00AD, ''), '\s+', ' ')).Trim()
 }
+$wrappedHyphenRegex = '(?<=\p{L})[-\u2010][ \t]*(?:\r\n|[\n\r\u2028])[ \t]*(?=\p{L})'
 function WithoutWrappedHyphens([string]$text) {
     # At the end of a displayed line Chrome may paint a hyphen inside a word.
     # Keep ordinary in-line hyphens, minus signs and every digit intact.
-    [regex]::Replace($text, '(?<=\p{L})[-\u2010][ \t]*(?:\r\n|[\n\r\u2028])[ \t]*(?=\p{L})', '')
+    [regex]::Replace($text, $wrappedHyphenRegex, '')
+}
+function ReadVisualLines($bodyRange) {
+    # Chrome's TextPattern.GetText(-1) can emit a visual CSS line-wrap hyphen without
+    # a newline ("re-ceived" across lines N and N+1). Walking TextUnit.Line preserves
+    # exact visual line boundaries so WithoutWrappedHyphens removes only line-end hyphens.
+    $lines = [Collections.Generic.List[string]]::new()
+    try {
+        $textUnit = [System.Windows.Automation.Text.TextUnit]::Line
+        $endpoint = [System.Windows.Automation.Text.TextPatternRangeEndpoint]
+        $cursor = $bodyRange.Clone()
+        $cursor.MoveEndpointByRange($endpoint::End, $cursor, $endpoint::Start)
+        for ($guard = 0; $guard -lt 500; $guard++) {
+            if ($cursor.CompareEndpoints($endpoint::Start, $bodyRange, $endpoint::End) -ge 0) { break }
+            $line = $cursor.Clone()
+            $line.ExpandToEnclosingUnit($textUnit)
+            if ($line.CompareEndpoints($endpoint::Start, $bodyRange, $endpoint::Start) -lt 0) {
+                $line.MoveEndpointByRange($endpoint::Start, $bodyRange, $endpoint::Start)
+            }
+            if ($line.CompareEndpoints($endpoint::End, $bodyRange, $endpoint::End) -gt 0) {
+                $line.MoveEndpointByRange($endpoint::End, $bodyRange, $endpoint::End)
+            }
+            $lines.Add([string]$line.GetText(-1))
+            if ($line.CompareEndpoints($endpoint::End, $bodyRange, $endpoint::End) -ge 0) { break }
+            $next = $cursor.Clone()
+            $moved = $next.Move($textUnit, 1)
+            if ($moved -le 0 -or $next.CompareEndpoints($endpoint::Start, $cursor, $endpoint::Start) -le 0) { break }
+            $cursor = $next
+        }
+    } catch { return $null }
+    if ($lines.Count -le 1) { return $null }
+    $lines -join "`r`n"
 }
 function ReadBodyText($body, [string]$documentText, $documentPattern) {
     $leaves = @(TextNodes @(Inside $body))
     if ($leaves.Count -eq 1 -and $documentText.Contains($leaves[0].Name)) { return $leaves[0].Name }
     if ($leaves.Count -eq 0 -or $null -eq $documentPattern) { Refuse 'message_text' }
     # Read the range of THIS message body. A second occurrence in another panel cannot prove it.
-    try { $range = [string]$documentPattern.RangeFromChild($body.Element).GetText(-1) }
-    catch { Refuse 'message_text' }
+    try {
+        $bodyRange = $documentPattern.RangeFromChild($body.Element)
+        $range = [string]$bodyRange.GetText(-1)
+    } catch { Refuse 'message_text' }
+    $visualRange = ReadVisualLines $bodyRange
+    # Chrome's RangeFromChild clamps the range length to the DOM text length even after
+    # inserting N visual CSS line-wrap hyphens, truncating the last N characters of the body.
+    # When visual line walking proves exactly N line-end hyphens, extend End by N characters.
+    if ($null -ne $visualRange) {
+        $wrapCount = [regex]::Matches($visualRange, $wrappedHyphenRegex).Count
+        if ($wrapCount -gt 0 -and $wrapCount -le 30) {
+            try {
+                $ext = $bodyRange.Clone()
+                $endpoint = [System.Windows.Automation.Text.TextPatternRangeEndpoint]
+                $charUnit = [System.Windows.Automation.Text.TextUnit]::Character
+                [void]$ext.MoveEndpointByUnit($endpoint::End, $charUnit, $wrapCount)
+                $extVisual = ReadVisualLines $ext
+                if ($null -ne $extVisual) { $visualRange = $extVisual }
+            } catch { }
+        }
+    }
     $rendered = LayoutText $range
     $unwrappedRange = WithoutWrappedHyphens $range
     $unwrapped = LayoutText $unwrappedRange
+    $unwrappedVisual = if ($null -ne $visualRange) { LayoutText (WithoutWrappedHyphens $visualRange) } else { $null }
     if (-not $rendered) { Refuse 'message_text' }
     # The accessibility provider may split the same text into adjacent leaves on a line wrap
     # or across inline/block elements (paragraphs, links, hyphenated line wraps).
@@ -246,14 +298,20 @@ function ReadBodyText($body, [string]$documentText, $documentPattern) {
     $lineJoined = WithoutWrappedHyphens ($chunks -join "`n")
     foreach ($candidate in @(($chunks -join ' '), ($chunks -join ''), $lineJoined)) {
         $normal = LayoutText $candidate
-        if ($normal -ceq $rendered -or $normal -ceq $unwrapped) { return $candidate }
+        if ($normal -ceq $rendered -or $normal -ceq $unwrapped -or ($null -ne $unwrappedVisual -and $normal -ceq $unwrappedVisual)) {
+            return $candidate
+        }
     }
     # Mixed inline + paragraph leaves (e.g. "Hello," + "order 123" + ".") can differ only in
     # whitespace boundaries while every visible character and in-line hyphen matches exactly.
-    $rangeCompact = [regex]::Replace($unwrapped, '\s+', '')
     $leavesCompact = [regex]::Replace((LayoutText $lineJoined), '\s+', '')
-    if ($rangeCompact -and $rangeCompact -ceq $leavesCompact) {
-        return $unwrappedRange.Replace([string][char]0x00AD, '').Trim()
+    foreach ($ref in @($unwrapped, $unwrappedVisual)) {
+        if ($null -eq $ref) { continue }
+        $refCompact = [regex]::Replace($ref, '\s+', '')
+        if ($refCompact -and $refCompact -ceq $leavesCompact) {
+            $best = if ($ref -ceq $unwrappedVisual -and $null -ne $visualRange) { WithoutWrappedHyphens $visualRange } else { $unwrappedRange }
+            return $best.Replace([string][char]0x00AD, '').Trim()
+        }
     }
     Refuse 'message_text'
 }
