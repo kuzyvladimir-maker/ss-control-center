@@ -14,6 +14,7 @@ What this does, on the server (customer address never leaves Shopify -> Veeqo):
 
 A per-order lock plus a ledger file keep two callers from creating it twice.
 """
+import contextlib
 import datetime
 import fcntl
 import json
@@ -216,6 +217,7 @@ def _ledger_path(order_number):
 
 def write_ledger(order_number, data):
     """Replace the ledger in one step, so a crash never leaves half a file."""
+    os.makedirs(STATE_DIR, exist_ok=True)
     path = _ledger_path(order_number)
     with open(path + ".tmp", "w") as fh:
         json.dump(data, fh)
@@ -232,14 +234,28 @@ def read_ledger(order_number):
         return None
 
 
+@contextlib.contextmanager
+def order_lock(order_number, state_dir=None):
+    """Per-order exclusive lock shared by import and fulfillment sync."""
+    if not isinstance(order_number, str) or not re.fullmatch(r"#\d{1,20}", order_number):
+        raise ValueError("Invalid order number")
+    base = state_dir or STATE_DIR
+    os.makedirs(base, exist_ok=True)
+    lock_path = os.path.join(base, order_number.lstrip("#") + ".json.lock")
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def import_order(order_number, shop, veeqo_key, dry_run=False):
     """Returns {"status": "exists"|"created"|"would_create", "veeqoOrderId": int|None, ...}.
     Raises ImportRefused for a safe refusal, RuntimeError when the outcome is unknown."""
     if not isinstance(order_number, str) or not re.fullmatch(r"#\d{1,20}", order_number):
         raise ValueError("Invalid order number")
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(_ledger_path(order_number) + ".lock", "w") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with order_lock(order_number):
         with requests.Session() as session:
             session.headers["x-api-key"] = veeqo_key
             existing = _find_in_veeqo(session, order_number)

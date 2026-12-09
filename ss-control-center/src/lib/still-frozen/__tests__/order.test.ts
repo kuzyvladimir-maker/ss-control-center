@@ -63,6 +63,10 @@ test("only the correct channel is read; a lookup or identity failure holds the o
   assert.deepEqual(a, b);
   assert.equal(a?.gift, true);
   assert.equal(read.mock.callCount(), 1);
+  // Direct Still Frozen Veeqo store (1281567) is also recognized without prior normalization.
+  const direct = await getStillFrozenOrder({ ...veeqo, channel: { id: 1281567 } });
+  assert.equal(direct?.gift, true);
+  assert.equal(read.mock.callCount(), 2);
   await assert.rejects(getStillFrozenOrder({ ...veeqo, line_items: [{ remote_id: 456 }] }), /line identity/);
   response = { ...graph, name: "#987" };
   await assert.rejects(getStillFrozenOrder(veeqo), /order identity/);

@@ -306,3 +306,18 @@ Labels, потому что:
     перед POST перевозчику) и перед печатью подарочного вкладыша; при недоступности
     Shopify план и дашборд переходят в безопасный режим (`fail-closed`).
 
+## Усиление синхронизации треков Veeqo → Shopify (2026-12-09)
+
+По прямому поручению владельца после инцидента `#1007` (трек куплен в Command Center через Veeqo `1281567`, но не ушёл в Shopify более 14 часов из-за `ACCESS_DENIED` на `Jackie Admin`):
+
+- **`scripts/server/still_frozen_veeqo_import.py` и `still_frozen_veeqo_sync.py`:**
+  - Общий поштучный lock (`order_lock`) между импортом, 5-минутным кроном и ручным вызовом с UI.
+  - Безопасность одного POST: перед `fulfillmentCreate` / `fulfillmentTrackingInfoUpdate` в реестр пишется `pushPendingTracking`; неоднозначный ответ сверяется строго через read-only `FULFILLMENT_STATE` (0 повторных POST-дублей). Явный `429`/`THROTTLED` или `ACCESS_DENIED` снимает pending-маркер, не застревая навсегда.
+  - Защита от multi-package (>1 активного трека на заказе → `multiPackageHold`) и чужих отгрузок (`warnedForeignFulfillment`).
+  - Авто-дотяжка отправленных в Veeqo заказов без реестра (включая зависшие >30 мин заказы нативного канала `1212612`) одним списком Veeqo за цикл.
+  - Файл здоровья `_health.json` + дедуплицированный Telegram-алерт (и уведомление о восстановлении) при `ACCESS_DENIED`, pending или ошибках.
+- **`scripts/server/nan_shipping_service.py`:** добавлены авторизованные эндпоинты `POST /still-frozen-sync-tracking` и `POST /still-frozen-sync-health` (zero-PII).
+- **Command Center (`src/lib/shipping/still-frozen-sync.ts`, `src/app/api/shipping/still-frozen-sync/route.ts`, `src/app/shipping/components/StillFrozenSyncControl.tsx`, `buy/route.ts`, `shipping/page.tsx`):**
+  - На карточках купленных заказов Still Frozen, в окне результата покупки и в поиске по архиву (по клику `Check Shopify sync`) отображается живой статус синхронизации с Shopify и кнопка **`Sync to Shopify now`** / **`Re-check`** (по образцу TikTok Shop).
+  - `src/lib/still-frozen/order.ts` распознаёт оба канала Still Frozen (`1212612` и `1281567`) напрямую.
+

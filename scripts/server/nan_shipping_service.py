@@ -891,6 +891,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/still-frozen-order", "/nan-shipping/still-frozen-order",
                     "/still-frozen-open-orders", "/nan-shipping/still-frozen-open-orders",
                     "/still-frozen-sales", "/nan-shipping/still-frozen-sales",
+                    "/still-frozen-sync-tracking", "/nan-shipping/still-frozen-sync-tracking",
+                    "/still-frozen-sync-health", "/nan-shipping/still-frozen-sync-health",
                     "/tiktok-sales", "/nan-shipping/tiktok-sales",
                     "/tiktok-sync-tracking", "/nan-shipping/tiktok-sync-tracking"):
             # NAN session and rate-ingest credentials do not authorize reading gift notes.
@@ -899,6 +901,58 @@ class Handler(BaseHTTPRequestHandler):
             if not any(value and hmac.compare_digest(auth.encode(), ("Bearer " + value).encode())
                        for value in (keys.get("JACKIE_API_TOKEN_SSCC"), keys.get("JACKIE_API_TOKEN"))):
                 self.send_json(403, {"error": "Command Center authorization required"})
+                return
+            if path.endswith("/still-frozen-sync-health"):
+                from still_frozen_veeqo_sync import read_sync_health
+                try:
+                    self.send_json(200, read_sync_health())
+                except Exception:
+                    self.send_json(502, {"error": "Still Frozen sync health unavailable"})
+                return
+            if path.endswith("/still-frozen-sync-tracking"):
+                from still_frozen_veeqo_sync import normalize_order_number, sync_order_status
+                if not isinstance(body, dict):
+                    self.send_json(400, {"error": "JSON object body required"})
+                    return
+                try:
+                    order_number = normalize_order_number(body.get("orderNumber"))
+                except ValueError:
+                    self.send_json(400, {"error": "Invalid Still Frozen order number"})
+                    return
+                push = body.get("push", False)
+                ignore_grace = body.get("ignoreGrace", False)
+                verify_live = body.get("verifyLive", False)
+                reconcile_only = body.get("reconcileOnly", False)
+                if (
+                    not isinstance(push, bool)
+                    or not isinstance(ignore_grace, bool)
+                    or not isinstance(verify_live, bool)
+                    or not isinstance(reconcile_only, bool)
+                ):
+                    self.send_json(400, {"error": "push, ignoreGrace, verifyLive, and reconcileOnly must be booleans"})
+                    return
+                if ignore_grace and not push:
+                    self.send_json(400, {"error": "ignoreGrace requires push=true"})
+                    return
+                if reconcile_only and (push or ignore_grace or verify_live):
+                    self.send_json(400, {"error": "reconcileOnly cannot be combined with push, ignoreGrace, or verifyLive"})
+                    return
+                try:
+                    shop = load_env_file(f"{WS}/.secrets/shopify_stillfrozen.env")
+                    veeqo_key = load_env_file(f"{WS}/.secrets/veeqo_api.env")["VEEQO_API_KEY"]
+                    status = sync_order_status(
+                        shop,
+                        veeqo_key,
+                        order_number,
+                        push=push,
+                        ignore_grace=ignore_grace,
+                        verify_live=verify_live,
+                        reconcile_only=reconcile_only,
+                    )
+                except Exception:
+                    self.send_json(502, {"error": "Still Frozen tracking sync unavailable"})
+                else:
+                    self.send_json(200, status)
                 return
             if path.endswith("/tiktok-sync-tracking"):
                 from tiktok_veeqo_sync import sync_order_status

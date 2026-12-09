@@ -258,6 +258,7 @@ export async function POST(request: NextRequest) {
         labelDate: string;
         physicalShipDate: string;
         isTikTok?: boolean;
+        isStillFrozen?: boolean;
       }[],
       errors: [] as { orderNumber: string; error: string; itemId: string }[],
       total: itemsToBuy.length + missingIds.length,
@@ -1069,7 +1070,11 @@ export async function POST(request: NextRequest) {
         const tiktokNote = isTikTokBuy
           ? " | TikTok tracking auto-sync queued (~2-4m)"
           : "";
-        const noteText = `✅ Label Purchased: ${item.carrier} ${boughtService} $${boughtPrice ?? "?"} | Tracking: ${tracking}${shipDayNote}${iceNote}${tiktokNote}`;
+        const isStillFrozenBuy = stillFrozenOrders.length > 0 && !nativeMerge;
+        const stillFrozenNote = isStillFrozenBuy
+          ? " | Shopify fulfillment auto-sync queued"
+          : "";
+        const noteText = `✅ Label Purchased: ${item.carrier} ${boughtService} $${boughtPrice ?? "?"} | Tracking: ${tracking}${shipDayNote}${iceNote}${tiktokNote}${stillFrozenNote}`;
         after(async () => {
           try {
             await addEmployeeNote(parseInt(item.orderId), noteText);
@@ -1151,6 +1156,7 @@ export async function POST(request: NextRequest) {
           labelDate,
           physicalShipDate,
           isTikTok: isTikTokBuy || undefined,
+          isStillFrozen: isStillFrozenBuy || undefined,
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);

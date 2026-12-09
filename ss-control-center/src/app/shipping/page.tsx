@@ -32,6 +32,7 @@ import { Button } from "@/components/ui/button";
 import { BoxPresetPicker } from "./components/BoxPresetPicker";
 import { MergeGroupCard } from "./components/MergeGroupCard";
 import { TikTokSyncControl } from "./components/TikTokSyncControl";
+import { StillFrozenSyncControl } from "./components/StillFrozenSyncControl";
 import { WeightInput, toLbs, type WeightUnit } from "./components/WeightInput";
 import {
   Btn,
@@ -482,6 +483,7 @@ interface BuyReportSuccess {
    *  Absent means Veeqo. */
   sourceChannel?: "shopify" | "walmart" | "veeqo";
   isTikTok?: boolean;
+  isStillFrozen?: boolean;
 }
 interface BuyReportError {
   orderNumber: string;
@@ -5914,6 +5916,13 @@ function ArchiveRow({
                   Void label in Shopify ↗
                 </a>
               )}
+              {(hit.channelKind === "still-frozen" || Boolean(hit.stillFrozen)) &&
+                hit.statusTone === "ok" &&
+                hit.tracking.some(
+                  (t) => !(t.discard?.state === "done" || t.service === "label discarded"),
+                ) && (
+                  <StillFrozenSyncControl orderNumber={hit.orderNumber} compact lazy />
+                )}
             </div>
           )}
         </div>
@@ -7734,6 +7743,9 @@ function OrderRow({
           {order.channelKind === "tiktok" && (
             <TikTokSyncControl orderNumber={order.orderNumber} />
           )}
+          {order.channelKind === "still-frozen" && (
+            <StillFrozenSyncControl orderNumber={order.orderNumber} />
+          )}
         </div>
       )}
 
@@ -9365,6 +9377,11 @@ function BuyReportDialog({
                         {(b.isTikTok || order?.channelKind === "tiktok") && (
                           <div className="mt-1.5">
                             <TikTokSyncControl orderNumber={b.orderNumber} compact />
+                          </div>
+                        )}
+                        {(b.isStillFrozen || order?.channelKind === "still-frozen") && (
+                          <div className="mt-1.5">
+                            <StillFrozenSyncControl orderNumber={b.orderNumber} compact />
                           </div>
                         )}
                       </div>

@@ -125,12 +125,13 @@ export function findStillFrozenLine(details: StillFrozenOrderDetails, rawVeeqoLi
   return matches.length === 1 ? matches[0] : null;
 }
 
-// The ID is the Still Frozen store's Veeqo channel, independent of the order number.
-const stillFrozenChannel = "1212612";
+// The IDs are the Still Frozen store's Veeqo channels (native Shopify 1212612
+// and direct-imported 1281567), independent of the order number.
+const stillFrozenChannels = new Set(["1212612", "1281567"]);
 function isStillFrozenChannel(raw: Record<string, unknown>) {
   const channel = record(raw.channel);
   const id = String(channel.id ?? raw.channel_id ?? "");
-  if (id === stillFrozenChannel) return true;
+  if (stillFrozenChannels.has(id)) return true;
   const store = string(channel.name).trim().toLowerCase().replace(/\s+/g, "");
   if (store === "stillfrozen") {
     if (!id && string(channel.type_code).toLowerCase() === "shopify") return true;
