@@ -203,11 +203,22 @@ export const FOOD_VERDICT_RE =
 // ── Review requests (E7) ────────────────────────────────────────────────
 
 /**
- * The reply ASKS for a review or feedback. "Thank you for your feedback" is an
- * acknowledgement, not a request, and does not match.
+ * Acknowledgements of what the buyer already wrote ("We appreciate your feedback",
+ * "Thank you for sharing your experience") — polite listening, NOT asking for an Amazon review.
+ */
+const FEEDBACK_ACK_RE =
+  /\b(?:thank(?:s| you) for|we\s+(?:truly\s+|really\s+|greatly\s+)?(?:appreciate|value)|appreciate\s+you)\s+(?:sharing\s+|providing\s+|giving\s+|sending\s+)?(?:your\s+)?(?:feedback|thoughts|input|experience|candid feedback|honest feedback)\b/gi;
+
+/**
+ * The reply ASKS for a review or feedback. "Thank you for your feedback" and
+ * "We appreciate your feedback" are acknowledgements, not requests.
  */
 export const REVIEW_REQUEST_RE =
-  /\b(?:leav|writ|post|shar|provid|giv|submit|add|drop)(?:e|ed|es|ing|s)?\b[^.!?\n]{0,50}\b(?:reviews?|feedback|ratings?|your experience|experience with (?:us|this order|your order|our)|your thoughts)\b|\b(?:appreciate|welcome|value|love|like)\b[^.!?\n]{0,40}\b(?:your |a |any |some )?(?:review|feedback|rating)\b|\b(?:review|rate) (?:us|your (?:order|purchase|experience))\b|\b(?:5|five)[- ]?stars?\b/i;
+  /\b(?:leav|writ|post|shar|provid|giv|submit|add|drop)(?:e|ed|es|ing|s)?\b[^.!?\n]{0,50}\b(?:reviews?|feedback|ratings?|your experience|experience with (?:us|this order|your order|our)|your thoughts)\b|\b(?:(?:would|['’]d)\s+(?:(?:also|greatly|really|truly)\s+)?(?:appreciate|welcome|love|like)|welcome)\b[^.!?\n]{0,40}\b(?:your |a |any |some )?(?:review|feedback|rating)\b|\b(?:appreciate|value|love|like)\b[^.!?\n]{0,40}\b(?:a |any |some |your )?(?:review|rating)\b|\b(?:review|rate) (?:us|your (?:order|purchase|experience))\b|\b(?:5|five)[- ]?stars?\b/i;
+
+function withoutFeedbackAck(text: string): string {
+  return (text || '').replace(FEEDBACK_ACK_RE, ' ');
+}
 
 /** Asking for a POSITIVE one, or tying it to anything — forbidden by Amazon. */
 export const POSITIVE_REVIEW_RE =
@@ -258,7 +269,7 @@ export interface ReviewRequestContext {
 
 /** Was a review already requested by us earlier in this thread? */
 export function reviewAskedBefore(history: ReviewRequestContext['conversationHistory']): boolean {
-  return (history || []).some((h) => h.direction === 'outgoing' && REVIEW_REQUEST_RE.test(h.text || ''));
+  return (history || []).some((h) => h.direction === 'outgoing' && REVIEW_REQUEST_RE.test(withoutFeedbackAck(h.text || '')));
 }
 
 /**
@@ -267,11 +278,12 @@ export function reviewAskedBefore(history: ReviewRequestContext['conversationHis
  * sentence, once: any other wording of a request, or a second request, fails.
  */
 export function reviewRequestViolation(reply: string, ctx: ReviewRequestContext): string | null {
-  if (!REVIEW_REQUEST_RE.test(reply || '')) return null;
+  const checked = withoutFeedbackAck(reply || '');
+  if (!REVIEW_REQUEST_RE.test(checked)) return null;
   if (POSITIVE_REVIEW_RE.test(reply)) return 'reply asks for a positive review or ties it to something — Amazon forbids it (owner E7)';
   if (!buyerConfirmedResolution(ctx.customerMessage)) return 'reply asks for a review although the buyer is not clearly satisfied — it needs an explicit statement that they are happy or that the matter is resolved; never in an open complaint, never on a bare thank-you (owner E7)';
   if (reviewAskedBefore(ctx.conversationHistory)) return 'a review was already requested in this thread — at most once (owner E7)';
-  const ready = withoutReadySentence(reply, READY_SENTENCES.reviewInvite);
+  const ready = withoutReadySentence(checked, READY_SENTENCES.reviewInvite);
   if (ready.count > 1) return 'reply asks for a review more than once — one neutral sentence is the limit (owner E7)';
   if (REVIEW_REQUEST_RE.test(ready.rest)) return ready.count === 1 ? 'reply asks for a review more than once — one neutral sentence is the limit (owner E7)' : 'reply asks for a review in its own words — only the one ready neutral sentence is allowed (owner E7)';
   return null;

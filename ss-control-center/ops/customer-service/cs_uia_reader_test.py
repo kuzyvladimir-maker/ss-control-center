@@ -221,6 +221,24 @@ $pattern.Value="Order 123.45 was deli-`r`nvered."
 if ((ReadBodyText $nodes[$splitBody] 'Another panel' $pattern) -cne 'Order 123.45 was delivered.') {
   throw 'Discretionary hyphen at a physical line break'
 }
+# Multi-paragraph body with both wrapped hyphens across leaves and inline punctuation splits.
+$multiBody=Node $page Group '' 'message-body-text'
+$nodes[$multiBody] | Add-Member NoteProperty Element 'multi-body'
+$null=Node $multiBody Text 'Hello,'
+$null=Node $multiBody Text 'Could you check whether they re-'
+$null=Node $multiBody Text 'ceived order'
+$null=Node $multiBody Text '112-5583569-4745840'
+$null=Node $multiBody Text '?'
+$multiPattern=[pscustomobject]@{Value="Hello,`r`nCould you check whether they re-`r`nceived order 112-5583569-4745840?"}
+$multiPattern | Add-Member ScriptMethod RangeFromChild {
+  param($element)
+  if ($element -cne 'multi-body') { throw 'wrong body' }
+  $this
+}
+$multiPattern | Add-Member ScriptMethod GetText { param($limit) $this.Value }
+if ((ReadBodyText $nodes[$multiBody] 'Another panel' $multiPattern) -cne "Hello,`r`nCould you check whether they received order 112-5583569-4745840?") {
+  throw 'Mixed paragraph + wrapped hyphen + inline punctuation failed'
+}
 foreach ($wrong in @('Order 123.54 was delivered.', 'Order 123.45 was not delivered.', 'Order 123.45 was deli-vered.', '')) {
   $pattern.Value=$wrong
   try { $null=ReadBodyText $nodes[$splitBody] 'Order 123.45 was delivered.' $pattern; throw 'Accepted different scoped body' }
@@ -250,7 +268,9 @@ foreach ($label in @('Cases requiring attention','Response needed','Reported unr
   $null=Node $card Text $label
   $v=Node $card Text '0'
   if ($label -ceq 'Response needed') { $pending=$v }
+  if ($label -ceq 'Cases resolved today') { $today=$v }
 }
+$nodes[$today].Name='+3'
 $null=Node $page Hyperlink '' 'disabled-link'
 $null=Node $page Text '1'
 $null=Node $page Hyperlink '' 'disabled-link'
@@ -259,7 +279,11 @@ $container=Node $panel Group '' 'no-messages-container'
 $caption=Node $container Group
 $marker=Node $caption Text 'No messages require a response.'
 $zero=ReadInbox $nodes[$page] $url
-if ($zero.rows.Count -ne 0 -or $zero.counters.responseNeeded -ne 0) { throw 'Expected verified empty inbox' }
+if ($zero.rows.Count -ne 0 -or $zero.counters.responseNeeded -ne 0 -or $zero.counters.resolvedToday -ne 3) { throw 'Expected verified empty inbox with +3 resolvedToday' }
+$nodes[$today].Name='-1'
+try { $null=ReadInbox $nodes[$page] $url; throw 'Accepted negative resolvedToday' }
+catch { if ($_.Exception.Message -cne 'SCUIA:counters') { throw } }
+$nodes[$today].Name='0'
 $inline=Node $marker Text 'No messages require a response.'
 $zero=ReadInbox $nodes[$page] $url
 if ($zero.rows.Count -ne 0 -or $zero.counters.responseNeeded -ne 0) { throw 'Rejected nested copy of one label' }

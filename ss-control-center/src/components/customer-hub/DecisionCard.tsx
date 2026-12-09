@@ -209,6 +209,8 @@ export default function DecisionCard({
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [allReasons, setAllReasons] = useState(false);
+  const [manualCompose, setManualCompose] = useState(false);
+  const [confirmHandled, setConfirmHandled] = useState(false);
   /** Which ready decision is on the screen: null = the card's own. */
   const [variantKey, setVariantKey] = useState<string | null>(null);
   /** The card is being rebuilt (rework, wrong decision, facts moved on): the version it replaces and since when. */
@@ -265,6 +267,8 @@ export default function DecisionCard({
     setNotice(null);
     setRefundOk(false);
     setAllReasons(false);
+    setManualCompose(false);
+    setConfirmHandled(false);
     setVariantKey(null);
     setRebuild(null);
     void load();
@@ -380,6 +384,23 @@ export default function DecisionCard({
     }
   };
 
+  /** Mark a case already answered or dismissed in Seller Central so it leaves the queue immediately. */
+  const markHandled = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await post({ action: "mark_handled" });
+      setConfirmHandled(false);
+      await load(true);
+      onDecided?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not close case");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const copy = async () => {
     await navigator.clipboard?.writeText?.(text);
     setCopied(true);
@@ -413,7 +434,7 @@ export default function DecisionCard({
   // the amounts of the variant it started from.
   const refundOffer = edited ? null : chosen?.refund ? chosen : !chosen && p?.mainRefund ? (p.mainOffer ?? { key: "main" }) : null;
   const refundAsked = Boolean(refundOffer) || offersMoney(text) || Boolean(error && /refund/i.test(error));
-  const blocked = busy || !text.trim() || Boolean(p?.missingRu) || (refundAsked && !refundOk);
+  const blocked = busy || !text.trim() || (!edited && Boolean(p?.missingRu)) || (refundAsked && !refundOk);
   const editReply = (value: string) => {
     setText(value);
     setRefundOk(false);
@@ -443,7 +464,7 @@ export default function DecisionCard({
   const action = chosen ? "Refund offer" : actionLabel(decision?.action);
   const payer = chosen ? "We pay" : payerLabel(decision?.whoPays);
   const showDecision = Boolean(p && (brief || missing.length || callouts.length));
-  const showReply = Boolean(p && !info && (draft || text));
+  const showReply = Boolean(p && !info && (draft || text || manualCompose));
   const hasFacts = Boolean(s && (s.listingInquiry || s.order.orderId || s.order.lines.length || s.delivery.state !== "unknown"));
   const dueTone = due.overdue ? "bg-danger-tint text-destructive" : due.soon ? "bg-warn-tint text-warn-strong" : "bg-surface-tint text-ink";
   const stateDot = outdated ? "bg-danger" : rebuilding ? "bg-warn" : waiting ? (due.overdue ? "bg-danger" : "bg-green") : approved && sending.tone === "bad" ? "bg-danger" : approved && sending.tone === "wait" ? "bg-warn" : answered || approved ? "bg-green" : "bg-ink-4";
@@ -807,6 +828,22 @@ export default function DecisionCard({
                         {copied ? <Check size={15} /> : <Copy size={15} />} {copied ? "Copied" : "Copy reply"}
                       </button>
                     )}
+                    {data.canDecide && data.send?.status !== "CLAIMED" && (
+                      confirmHandled ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <button type="button" disabled={busy} onClick={() => void markHandled()} className={BTN_PRIMARY}>
+                            Confirm closed
+                          </button>
+                          <button type="button" disabled={busy} onClick={() => setConfirmHandled(false)} className={BTN_SECOND}>
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button type="button" disabled={busy} onClick={() => setConfirmHandled(true)} className={BTN_SECOND}>
+                          Handled in Seller Central
+                        </button>
+                      )
+                    )}
                     {nextButton}
                   </div>
                 </div>
@@ -841,6 +878,25 @@ export default function DecisionCard({
                       <button ref={changeButton} type="button" disabled={busy} onClick={() => { setMode("rework"); if (!comment && p?.missingRu && p.revision) setComment(p.revision.comment); }} className={cn(BTN_SECOND, "max-sm:flex-1")}>
                         Request changes
                       </button>
+                      {!draft && !text && !manualCompose && (
+                        <button type="button" disabled={busy} onClick={() => setManualCompose(true)} className={BTN_SECOND}>
+                          Write reply
+                        </button>
+                      )}
+                      {confirmHandled ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <button type="button" disabled={busy} onClick={() => void markHandled()} className={BTN_PRIMARY}>
+                            Confirm closed
+                          </button>
+                          <button type="button" disabled={busy} onClick={() => setConfirmHandled(false)} className={BTN_SECOND}>
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button type="button" disabled={busy} onClick={() => setConfirmHandled(true)} className={BTN_SECOND}>
+                          Handled in Seller Central
+                        </button>
+                      )}
                     </div>
                     <AutoSendSwitch state={auto} busy={autoSend.busy} canChange={data.canDecide} onChange={(v) => void autoSend.set(v)} />
                   </div>

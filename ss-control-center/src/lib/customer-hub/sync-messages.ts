@@ -24,8 +24,30 @@ import { seedKnowledgeBase } from "@/lib/customer-hub/knowledge-base";
 import { answeredAfter } from "@/lib/customer-hub/thread-state";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
 import { closeAnsweredByReply, closeOrderlessReceipt } from "@/lib/customer-hub/answered";
-import { inboxStillNeedsReply } from "@/lib/customer-hub/inbox-watch";
+import { inboxStillNeedsReply, syncMailClosures, syncScreenClosures } from "@/lib/customer-hub/inbox-watch";
+import { loadQueueSources } from "@/lib/customer-hub/case-queue";
 import { syncCancelNotices } from "@/lib/customer-hub/cancel-requests";
+
+/** Decode text/plain and text/html bodies recursively from a Gmail message payload. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extractGmailPayloadText(payload: any): string {
+  if (!payload) return "";
+  const chunks: string[] = [];
+  if (payload.body?.data && typeof payload.body.data === "string") {
+    try {
+      chunks.push(Buffer.from(payload.body.data, "base64url").toString("utf8"));
+    } catch {
+      /* ignore invalid base64 */
+    }
+  }
+  if (Array.isArray(payload.parts)) {
+    for (const part of payload.parts) {
+      const sub = extractGmailPayloadText(part);
+      if (sub) chunks.push(sub);
+    }
+  }
+  return chunks.join("\n");
+}
 
 /**
  * The owner answered in Seller Central himself: any open approval card for
@@ -354,7 +376,8 @@ export async function syncBuyerMessagesFromGmail(
               const snippet = fullCm.snippet || "";
               const orderMatch =
                 subject.match(/(\d{3}-\d{7}-\d{7})/) ||
-                snippet.match(/(\d{3}-\d{7}-\d{7})/);
+                snippet.match(/(\d{3}-\d{7}-\d{7})/) ||
+                extractGmailPayloadText(fullCm.payload).match(/(\d{3}-\d{7}-\d{7})/);
               if (!orderMatch) {
                 const receipt = parseOrderlessReceipt(fullCm, account.email.toLowerCase());
                 if (receipt && await closeOrderlessReceipt(account.storeIndex, account.email, receipt)) confirmationsSynced++;
@@ -506,4 +529,72 @@ export async function syncBuyerMessagesFromGmail(
       cancelNotices,
       errors: errors.length > 0 ? errors : undefined,
     };
+}
+
+/**
+ * Fast closure sync for the UI "Refresh queue" button (no slow AI analysis):
+ * checks recent Amazon reply confirmation emails in Gmail, then runs mail &
+ * verified Seller Central screen closures.
+ */
+export async function syncConfirmationsQuick(): Promise<{
+  confirmations: number;
+  closedByMail: number;
+  closedByScreen: number;
+  errors?: string[];
+}> {
+  const errors: string[] = [];
+  let confirmations = 0;
+  try {
+    const accounts = (await getConnectedGmailAccounts().catch(() => [])).filter((acc) =>
+      ACTIVE_CS_STORES.includes(acc.storeIndex)
+    );
+    for (const account of accounts) {
+      try {
+        const confirmationQuery = `from:donotreply@amazon.com to:${account.email} subject:"Your e-mail to" newer_than:7d`;
+        const list = await searchMessages(account.refreshToken, confirmationQuery, 20);
+        for (const cm of list) {
+          if (!cm.id) continue;
+          try {
+            const fullCm = await readMessage(account.refreshToken, cm.id);
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const headers: any[] = fullCm.payload?.headers || [];
+            const subject = headers.find((h) => h?.name?.toLowerCase() === "subject")?.value || "";
+            const snippet = fullCm.snippet || "";
+            const orderMatch =
+              subject.match(/(\d{3}-\d{7}-\d{7})/) ||
+              snippet.match(/(\d{3}-\d{7}-\d{7})/) ||
+              extractGmailPayloadText(fullCm.payload).match(/(\d{3}-\d{7}-\d{7})/);
+            if (!orderMatch) {
+              const receipt = parseOrderlessReceipt(fullCm, account.email.toLowerCase());
+              if (receipt && (await closeOrderlessReceipt(account.storeIndex, account.email, receipt))) confirmations++;
+              continue;
+            }
+            const dateHeader = headers.find((h) => h?.name?.toLowerCase() === "date")?.value || null;
+            const sentAt = dateHeader ? new Date(dateHeader) : null;
+            if (!sentAt || Number.isNaN(sentAt.getTime())) continue;
+            const closed = await closeAnsweredByReply(account.storeIndex, orderMatch[1], sentAt, "SELLER_CENTRAL", {
+              skip: () => inboxStillNeedsReply(account.storeIndex, orderMatch[1], sentAt),
+            });
+            confirmations += closed.length;
+          } catch {
+            /* skip unreadable email */
+          }
+        }
+      } catch (e) {
+        errors.push(`Gmail ${account.email}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  } catch (e) {
+    errors.push(e instanceof Error ? e.message : String(e));
+  }
+  const now = new Date();
+  const src = await loadQueueSources(now);
+  const closedByMail = (await syncMailClosures(now, src).catch(() => [])).length;
+  const closedByScreen = (await syncScreenClosures(now, src.screen).catch(() => [])).length;
+  return {
+    confirmations,
+    closedByMail,
+    closedByScreen,
+    errors: errors.length ? errors : undefined,
+  };
 }

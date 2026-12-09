@@ -161,8 +161,16 @@ export async function enqueueSendTask(
   const mode: SendMode = opts.sendMode ?? "manual";
   const status = STATUS_OF[mode];
   assertActiveCsStore(m.storeIndex);
-  if (opts.cardId && !opts.cardDecision) assertCardDecisionEvidence(m, await prisma.csCard.findUnique({ where: { id: opts.cardId } }));
-  if (!m.editedResponse) assertGeneratedDecisionEvidence(m.caseDataJson);
+  const existingCard = opts.cardId ? await prisma.csCard.findUnique({ where: { id: opts.cardId } }) : null;
+  if (opts.cardId && !opts.cardDecision) assertCardDecisionEvidence(m, existingCard);
+  const existingCardDraftSource = (() => {
+    try {
+      return existingCard ? (JSON.parse(existingCard.cardJson) as { draftSource?: string }).draftSource : null;
+    } catch {
+      return null;
+    }
+  })();
+  if (!m.editedResponse && existingCardDraftSource !== "owner_revision") assertGeneratedDecisionEvidence(m.caseDataJson);
   const body = normalizeBody(m.editedResponse || m.suggestedResponse || "");
   if (!body) throw new Error("No reply text to send");
   if (opts.expectedBody !== undefined && normalizeBody(opts.expectedBody) !== body) throw new Error("The reply text changed while it was being approved — refresh the case and approve again");

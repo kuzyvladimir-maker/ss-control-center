@@ -137,7 +137,9 @@ function ReadInbox($page, [string]$url, [bool]$strictHit = $false) {
                 for ($i = 0; $i -lt $texts.Count; $i++) {
                     if ($texts[$i].Name -cne $labels[$key]) { continue }
                     for ($j = $i + 1; $j -lt $texts.Count; $j++) {
-                        if ($texts[$j].Name -cmatch '\A[0-9]{1,8}\z') { [int]$texts[$j].Name; break }
+                        $rawCounter = $texts[$j].Name.Trim()
+                        if ($key -ceq 'resolvedToday' -and $rawCounter -cmatch '\A\+?[0-9]{1,8}\z') { [int]$rawCounter.TrimStart('+'); break }
+                        if ($rawCounter -cmatch '\A[0-9]{1,8}\z') { [int]$rawCounter; break }
                         if ($texts[$j].Name -cnotmatch '\A[^\p{L}\p{N}]{1,3}\z') { break }
                     }
                 }
@@ -225,7 +227,7 @@ function LayoutText([string]$text) {
 function WithoutWrappedHyphens([string]$text) {
     # At the end of a displayed line Chrome may paint a hyphen inside a word.
     # Keep ordinary in-line hyphens, minus signs and every digit intact.
-    [regex]::Replace($text, '(?<=\p{L})-[ \t]*(?:\r\n|[\n\r\u2028])[ \t]*(?=\p{L})', '')
+    [regex]::Replace($text, '(?<=\p{L})[-\u2010][ \t]*(?:\r\n|[\n\r\u2028])[ \t]*(?=\p{L})', '')
 }
 function ReadBodyText($body, [string]$documentText, $documentPattern) {
     $leaves = @(TextNodes @(Inside $body))
@@ -235,13 +237,23 @@ function ReadBodyText($body, [string]$documentText, $documentPattern) {
     try { $range = [string]$documentPattern.RangeFromChild($body.Element).GetText(-1) }
     catch { Refuse 'message_text' }
     $rendered = LayoutText $range
-    $unwrapped = LayoutText (WithoutWrappedHyphens $range)
+    $unwrappedRange = WithoutWrappedHyphens $range
+    $unwrapped = LayoutText $unwrappedRange
     if (-not $rendered) { Refuse 'message_text' }
-    # The accessibility provider may split the same text into adjacent leaves on a line wrap.
+    # The accessibility provider may split the same text into adjacent leaves on a line wrap
+    # or across inline/block elements (paragraphs, links, hyphenated line wraps).
     $chunks = @($leaves | ForEach-Object { $_.Name })
-    foreach ($candidate in @(($chunks -join ' '), ($chunks -join ''))) {
+    $lineJoined = WithoutWrappedHyphens ($chunks -join "`n")
+    foreach ($candidate in @(($chunks -join ' '), ($chunks -join ''), $lineJoined)) {
         $normal = LayoutText $candidate
         if ($normal -ceq $rendered -or $normal -ceq $unwrapped) { return $candidate }
+    }
+    # Mixed inline + paragraph leaves (e.g. "Hello," + "order 123" + ".") can differ only in
+    # whitespace boundaries while every visible character and in-line hyphen matches exactly.
+    $rangeCompact = [regex]::Replace($unwrapped, '\s+', '')
+    $leavesCompact = [regex]::Replace((LayoutText $lineJoined), '\s+', '')
+    if ($rangeCompact -and $rangeCompact -ceq $leavesCompact) {
+        return $unwrappedRange.Replace([string][char]0x00AD, '').Trim()
     }
     Refuse 'message_text'
 }

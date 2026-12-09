@@ -17,7 +17,7 @@
  * verified by the server, not a claim relayed by an agent.
  */
 import { after, NextRequest, NextResponse } from "next/server";
-import { CardOutdated, cardAction, cardSendMode } from "@/lib/customer-hub/cs-cards";
+import { CardOutdated, cardAction, cardSendMode, markHandledInSellerCentral } from "@/lib/customer-hub/cs-cards";
 import { processCase } from "@/lib/customer-hub/cs-pipeline";
 import { ownerSession } from "@/lib/customer-hub/owner-session";
 import { beginApproval, finishApproval, rejectOrRecoverApproval, type ApprovalAttempt } from "@/lib/customer-hub/approval-history";
@@ -33,7 +33,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const actor = `hub:${owner.user.username}`;
 
   const body = (await request.json().catch(() => ({}))) as { action?: string; comment?: string; text?: string; overrideText?: string; refundAuthorized?: boolean; sendMode?: string; draftToRevise?: string };
-  if (!["approve", "wrong", "rework", "send_mode"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework | send_mode" }, { status: 400 });
+  if (!["approve", "wrong", "rework", "send_mode", "mark_handled"].includes(body.action || "")) return NextResponse.json({ error: "action must be approve | wrong | rework | send_mode | mark_handled" }, { status: 400 });
+  if (body.action === "mark_handled") {
+    try {
+      const result = await markHandledInSellerCentral(id, actor);
+      return NextResponse.json(result);
+    } catch (e) {
+      return NextResponse.json({ error: e instanceof Error ? e.message : "Could not close case" }, { status: 422 });
+    }
+  }
   const sendMode = body.sendMode === "auto" || body.sendMode === "manual" ? body.sendMode : undefined;
   let attempt: ApprovalAttempt | undefined;
   const outdated = "This page is out of date — reload it, then approve again";

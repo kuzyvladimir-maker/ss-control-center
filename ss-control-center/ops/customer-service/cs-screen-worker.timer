@@ -1,7 +1,7 @@
 [Unit]
-Description=Seller Central read-only screen check every 30 minutes
+Description=Seller Central read-only screen check every 15 minutes
 [Timer]
-OnCalendar=*-*-* *:00,30:00
+OnCalendar=*-*-* *:00,15,30,45:00
 Persistent=false
 AccuracySec=1s
 Unit=cs-screen-worker.service

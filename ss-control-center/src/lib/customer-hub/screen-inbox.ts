@@ -15,7 +15,14 @@ export async function screenInbox(now=new Date(),db=prisma) {
 export async function recordScreenSnapshot(input:ScreenSnapshot) {
  const next=validateScreenSnapshot(input);
  await prisma.$transaction(async tx=>{const row=await tx.setting.findUnique({where:{key:SCREEN_KEY}});if(row&&Math.max(Date.parse(JSON.parse(row.value).observedAt)||0,Date.parse(JSON.parse(row.value).lastFailure?.observedAt||JSON.parse(row.value).observedAt)||0)>=Date.parse(next.observedAt))throw Error('Screen evidence must advance');await tx.setting.upsert({where:{key:SCREEN_KEY},create:{key:SCREEN_KEY,value:JSON.stringify(next)},update:{value:JSON.stringify(next)}});});
- return screenInbox();
+ const view=await screenInbox();
+ try {
+  const { syncScreenClosures } = await import('./inbox-watch');
+  await syncScreenClosures(new Date(), view);
+ } catch (e) {
+  console.warn('[screen-inbox] syncScreenClosures failed:', e instanceof Error ? e.message : String(e));
+ }
+ return view;
 }
 export async function assertQueueMembership(storeIndex:number,order:string|null) {
  const view=await screenInbox();

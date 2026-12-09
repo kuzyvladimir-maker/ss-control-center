@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { mailHistory } from "@/lib/customer-hub/mail-inbox";
 import { prisma } from "@/lib/prisma";
 import { liveChannels } from "@/lib/customer-hub/live-counts";
-import { syncBuyerMessagesFromGmail } from "@/lib/customer-hub/sync-messages";
+import { syncBuyerMessagesFromGmail, syncConfirmationsQuick } from "@/lib/customer-hub/sync-messages";
 
 export const maxDuration = 800;
 
@@ -124,6 +124,11 @@ export async function POST(request: NextRequest) {
         },
       });
       return NextResponse.json({ message: msg });
+    }
+
+    if (body.action === "sync_quick") {
+      const result = await syncConfirmationsQuick();
+      return NextResponse.json(result);
     }
 
     if (body.action !== "sync") {

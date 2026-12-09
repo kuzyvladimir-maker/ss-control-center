@@ -223,6 +223,83 @@ export async function syncMailClosures(now: Date, src: QueueSources, messageIds?
   return closed;
 }
 
+/** Grace period before a complete Seller Central screen read can auto-close an absent order. */
+export const SCREEN_CLOSE_GRACE_MS = 10 * 60_000;
+
+/**
+ * Seller Central screen → hub (fail-closed).
+ * Only when a fresh, complete, single-page UIA snapshot read EVERY Response-needed
+ * row with zero errors (`readStatus === "ok"`, `coverage.expected === coverage.read`),
+ * an open store-1 order older than SCREEN_CLOSE_GRACE_MS that is absent from Seller
+ * Central's Response-needed list is closed as handled in Seller Central (whether the
+ * owner replied directly or clicked "No response needed" / "Resolve Case").
+ */
+export async function syncScreenClosures(
+  now: Date,
+  screenView: {
+    state: string;
+    readStatus: string;
+    stale: boolean;
+    lastScanAt: string | null;
+    coverage: { expected: number; read: number } | null;
+    errors?: unknown[];
+    threads: Array<{ order: string }>;
+  },
+  db = prisma
+): Promise<string[]> {
+  if (
+    screenView.state !== "fresh" ||
+    screenView.readStatus !== "ok" ||
+    screenView.stale ||
+    !screenView.lastScanAt ||
+    (screenView.errors?.length ?? 0) > 0 ||
+    !screenView.coverage ||
+    screenView.coverage.expected !== screenView.coverage.read
+  ) {
+    return [];
+  }
+  const observedMs = Date.parse(screenView.lastScanAt);
+  if (!Number.isFinite(observedMs)) return [];
+  const listedOrders = new Set(screenView.threads.map((t) => t.order));
+  const cutoff = new Date(observedMs - SCREEN_CLOSE_GRACE_MS);
+  const candidates = await db.buyerMessage.findMany({
+    where: {
+      direction: "incoming",
+      channel: "Amazon",
+      storeIndex: 1,
+      status: { in: OPEN_STATUS },
+      responseSentAt: null,
+      amazonOrderId: { not: null },
+      OR: [{ receivedAt: { lte: cutoff } }, { receivedAt: null, createdAt: { lte: cutoff } }],
+    },
+    select: { id: true, amazonOrderId: true },
+  });
+  const closed: string[] = [];
+  const note = `Синхронизировано с Seller Central: обращение больше не в Response needed (снимок ${screenView.lastScanAt})`;
+  for (const m of candidates) {
+    if (!m.amazonOrderId || listedOrders.has(m.amazonOrderId)) continue;
+    const done = await db.$transaction(async (tx) => {
+      if (await tx.csTask.findFirst({ where: { buyerMessageId: m.id, kind: "SEND", status: "CLAIMED" } })) return false;
+      const updated = await tx.buyerMessage.updateMany({
+        where: { id: m.id, status: { in: OPEN_STATUS }, responseSentAt: null },
+        data: { status: "RESOLVED", caseStage: "CLOSED", resolution: note },
+      });
+      if (updated.count !== 1) return false;
+      await tx.csCard.updateMany({
+        where: { buyerMessageId: m.id, status: { in: LIVE_CARD } },
+        data: { status: "SUPERSEDED", ownerComment: note },
+      });
+      await tx.csTask.updateMany({
+        where: { buyerMessageId: m.id, status: { in: ["QUEUED", "MANUAL", "UNKNOWN", "FAILED", "BLOCKED"] } },
+        data: { status: "CANCELLED", error: note },
+      });
+      return true;
+    });
+    if (done) closed.push(m.id);
+  }
+  return closed;
+}
+
 /** A receipt can arrive while the sender still holds its claim. The mail upload
  * and the subsequent UNKNOWN report both check, so either arrival order closes
  * the case as soon as Amazon confirms the reply. This path never requeues it. */
@@ -523,6 +600,12 @@ export async function reconcileInbox(opts: { now?: Date; budgetMs?: number; dryR
       closedByMail = await syncMailClosures(now, src);
     } catch (e) {
       errors.push(`mail closures: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+    }
+    try {
+      const closedByScreen = await syncScreenClosures(now, src.screen);
+      if (closedByScreen.length) closedByMail = [...new Set([...closedByMail, ...closedByScreen])];
+    } catch (e) {
+      errors.push(`screen closures: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
     }
   }
 

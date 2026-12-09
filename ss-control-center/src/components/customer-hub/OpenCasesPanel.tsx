@@ -263,6 +263,17 @@ export default function OpenCasesPanel({
   const loadQueue = useCallback(async (manual = false) => {
     if (manual) setRefreshing(true);
     try {
+      if (manual) {
+        // Trigger fast Gmail confirmation + Seller Central closure sync and queue a mail snapshot refresh.
+        await Promise.allSettled([
+          fetch("/api/customer-hub/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "sync_quick" }),
+          }),
+          fetch("/api/customer-hub/mail-refresh", { method: "POST" }),
+        ]);
+      }
       const response = await fetch("/api/customer-hub/messages?status=active", {
         cache: "no-store",
       });

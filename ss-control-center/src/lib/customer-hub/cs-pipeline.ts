@@ -250,7 +250,7 @@ export async function createCard(
     verdictRu?: string | null;
     pointsRu?: string[] | null;
     promptAuditId?: string | null;
-    draftSource?: "verified_refund_acknowledgement";
+    draftSource?: "verified_refund_acknowledgement" | "owner_revision";
   } | null,
   missingRu: string | null,
   /**
@@ -478,9 +478,8 @@ export async function setApprovedReply(
   assertActiveCsStore(m.storeIndex);
   const snap: CaseDataSnapshot =
     parseSnapshot(m.caseDataJson) ?? { collectedAt: new Date().toISOString(), items: [] };
-  const missing = missingKeys(snap);
-  const missingRu = missing.length ? exhaustedNoteRu(snap) : null;
-  const cardId = await createCard(m, snap, { ownerBriefRu: m.ownerBrief }, missingRu);
+  // Verbatim owner text is explicitly authored by the owner — never blank it out for missing auto-collection keys.
+  const cardId = await createCard(m, snap, { ownerBriefRu: m.ownerBrief }, null);
   await learnOwnerReply(m, text, cardId, null, true);
   const card = await prisma.csCard.findUnique({ where: { id: cardId } });
   return { cardId, version: card?.version ?? 1 };
@@ -630,7 +629,8 @@ export async function processCase(
     ? revisedRefund(revision, m.orderTotal, lastSent, previousTerms) : null;
 
   const missingRu = step === "OWNER" ? exhaustedNoteRu(snapshot) : null;
-  if (missingRu) {
+  const ownerOverrideOnMissing = Boolean(missingRu && ownerInstruction && snapshot.items.some((i) => i.key === "M1" && i.present));
+  if (missingRu && !ownerOverrideOnMissing) {
     m = await prisma.buyerMessage.update({ where: { id: m.id }, data: { action: "investigate", suggestedResponse: null, suggestedResponseRu: null, editedResponse: null, editedResponseRu: null, ownerBrief: "Не хватает фактов / конфликт правил: " + missingRu } });
     const cardId = await createCard(m, snapshot, { ownerBriefRu: m.ownerBrief }, missingRu, { revision });
     return { stage: "NEEDS_OWNER_DATA", cardId, missing: missingKeys(snapshot) };
@@ -696,7 +696,8 @@ export async function processCase(
       thread,
       factsForPrompt(snapshot, Boolean(revision)),
       [
-        snapshot.decision && !revisedTerms ? decisionPrompt(snapshot.decision) : null,
+        snapshot.decision && !revisedTerms && !ownerOverrideOnMissing ? decisionPrompt(snapshot.decision) : null,
+        ownerOverrideOnMissing ? `MISSING DATA (do NOT invent, assume, or guess these details; follow the owner's instruction using only verified facts and what the owner explicitly stated):\n${missingRu}` : null,
         snapshot.listingInquiry ? `Suggested wording from the current listing evidence (adapt to the conversation and applicable owner rules): ${JSON.stringify(inquiryDraft(snapshot.listingInquiry))}` : null,
         ownerInstruction ? `OWNER'S CORRECTIONS FOR THIS CASE (follow them, they are facts from the owner): ${ownerInstruction}` : null,
       ]
@@ -710,7 +711,20 @@ export async function processCase(
   if (accepted) input.acceptedRefund = accepted;
   input.decisionPlan = revisedTerms && snapshot.decision
     ? { ...snapshot.decision, pattern: "OWNER_CASE_OFFER", action: "partial_refund", allowedActions: ["partial_refund"], rule: "Owner feedback on this case" }
-    : snapshot.decision;
+    : ownerOverrideOnMissing
+      ? {
+          ...(snapshot.decision ?? {
+            pattern: "MATRIX_PATTERN" as const,
+            action: null,
+            rule: "Доработка по прямому указанию владельца",
+            issues: [],
+            threadMode: thread.some(t => t.who === "us" && !t.notice) ? ("reply" as const) : ("new" as const),
+          }),
+          ready: true,
+          rule: "Доработка по прямому указанию владельца (часть автоданных недоступна — не выдумывать отсутствующие факты)",
+          allowedActions: undefined,
+        }
+      : snapshot.decision;
   const a = await analyzeMessage(input);
   if (a.isFallback) {
     // Never a silent empty card: the brief names the rule checks the rejected
@@ -758,8 +772,14 @@ export async function processCase(
     console.warn("[cs-pipeline] autosend verdict failed:", e);
   }
 
-  const cardId = await createCard(m, snapshot, a, missingRu, { revision, revisedRefund: revisedTerms ?? undefined });
-  return { stage: step === "OWNER" ? "NEEDS_OWNER_DATA" : "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
+  const cardId = await createCard(
+    m,
+    snapshot,
+    ownerOverrideOnMissing ? { ...a, draftSource: "owner_revision" as const } : a,
+    ownerOverrideOnMissing ? null : missingRu,
+    { revision, revisedRefund: revisedTerms ?? undefined }
+  );
+  return { stage: !ownerOverrideOnMissing && step === "OWNER" ? "NEEDS_OWNER_DATA" : "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
 }
 
 /**

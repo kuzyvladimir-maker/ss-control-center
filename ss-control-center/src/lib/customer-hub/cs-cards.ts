@@ -281,3 +281,36 @@ export async function cardAction(
   }
   return { ok: true, reprocessMessageId: m.id, ownerInstruction: text };
 }
+
+/**
+ * Owner explicitly marks a case as already handled in Seller Central (e.g. answered
+ * directly or marked "No response needed"). Never sends anything to a buyer; cancels
+ * any non-claimed send tasks so nothing can double-send.
+ */
+export async function markHandledInSellerCentral(cardId: string, actor: string): Promise<{ ok: true; closedIds: string[] }> {
+  const card = await prisma.csCard.findUnique({ where: { id: cardId } });
+  if (!card) throw new Error(`Card ${cardId} not found`);
+  const m = await prisma.buyerMessage.findUnique({ where: { id: card.buyerMessageId } });
+  if (!m) throw new Error("Buyer message not found");
+  assertActiveCsStore(m.storeIndex);
+  const siblings = await openSiblings(m);
+  const ids = [...new Set([m.id, ...siblings.map((s) => s.id)])];
+  const note = `Закрыто владельцем (${actor}): уже обработано в Seller Central`;
+  await prisma.$transaction(async (tx) => {
+    const claimed = await tx.csTask.findFirst({ where: { buyerMessageId: { in: ids }, kind: "SEND", status: "CLAIMED" } });
+    if (claimed) throw new Error("The VPS agent is actively sending a reply right now — wait for its report first");
+    await tx.buyerMessage.updateMany({
+      where: { id: { in: ids }, responseSentAt: null },
+      data: { status: "RESOLVED", caseStage: "CLOSED", resolution: note },
+    });
+    await tx.csCard.updateMany({
+      where: { buyerMessageId: { in: ids }, status: { in: ["PENDING", "PUBLISHED", "WRONG", "REWORK", "APPROVED"] } },
+      data: { status: "SUPERSEDED", ownerComment: note },
+    });
+    await tx.csTask.updateMany({
+      where: { buyerMessageId: { in: ids }, status: { in: ["QUEUED", "MANUAL", "FAILED", "BLOCKED", "UNKNOWN"] } },
+      data: { status: "CANCELLED", error: note },
+    });
+  });
+  return { ok: true, closedIds: ids };
+}

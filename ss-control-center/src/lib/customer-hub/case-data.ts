@@ -335,12 +335,21 @@ export async function collectCaseData(
       m3tried
     )
   );
+  const datesNotApplicable = status === "Pending" || status === "Canceled";
   items.push(
     item(
       "M4",
-      Boolean(shipBy && deliverBy),
-      `Ship by ${shipBy}; Deliver by (Amazon window end) ${deliverBy}`,
-      `Ship by ${shipBy}, Deliver by ${deliverBy}`,
+      Boolean(shipBy && deliverBy) || datesNotApplicable,
+      shipBy && deliverBy
+        ? `Ship by ${shipBy}; Deliver by (Amazon window end) ${deliverBy}`
+        : datesNotApplicable
+          ? `Order status is ${status}; Amazon has not assigned Ship by / Deliver by dates.`
+          : `Ship by ${shipBy}; Deliver by (Amazon window end) ${deliverBy}`,
+      shipBy && deliverBy
+        ? `Ship by ${shipBy}, Deliver by ${deliverBy}`
+        : datesNotApplicable
+          ? `заказ ${status} — даты Ship by / Deliver by не назначены Amazon`
+          : `Ship by ${shipBy}, Deliver by ${deliverBy}`,
       m3tried
     )
   );
