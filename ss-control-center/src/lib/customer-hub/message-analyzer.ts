@@ -1467,6 +1467,50 @@ export async function prepareAnalysisPrompt(input: AnalysisInput) {
 // Re-export the provider type so other modules can reference it
 export type { ProviderName };
 
+const MAX_HISTORY_ENTRY_CHARS = 1500;
+const MAX_HISTORY_TOTAL_CHARS = 12000;
+
+/**
+ * Render the full chronological dialogue for THIS specific order so the model
+ * sees every prior offer, dollar amount, and buyer reply without chopping off
+ * the body at 200 chars. When a very long thread exceeds the total budget,
+ * preserve the newest turns in full and trim only the oldest turns.
+ */
+export function formatConversationHistory(
+  history: AnalysisInput["conversationHistory"],
+  orderId?: string | null
+): string {
+  if (!history || history.length === 0) return "";
+  const formatted = history.map((h) => {
+    const clean = (h.text || "").trim();
+    const snippet = clean.length > MAX_HISTORY_ENTRY_CHARS ? `${clean.slice(0, MAX_HISTORY_ENTRY_CHARS)}...` : clean;
+    const role = h.direction === "incoming" ? "CUSTOMER" : "OUR REPLY";
+    return `[${h.date}] ${role}:\n${snippet}${h.action ? `\n  Action taken: ${h.action}` : ""}`;
+  });
+  // Keep newest turns intact within MAX_HISTORY_TOTAL_CHARS.
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = formatted.length - 1; i >= 0; i--) {
+    const entry = formatted[i];
+    if (kept.length > 0 && used + entry.length > MAX_HISTORY_TOTAL_CHARS) {
+      kept.unshift(`[earlier messages omitted: ${i + 1} older turn(s) before ${history[i + 1].date}]`);
+      break;
+    }
+    kept.unshift(entry);
+    used += entry.length;
+  }
+  const scope = orderId ? `ORDER ${orderId}` : "THIS THREAD";
+  return (
+    `\n\nPREVIOUS MESSAGES FOR ${scope} (chronological — read every turn before replying):\n` +
+    kept.join("\n---\n") +
+    `\n\nCONVERSATION CONTINUITY RULES (mandatory for follow-up turns):\n` +
+    `- This thread belongs strictly to ${scope}. Do not confuse it with any other order from the same customer.\n` +
+    `- Account for every prior offer, refund, commitment, and explanation already given in OUR REPLY above.\n` +
+    `- Continue the conversation naturally from the latest turn: do NOT repeat tracking timelines, shipping-cost explanations, or first-contact boilerplate already sent earlier unless the buyer explicitly asks again.\n` +
+    `- Never ignore a concrete offer the buyer is responding to, and never write empty stalling lines ("we will follow up shortly") when the thread already moved to a concrete decision or next step.\n`
+  );
+}
+
 function buildContextMessage(
   input: AnalysisInput,
   similarCases: KnowledgeBaseHint[] = [],
@@ -1566,11 +1610,7 @@ ${notAccepted}- First carrier scan: ${tf.firstCarrierScan || "None"}
 - Has negative feedback: ${input.hasNegativeFeedback ? "YES" : "NO"}`;
 
   if (input.conversationHistory.length > 0) {
-    msg += "\n\nPREVIOUS MESSAGES:\n";
-    for (const h of input.conversationHistory) {
-      msg += `[${h.date}] ${h.direction === "incoming" ? "CUSTOMER" : "OUR REPLY"}: ${h.text.substring(0, 200)}${h.text.length > 200 ? "..." : ""}\n`;
-      if (h.action) msg += `  Action taken: ${h.action}\n`;
-    }
+    msg += formatConversationHistory(input.conversationHistory, input.amazonOrderId);
   }
 
   if (similarCases.length > 0) {

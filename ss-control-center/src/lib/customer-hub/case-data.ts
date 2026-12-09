@@ -171,14 +171,20 @@ export async function collectCaseData(
     !m.orderDate && m.orderTotal == null && !m.trackingNumber && !m.actualDelivery;
   let previousListingQuestion = false;
   try {
-    const rows = orderId || orderlessMail
+    const currentTs = (m.receivedAt || m.createdAt).getTime();
+    const rawRows = orderId || orderlessMail
       ? await prisma.buyerMessage.findMany({
           // A row read off the Seller Central screen is the hub's own
           // cross-check of a message already in this list, never a turn of the conversation.
-          where: { ...(orderId ? { amazonOrderId: orderId } : { gmailThreadId: m.gmailThreadId, channel: "Amazon" }), storeIndex: m.storeIndex, id: { not: m.id }, createdAt: { lte: m.createdAt }, NOT: { source: "screenshot" } },
-          orderBy: { createdAt: "asc" },
+          // Query all messages for this exact order (or gmail thread when orderless) and filter
+          // chronologically by receivedAt ?? createdAt so late-synced earlier turns are never lost.
+          where: { ...(orderId ? { amazonOrderId: orderId } : { gmailThreadId: m.gmailThreadId, channel: "Amazon" }), storeIndex: m.storeIndex, id: { not: m.id }, NOT: { source: "screenshot" } },
+          orderBy: [{ receivedAt: "asc" }, { createdAt: "asc" }],
         })
       : [];
+    const rows = rawRows
+      .filter((r) => (r.receivedAt || r.createdAt).getTime() <= currentTs)
+      .sort((a, b) => (a.receivedAt || a.createdAt).getTime() - (b.receivedAt || b.createdAt).getTime());
     for (const r of rows) {
       if (r.amazonOrderId || r.trackingNumber || r.orderDate) orderlessMail = false;
       if (orderlessMail && r.direction === "incoming") {
@@ -194,10 +200,40 @@ export async function collectCaseData(
     m2tried.push({ source: "база хаба", ok: true, note: `${rows.length} сообщ.` });
     // An owner-edit KB example is not proof of sending. Only completed
     // sends / outgoing rows can turn a new request into a follow-up reply.
+    // Prefer the exact text on a SENT card when present so stale pre-revision drafts never enter history.
+    const sentIncomingIds = rows
+      .filter((r) => r.direction === "incoming" && r.responseSentAt && r.responseSentAt.getTime() <= currentTs)
+      .map((r) => r.id);
+    const sentCardsByMsg = new Map<string, Array<{ id: string; cardJson: string }>>();
+    if (sentIncomingIds.length > 0) {
+      const sentCards = await prisma.csCard.findMany({
+        where: { buyerMessageId: { in: sentIncomingIds }, status: "SENT" },
+        orderBy: { version: "desc" },
+        select: { id: true, buyerMessageId: true, cardJson: true },
+      });
+      for (const sc of sentCards) {
+        const list = sentCardsByMsg.get(sc.buyerMessageId) || [];
+        list.push({ id: sc.id, cardJson: sc.cardJson });
+        sentCardsByMsg.set(sc.buyerMessageId, list);
+      }
+    }
+    const sentTextForRow = (r: (typeof rows)[number]): string | null => {
+      if (r.editedResponse?.trim()) return r.editedResponse.trim();
+      const sentCard = sentCardsByMsg.get(r.id)?.[0];
+      if (sentCard) {
+        try {
+          const parsed = JSON.parse(sentCard.cardJson) as { draftEn?: string };
+          if (parsed.draftEn?.trim()) return parsed.draftEn.trim();
+        } catch {
+          // ignore malformed cardJson
+        }
+      }
+      return r.suggestedResponse?.trim() || null;
+    };
     for (const r of rows) {
-      if (r.direction !== "incoming" || !r.responseSentAt || r.responseSentAt > (m.receivedAt || m.createdAt)) continue;
-      const sent = r.editedResponse || r.suggestedResponse;
-      if (sent && !thread.some(t => t.who === "us" && t.text === sent)) thread.push({ at: r.responseSentAt.toISOString(), who: "us", text: sent });
+      if (r.direction !== "incoming" || !r.responseSentAt || r.responseSentAt.getTime() > currentTs) continue;
+      const sent = sentTextForRow(r);
+      if (sent && !thread.some(t => t.who === "us" && t.text.trim() === sent)) thread.push({ at: r.responseSentAt.toISOString(), who: "us", text: sent });
     }
     m2tried.push({ source: "подтверждённые отправки хаба / outgoing", ok: true, note: `${thread.filter(t => t.who === "us").length}` });
     // Amazon's cancellation notice is part of the order's history (owner,
@@ -221,18 +257,28 @@ export async function collectCaseData(
     }
     thread.sort((a, b) => a.at.localeCompare(b.at));
     const rate = acceptedPercent(text);
-    const last = thread.filter(t => !t.notice).at(-1);
     const received = m.receivedAt ?? m.createdAt;
-    if (orderId && m.channel === "Amazon" && rate !== null && last?.who === "us" && Date.parse(last.at) < received.getTime() &&
-        !(cancelRequest && Date.parse(cancelRequest.requestedAt) >= Date.parse(last.at))) {
-      const sent = rows.filter(r => r.channel === m.channel && r.direction === "incoming" && r.responseSentAt &&
-        r.responseSentAt < received && (r.editedResponse || r.suggestedResponse)?.trim() === last.text.trim() &&
-        !(r.customerName && m.customerName && r.customerName.trim().toLowerCase() !== m.customerName.trim().toLowerCase()));
-      if (sent.length === 1) {
-        const cards = await prisma.csCard.findMany({ where: { buyerMessageId: sent[0].id, status: "SENT" }, select: { id: true, cardJson: true } });
-        if (cards.length === 1) {
-          acceptedRefund = matchSentOffer(cards[0].id, JSON.parse(cards[0].cardJson), last.text, rate);
-          offerSentAt = sent[0].responseSentAt!.toISOString();
+    if (orderId && m.channel === "Amazon" && rate !== null) {
+      // Walk backwards across all prior outgoing turns on this order (not only the single last turn),
+      // so an intermediate info reply (e.g., shipping-cost explanation) does not hide an earlier open offer.
+      const priorOurTurns = thread
+        .filter((t) => !t.notice && t.who === "us" && Date.parse(t.at) < received.getTime())
+        .reverse();
+      for (const turn of priorOurTurns) {
+        if (cancelRequest && Date.parse(cancelRequest.requestedAt) >= Date.parse(turn.at)) break;
+        const matchedRows = rows.filter((r) => r.channel === m.channel && r.direction === "incoming" && r.responseSentAt &&
+          r.responseSentAt < received && sentTextForRow(r) === turn.text.trim() &&
+          !(r.customerName && m.customerName && r.customerName.trim().toLowerCase() !== m.customerName.trim().toLowerCase()));
+        if (matchedRows.length === 1) {
+          const cards = sentCardsByMsg.get(matchedRows[0].id) || [];
+          if (cards.length === 1) {
+            const match = matchSentOffer(cards[0].id, JSON.parse(cards[0].cardJson), turn.text, rate);
+            if (match) {
+              acceptedRefund = match;
+              offerSentAt = matchedRows[0].responseSentAt!.toISOString();
+              break;
+            }
+          }
         }
       }
     }
@@ -246,7 +292,7 @@ export async function collectCaseData(
       m2ok,
       thread.length
         ? `Earlier on this order: ${thread.length} message(s) — ${thread
-            .map((t) => `[${t.at.slice(0, 10)}] ${t.who.toUpperCase()}: ${t.text.replace(/\s+/g, " ").slice(0, 160)}`)
+            .map((t) => `[${t.at.slice(0, 10)}] ${t.who.toUpperCase()}: ${t.text.replace(/\s+/g, " ").slice(0, 400)}`)
             .join(" | ")}`
         : "No earlier messages in this conversation.",
       `по доступной истории: ${thread.filter(t => !t.notice).length} сообщ., ${thread.filter(t => t.notice).length} уведомлений Amazon; ${thread.some(t => t.who === "us") ? "ответ после нашего сообщения" : "новое обращение"}`,

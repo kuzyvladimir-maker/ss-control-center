@@ -58,7 +58,13 @@ function parseSnapshot(json: string | null): CaseDataSnapshot | null {
   }
 }
 
-function analysisInput(m: Msg, history: ThreadEntry[], caseFacts: string, extra?: string): AnalysisInput {
+function analysisInput(
+  m: Msg,
+  history: ThreadEntry[],
+  caseFacts: string,
+  extra?: string,
+  flags?: { hasAtozClaim?: boolean; hasNegativeFeedback?: boolean }
+): AnalysisInput {
   let events: AnalysisInput["trackingEvents"] = [];
   try {
     events = m.trackingEvents ? JSON.parse(m.trackingEvents) : [];
@@ -101,8 +107,8 @@ function analysisInput(m: Msg, history: ThreadEntry[], caseFacts: string, extra?
       text: h.text,
       action: null,
     })),
-    hasAtozClaim: false,
-    hasNegativeFeedback: false,
+    hasAtozClaim: Boolean(flags?.hasAtozClaim),
+    hasNegativeFeedback: Boolean(flags?.hasNegativeFeedback),
     caseFacts,
     extraInstruction: extra,
   } as AnalysisInput;
@@ -691,6 +697,20 @@ export async function processCase(
     return { stage: "CARD_PENDING", cardId, missing: missingKeys(snapshot) };
   }
 
+  const [orderClaims, orderNegFeedback] = m.amazonOrderId
+    ? await Promise.all([
+        prisma.atozzClaim.count({ where: { amazonOrderId: m.amazonOrderId } }).catch(() => 0),
+        prisma.sellerFeedback.findMany({
+          where: { amazonOrderId: m.amazonOrderId, rating: { lte: 3 } },
+          select: { rating: true, comments: true },
+          take: 2,
+        }).catch(() => []),
+      ])
+    : [0, []];
+  const feedbackNote = orderNegFeedback.length > 0
+    ? `ORDER FEEDBACK ON FILE: buyer left ${orderNegFeedback.map(f => `${f.rating}-star feedback${f.comments ? ` ("${f.comments.slice(0, 180)}")` : ""}`).join("; ")}. Never ask the buyer to change, update, or remove their feedback/review (Amazon policy violation).`
+    : null;
+
   const input = analysisInput(
       m,
       thread,
@@ -699,10 +719,12 @@ export async function processCase(
         snapshot.decision && !revisedTerms && !ownerOverrideOnMissing ? decisionPrompt(snapshot.decision) : null,
         ownerOverrideOnMissing ? `MISSING DATA (do NOT invent, assume, or guess these details; follow the owner's instruction using only verified facts and what the owner explicitly stated):\n${missingRu}` : null,
         snapshot.listingInquiry ? `Suggested wording from the current listing evidence (adapt to the conversation and applicable owner rules): ${JSON.stringify(inquiryDraft(snapshot.listingInquiry))}` : null,
+        feedbackNote,
         ownerInstruction ? `OWNER'S CORRECTIONS FOR THIS CASE (follow them, they are facts from the owner): ${ownerInstruction}` : null,
       ]
         .filter(Boolean)
-        .join("\n") || undefined
+        .join("\n") || undefined,
+      { hasAtozClaim: orderClaims > 0, hasNegativeFeedback: orderNegFeedback.length > 0 }
     );
   input.cancelRequest = snapshot.cancelRequest ?? null;
   if (snapshot.listingInquiry) input.product = snapshot.listingInquiry.title;
