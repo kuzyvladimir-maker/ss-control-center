@@ -434,6 +434,11 @@ export default function DecisionCard({
   // the amounts of the variant it started from.
   const refundOffer = edited ? null : chosen?.refund ? chosen : !chosen && p?.mainRefund ? (p.mainOffer ?? { key: "main" }) : null;
   const refundAsked = Boolean(refundOffer) || offersMoney(text) || Boolean(error && /refund/i.test(error));
+  const confirmsAlreadyIssuedRefund =
+    !refundOffer &&
+    (/\b(?:we(?:'ve|’ve| have)|already)\s+(?:issued|processed|sent|completed)\b/i.test(text) ||
+      (!edited && !chosen && s?.decision.pattern === "ACCEPTED_PARTIAL_REFUND")) &&
+    !/\b(?:we will|we'll|we’ll|we can offer|would you be willing|we can refund|will issue)\b/i.test(text);
   const blocked = busy || !text.trim() || (!edited && Boolean(p?.missingRu)) || (refundAsked && !refundOk);
   const editReply = (value: string) => {
     setText(value);
@@ -858,8 +863,10 @@ export default function DecisionCard({
                   {refundAsked && (
                     <label className={cn("flex items-start gap-2.5 rounded-lg px-3 py-2 text-[13.5px] leading-snug", refundOk ? "bg-green-soft text-green-ink" : "bg-warn-tint text-warn-strong")}>
                       <input type="checkbox" checked={refundOk} onChange={(e) => setRefundOk(e.target.checked)} className="mt-[3px] size-[15px] shrink-0 accent-[var(--green)]" />
-                      {!edited && !chosen && s?.decision.pattern === "ACCEPTED_PARTIAL_REFUND" ? (
-                        <span className="font-semibold">I confirm the refund details in this reply.</span>
+                      {confirmsAlreadyIssuedRefund ? (
+                        <span>
+                          <span className="font-semibold">I confirm this refund has already been issued in Seller Central.</span> This reply only confirms the completed refund to the buyer — no new refund is offered or triggered here.
+                        </span>
                       ) : <span>
                         <span className="font-semibold">{refundLine(refundOffer)}.</span> The reply offers money — it is approved only with this tick. You issue the refund yourself in Seller Central after the buyer answers.
                       </span>}
