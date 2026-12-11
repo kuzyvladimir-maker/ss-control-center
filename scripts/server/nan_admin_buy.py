@@ -29,7 +29,29 @@ STORE = "1bndby-p8"
 PROFILE = "/root/.openclaw/browser-profiles/nan-macbook"
 SESSION_PATH = f"{WS}/.secrets/nan_shopify_session.json"
 APP_ENV_PATH = f"{WS}/.secrets/shopify_nanhealth_app.env"
-PROXY_URL = "socks5://127.0.0.1:1082"
+# Egress for admin.shopify.com: only the work iMac (owner decision 2026-12-11:
+# "not through the MacBook, through the iMac at work"). One stable IP keeps
+# the Shopify session valid; the MacBook was often offline and every refresh
+# then failed with ERR_PROXY_CONNECTION_FAILED.
+PROXY_PORTS = (1083,)  # workimac-socks-shopify: work iMac 2012, same egress IP as the staff who log in to NAN Shopify (owner, 2026-12-11)
+
+
+def _live_proxy() -> str:
+    import socket
+    for port in PROXY_PORTS:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as sk:
+                sk.settimeout(5)
+                # SOCKS5 greeting: require a real SOCKS answer, not just TCP.
+                sk.sendall(b"\x05\x01\x00")
+                if sk.recv(2) == b"\x05\x00":
+                    return f"socks5://127.0.0.1:{port}"
+        except OSError:
+            continue
+    return f"socks5://127.0.0.1:{PROXY_PORTS[0]}"
+
+
+PROXY_URL = _live_proxy()
 API_VERSION = "2026-10"
 DEFAULT_DOC_CREATE_URL = (
     "https://admin.shopify.com/api/operations/"

@@ -338,3 +338,40 @@ being refreshed», тарифов нет (#1487 DDP в Канаду, #1488). П�
 
 **Пока сессии нет:** `Buy in Shopify` на карточке открывает заказ в админке
 Shopify в браузере владельца, там тарифы видны как обычно.
+
+#### Решение владельца и восстановление (2026-12-11, вечер)
+
+Слова владельца: «Надо делать не через MacBook, а через iMac, который у меня
+на работе стоит. Старенький iMac 2012… он стационарный, он включён… можно
+поставить, чтобы он не уходил в спящий режим»; «На том iMac залогинен как раз
+Shopify… если наш командный центр не работает, мы именно на том iMac и
+покупаем лейблы».
+
+Что из этого сделано:
+- **Выход в Shopify — только рабочий iMac.** Это `Vladimirs-iMac` (iMac13,2,
+  macOS 12.7.4, tailnet `vladimirs-imac`, тот же внешний адрес, что у
+  сотрудников). На сервере `workimac-socks-shopify.service` (SOCKS
+  `127.0.0.1:1083`, `ssh -D` под `amazon@`), `nan_admin_buy.py`:
+  `PROXY_PORTS = (1083,)`. MacBook из цепочки убран.
+- **iMac не засыпает.** `pmset` уже стоял `sleep 0` (экран гаснет через
+  15 мин, по журналу 23 дня без сна). Дополнительно LaunchAgent
+  `~/Library/LaunchAgents/com.salutem.keepawake.plist` (`caffeinate -i -s`,
+  без sudo) — `PreventSystemSleep = 1`.
+- **Сессия берётся из Chrome на рабочем iMac** (профиль `Profile 16`, в нём
+  открыта админка NAN). `scripts/server/nan_session_from_workimac.py`:
+  копия cookies во временную папку → отдельный невидимый Chrome через `open`
+  (в сеансе рабочего стола Chrome сам расшифровывает свои cookies, связку
+  ключей мы не читаем) → DevTools-туннель → cookies в профиль
+  `nan-macbook` → `--refresh-session` = `REFRESH_OK` → копия удаляется.
+  Запуск по `ssh` без `open` не работает: вне сеанса рабочего стола cookies
+  не расшифровываются.
+- **Автовосстановление.** Cron `NAN_SESSION_GUARD` каждые 10 минут:
+  `xvfb-run … nan_session_from_workimac.py --if-flag`. Действует только когда
+  сервис поднял `data/nan_rates_session_expired.flag`; после успеха снимает
+  флаг и пишет в топик 135. Если не вышло — одно предупреждение
+  (`nan_session_restore_failed.flag`). Старый флаг от 03.12 снят: пока он
+  лежал, новые тревоги о вылете сессии не отправлялись.
+
+**Проверка на проде:** #1487 (Winnipeg) — DHL eCommerce $20.92 / 7 дн.,
+DHL Express $38.75 / 1 дн.; #1488 (Ashkelon) — DHL Express $56.12 / 2 дн.;
+`POST /api/shipping/nan-rates/refresh` для #1488 — `live: true` за 1,7 с.
