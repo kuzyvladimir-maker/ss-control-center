@@ -300,3 +300,41 @@ Google Drive в папку дня `shipDate`, этикетка уходит на
 **Код (UI):** `src/app/shipping/page.tsx` — `nanApiBuyable`,
 `requestNanRefresh`, `changeOrderShipDate`, `NanShopifyRateDialog`, NAN-ветка
 `buyOne`.
+
+### Тарифы перестали приходить: самоблокировка, прокси MacBook, вылет сессии (2026-12-11)
+
+**Симптом.** Карточки NAN висят в `Shopify: updating…` / «Shopify rates are
+being refreshed», тарифов нет (#1487 DDP в Канаду, #1488). Последний снапшот
+сборщика — 2026-12-01 19:02, последний ответ `/quote` — 2026-12-03 10:53 (502).
+
+**Причины, по порядку слоёв (OpenClawHelper):**
+1. **Самоблокировка.** Cron `NAN_RATES_PENDING` запускал сборщик под
+   `flock -n /tmp/nan_rates.lock`, а `nan_shipping_service` внутри берёт тот же
+   файл (`fcntl.flock LOCK_EX`) → процесс ждёт сам себя. Запуск от 05.12 15:40
+   висел шесть дней; за ним стояли 12 потоков `nan-shipping-bridge`, поэтому и
+   живые `/quote` с карточки не завершались. **Исправлено:** cron теперь берёт
+   отдельный `/tmp/nan_rates_cron.lock` и `timeout 600`. Перед снятием замка
+   `nan-shipping-bridge.service` перезапущен, чтобы старые запросы из очереди
+   (в т.ч. возможные покупки) не выполнились спустя дни.
+2. **Прокси только через MacBook.** `nan_admin_buy.py` ходил в
+   admin.shopify.com только через `127.0.0.1:1082` (`macbook-socks-shopify`),
+   а MacBook офлайн → `ERR_PROXY_CONNECTION_FAILED` при каждом обновлении
+   сессии. **Исправлено:** выбирается живой SOCKS (1082, иначе iMac 1081).
+3. **Сессия админки вылетела.** Профиль `browser-profiles/nan-macbook`
+   разлогинен (accounts.shopify.com). Автолечение (`--refresh-session`) только
+   обновляет cookies и не умеет входить заново. Вход по паролю + коду из почты
+   один раз прошёл до экрана «Review your security settings», но сессия не
+   закрепилась; после этого Shopify для аккаунта сразу запускает passkey и не
+   предлагает пароль. **Открыто:** передано Джеки.
+4. Попутно: в `nan_shopify_login.py` была ошибка `set(code_ids())` (float) —
+   исправлена; рабочий `GOG_KEYRING_PASSWORD` лежит в `.secrets/gog_cron.env`
+   (значение в `/root/.bashrc` устарело, почта с кодами не читалась).
+
+**Про API (проверено интроспекцией Admin GraphQL 2026-10, приложение NAN).**
+Запроса тарифов на этикетки в публичном API нет: есть только
+`shippingLabelPurchase` (покупка по заранее известным `carrierCode/serviceCode`)
+и чтение `shippingLabel`. Список тарифов Shopify отдаёт только внутренним
+`FetchShippingRates` админки, поэтому для тарифов нужен вход в админку.
+
+**Пока сессии нет:** `Buy in Shopify` на карточке открывает заказ в админке
+Shopify в браузере владельца, там тарифы видны как обычно.
