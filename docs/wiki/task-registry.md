@@ -2864,3 +2864,16 @@ POST не выполнялся.
   certification logs with zero mismatch. Exact queued suffix is `FaisalX-4738`,
   `FaisalX-4811`, `FaisalX-5614`, `RizwanX-3007`, `RizwanX-3008`,
   `RizwanX-3009`; ordinals 1–4 must not replay.
+
+## Shipping · NAN Health Shopify rates (Claude, topic 135)
+
+- [ ] ⛔ **Тарифы NAN Shopify на карточках Shipping Labels** (открыто 2026-12-11,
+  поручение владельца). Сломалось 2026-12-03 10:53: сессия админки Shopify в
+  служебном браузере сервиса истекла; тревога ушла в топик 135 один раз
+  (`data/nan_rates_session_expired.flag`) и осталась без реакции. Исправлено
+  2026-12-11: самоблокировка cron/сервиса, прокси с запасным iMac, ошибка в
+  `nan_shopify_login.py`. **Ждёт владельца:** вход защищён passkey, нужен его
+  выбор — (1) переносить сессию из Chrome на iMac или (2) служебный сотрудник
+  магазина NAN с кодом из почты. Готово = карточка #1487/#1488 показывает
+  свежие тарифы на проде. Проверка: в каждом ответе владельцу до закрытия.
+  Подробности: `shipping-nan-health-rate-snapshots.md` (раздел 2026-12-11).
