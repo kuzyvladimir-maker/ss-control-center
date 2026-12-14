@@ -1,6 +1,6 @@
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
 import { isCountableTikTokSale, readTikTokSalesSafe } from "@/lib/sales/tiktok";
-import { includesStillFrozen, includesTikTok, shopifyStores } from "@/lib/store-filter/shopify";
+import { includesStillFrozen, selectedTikTokStore, shopifyStores } from "@/lib/store-filter/shopify";
 import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 import { NextResponse } from "next/server";
 import { prismaReports as prisma } from "@/lib/prisma";
@@ -134,6 +134,8 @@ async function build(rawStoreIds: string | null) {
     const earliestDate = lastMonthStart;
     const partialLastMonth = includesStillFrozen(storeIds) && lastMonthStart < stillFrozenCompleteFrom(realNow);
 
+    const tiktokStore = selectedTikTokStore(storeIds);
+
     const [amazonOrders, walmartOrders, stillFrozenOrders, tiktokRes] = await Promise.all([
       amazonStoreIndexes.length > 0
         ? prisma.amazonOrder.findMany({
@@ -155,8 +157,8 @@ async function build(rawStoreIds: string | null) {
           })
         : Promise.resolve([]),
       includesStillFrozen(storeIds) ? readStillFrozenSales(earliestDate, realNow) : Promise.resolve([]),
-      includesTikTok(storeIds)
-        ? readTikTokSalesSafe(earliestDate, realNow)
+      tiktokStore !== null
+        ? readTikTokSalesSafe(earliestDate, realNow, { store: tiktokStore })
         : Promise.resolve({ orders: [], unavailable: false }),
     ]);
 
@@ -201,7 +203,7 @@ async function build(rawStoreIds: string | null) {
       breakdown: {
         amazon: amazonBreakdown,
         "still-frozen": includesStillFrozen(storeIds) ? buildPeriods(sfSeed, windows) : null,
-        tiktok: includesTikTok(storeIds) && !tiktokRes.unavailable ? buildPeriods(tiktokSeed, windows) : null,
+        tiktok: tiktokStore !== null && !tiktokRes.unavailable ? buildPeriods(tiktokSeed, windows) : null,
         walmart: walmartBreakdown,
       },
       meta: {

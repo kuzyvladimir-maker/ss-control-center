@@ -167,5 +167,21 @@ test("TikTok custom_integration channel (1013701) is normalized to canonical tik
   assert.equal(tt.channel.id, 1013701);
   assert.equal(tt.channel.type_code, "tiktok");
   assert.equal(tt.channel.name, "TikTok Shop");
+  assert.equal(tt.channel.tiktok_store, "salutem");
   assert.equal(tt.channel.veeqo_raw_type_code, "custom_integration");
+});
+
+test("Sirius TikTok custom_integration channel (1297659) is normalized to canonical tiktok / Sirius TikTok (Starfit-fl)", () => {
+  const sirius = normalizeVeeqoResponse("/orders/2382911766", {
+    id: 2382911766,
+    number: "577759656404357310",
+    channel_id: null,
+    channel: { id: 1297659, name: "Sirius TikTok", type_code: "custom_integration" },
+    line_items: [li(1, "STARFIT-001")],
+  });
+  assert.equal(sirius.channel.id, 1297659);
+  assert.equal(sirius.channel.type_code, "tiktok");
+  assert.equal(sirius.channel.name, "Sirius TikTok (Starfit-fl)");
+  assert.equal(sirius.channel.tiktok_store, "sirius");
+  assert.equal(sirius.channel.veeqo_raw_type_code, "custom_integration");
 });

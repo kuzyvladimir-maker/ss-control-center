@@ -1,5 +1,6 @@
 import { salesChannelKey } from "../sales/channel-identity";
 import { shopifyStores } from "../store-filter/shopify";
+import { resolveTikTokStoreFromVeeqoOrder, tiktokStoreConfig } from "../tiktok/stores";
 import { buildVeeqoItemTitle } from "../veeqo/item-title";
 import { resolveShipBy } from "../shipping/ship-by";
 
@@ -53,8 +54,10 @@ export function fulfilmentOverview(
     const kind = salesChannelKey(order.channel, order.channel_id);
     if (shipped.has(id) && kind !== "still-frozen" && kind !== "nan-health" && kind !== "tiktok") continue;
     const channel = order.channel?.name ?? order.channel_name ?? "";
-    const shop = shopifyStores.find(s => s.id === kind);
-    const store = shop ?? (order.channel?.type_code?.toLowerCase() === "shopify" ? null : channelToStore(channel));
+    const tiktokStore = kind === "tiktok" ? resolveTikTokStoreFromVeeqoOrder(order) : null;
+    const shopId = tiktokStore ? tiktokStoreConfig(tiktokStore).storeFilterId : kind;
+    const shop = shopifyStores.find(s => s.id === shopId);
+    const store = shop ?? (order.channel?.type_code?.toLowerCase() === "shopify" || kind === "tiktok" ? null : channelToStore(channel));
     const storeId = store?.id ?? "unknown";
     counts[storeId] = (counts[storeId] ?? 0) + 1;
     const item = order.line_items?.[0]?.sellable;

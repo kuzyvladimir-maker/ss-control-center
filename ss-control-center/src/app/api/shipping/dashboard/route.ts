@@ -2,6 +2,7 @@ import { fillOverviewTypes, productTag } from "@/lib/dashboard/fulfilment-types"
 import { fulfilmentOverview } from "@/lib/dashboard/fulfilment";
 import { shippingGiftDetails } from "@/lib/shipping/still-frozen-label";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
+import { resolveTikTokStoreFromVeeqoOrder, tiktokStoreConfig } from "@/lib/tiktok/stores";
 import { readStillFrozenOpenOrders } from "@/lib/still-frozen/order";
 import {
   applyStillFrozenLineClasses,
@@ -595,27 +596,35 @@ export async function GET(request?: NextRequest) {
 
       const channelName: string = o.channel?.name ?? o.channel_name ?? "";
       const channelKey = salesChannelKey(o.channel, o.channel_id);
-      const store = channelToStore(channelName);
-      // Avoid collapsing unrelated non-Amazon channels (Still Frozen vs NAN Health)
-      // into a single "unknown" store bucket.
-      // Still Frozen / NAN Health use the global store-filter ids
-      // (src/lib/store-filter/shopify.ts); other unmapped channels keep a prefix.
+      const tiktokStore = channelKey === "tiktok" ? resolveTikTokStoreFromVeeqoOrder(o) : null;
+      // Non-Prisma channels (Still Frozen, NAN Health, TikTok Shop stores) must
+      // never fall through to Prisma `channelToStore` first-word matching — e.g.
+      // "Sirius TikTok" would otherwise collide with Walmart "SIRIUS TRADING…".
+      const isNonPrismaChannel =
+        channelKey === "still-frozen" || channelKey === "nan-health" || channelKey === "tiktok";
+      const store = isNonPrismaChannel ? null : channelToStore(channelName);
+      // Avoid collapsing unrelated non-Amazon channels (Still Frozen vs NAN Health
+      // vs Salutem TikTok vs Sirius TikTok) into a single bucket.
       const storeId =
         store?.id ??
-        (channelKey === "still-frozen" || channelKey === "nan-health" || channelKey === "tiktok"
-          ? channelKey
-          : channelKey
-            ? `channel:${channelKey}`
-            : "unknown");
+        (tiktokStore
+          ? tiktokStoreConfig(tiktokStore).storeFilterId
+          : channelKey === "still-frozen" || channelKey === "nan-health" || channelKey === "tiktok"
+            ? channelKey
+            : channelKey
+              ? `channel:${channelKey}`
+              : "unknown");
       const storeName =
         store?.name ??
-        (channelKey === "still-frozen"
-          ? "Still Frozen"
-          : channelKey === "nan-health"
-            ? "NAN Health"
-            : channelKey === "tiktok"
-              ? "TikTok Shop"
-              : channelName || "Unknown");
+        (tiktokStore
+          ? tiktokStoreConfig(tiktokStore).shortName
+          : channelKey === "still-frozen"
+            ? "Still Frozen"
+            : channelKey === "nan-health"
+              ? "NAN Health"
+              : channelKey === "tiktok"
+                ? "TikTok Shop"
+                : channelName || "Unknown");
 
       const { shipBy, estimated } = resolveShipBy(
         o, channelKey, amazonShipBy.get(veeqoNum),
@@ -878,6 +887,7 @@ export async function GET(request?: NextRequest) {
         // "amazon", "still-frozen", "nan-health", "walmart", "ebay",
         // "tiktok", "shopify" (unknown Shopify), "direct" (Merged), etc.
         channelKind: channelKey || null,
+        tiktokStore,
         sourceSystem: "veeqo" as const,
         shopifyOrderId: null as string | null,
         shopifyFinancialStatus: null as string | null,

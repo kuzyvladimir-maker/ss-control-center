@@ -1,6 +1,6 @@
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
 import { isCountableTikTokSale, readTikTokSalesSafe } from "@/lib/sales/tiktok";
-import { includesStillFrozen, includesTikTok } from "@/lib/store-filter/shopify";
+import { includesStillFrozen, selectedTikTokStore } from "@/lib/store-filter/shopify";
 import { dashboardSnapshot } from "@/lib/dashboard/snapshot";
 /**
  * GET /api/dashboard/charts?storeIds=…
@@ -79,6 +79,8 @@ async function build(rawStoreIds: string | null) {
     const since = new Date(Date.parse(`${firstDay}T00:00:00Z`) - DAY_MS);
     const firstWeek = addDays(mondayOf(today), -7 * 11);
 
+    const tiktokStore = selectedTikTokStore(storeIds);
+
     const [amazon, walmart, frozen, adjustments, stillFrozen, tiktokRes] = await Promise.all([
       amazonIdx.length
         ? prisma.amazonOrder.findMany({
@@ -113,8 +115,8 @@ async function build(rawStoreIds: string | null) {
         select: { adjustmentDate: true, adjustmentAmount: true },
       }),
       includesStillFrozen(storeIds) ? readStillFrozenSales(since, now) : Promise.resolve([]),
-      includesTikTok(storeIds)
-        ? readTikTokSalesSafe(since, now)
+      tiktokStore !== null
+        ? readTikTokSalesSafe(since, now, { store: tiktokStore })
         : Promise.resolve({ orders: [], unavailable: false }),
     ]);
 

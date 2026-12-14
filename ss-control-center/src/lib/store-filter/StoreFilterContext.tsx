@@ -12,7 +12,7 @@ import {
 
 import { shopifyStores } from "./shopify";
 
-export type StoreChannel = "Amazon" | "Walmart" | "Shopify";
+export type StoreChannel = "Amazon" | "Walmart" | "Shopify" | "TikTok";
 
 export interface StoreEntry {
   id: string;
@@ -29,6 +29,7 @@ interface StoreFilterContextValue {
   selectedStores: StoreEntry[];
   hasAmazon: boolean;
   hasWalmart: boolean;
+  hasTikTok: boolean;
   isAllSelected: boolean;
   toggleStore: (id: string) => void;
   selectAll: () => void;
@@ -94,6 +95,7 @@ export function StoreFilterProvider({ children }: { children: ReactNode }) {
     );
     const hasAmazon = selectedStores.some((s) => s.channel === "Amazon");
     const hasWalmart = selectedStores.some((s) => s.channel === "Walmart");
+    const hasTikTok = selectedStores.some((s) => s.channel === "TikTok");
     const isAllSelected =
       allStores.length > 0 && selectedStoreIds.length === allStores.length;
     const toQueryString = () =>
@@ -106,6 +108,7 @@ export function StoreFilterProvider({ children }: { children: ReactNode }) {
       selectedStores,
       hasAmazon,
       hasWalmart,
+      hasTikTok,
       isAllSelected,
       toggleStore,
       selectAll,

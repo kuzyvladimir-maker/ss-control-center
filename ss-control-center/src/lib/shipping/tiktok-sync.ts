@@ -1,29 +1,50 @@
 /**
- * Zero-PII client for the server-side TikTok Shop tracking sync bridge
- * (`/nan-shipping/tiktok-sync-tracking`).
+ * Zero-PII client for the server-side TikTok Shop tracking sync & store health
+ * bridge (`/nan-shipping/tiktok-sync-tracking` and `/nan-shipping/tiktok-stores`).
+ *
+ * Supports both connected TikTok Shop stores:
+ *   - `salutem` — Salutem Vita (Veeqo channel 1013701)
+ *   - `sirius`  — Sirius TikTok / Starfit-fl (Veeqo channel 1297659, warehouse 323428)
  *
  * Uses the same JACKIE_API_TOKEN bearer auth and bridge host as
  * `src/lib/sales/tiktok.ts` and `src/lib/still-frozen/order.ts`.
  */
 
+import {
+  normalizeTikTokStore,
+  resolveTikTokStoreFromStrings,
+  resolveTikTokStoreFromVeeqoOrder,
+  TIKTOK_SIRIUS_VEEQO_CHANNEL_ID,
+  TIKTOK_STORES,
+  TIKTOK_VEEQO_CHANNEL_ID,
+  type TikTokStoreKey,
+  type VeeqoOrderLikeForTikTok,
+} from "../tiktok/stores";
+
 const ORDER_ID_RE = /^\d{6,30}$/;
 const DEFAULT_BRIDGE_BASE_URL = "https://mcp.salutem.solutions/nan-shipping";
-export const TIKTOK_VEEQO_CHANNEL_ID = 1013701;
 
-/** Detect whether a raw Veeqo order belongs to the TikTok Shop channel. */
-export function isTikTokVeeqoOrder(order: {
-  channel?: { id?: number | string | null; name?: string | null; type_code?: string | null } | null;
-} | null | undefined): boolean {
-  const ch = order?.channel;
-  if (!ch) return false;
-  if (Number(ch.id) === TIKTOK_VEEQO_CHANNEL_ID) return true;
-  const name = String(ch.name ?? "");
-  const typeCode = String(ch.type_code ?? "");
-  return /tiktok/i.test(name) || /tiktok/i.test(typeCode);
+export {
+  normalizeTikTokStore,
+  resolveTikTokStoreFromStrings,
+  resolveTikTokStoreFromVeeqoOrder,
+  TIKTOK_SIRIUS_VEEQO_CHANNEL_ID,
+  TIKTOK_STORES,
+  TIKTOK_VEEQO_CHANNEL_ID,
+  type TikTokStoreKey,
+};
+
+/** Detect whether a raw Veeqo order belongs to any connected TikTok Shop channel. */
+export function isTikTokVeeqoOrder(
+  order: VeeqoOrderLikeForTikTok | null | undefined,
+): boolean {
+  return resolveTikTokStoreFromVeeqoOrder(order) !== null;
 }
 
 export interface TikTokTrackingSyncStatus {
   orderId: string;
+  store?: TikTokStoreKey | null;
+  channelId?: number | null;
   outcome: string;
   state: string | null;
   veeqoOrderId: number | null;
@@ -37,6 +58,54 @@ export interface TikTokTrackingSyncStatus {
   externalFulfillmentStatus: string | null;
   liveOrderStatus?: string | null;
   liveHasTracking?: boolean | null;
+}
+
+export interface TikTokStoreTokenHealth {
+  present: boolean;
+  shopId: string | null;
+  accessExpiresInHours: number | null;
+  refreshExpiresInDays: number | null;
+  error?: string | null;
+}
+
+export interface TikTokStoreSyncCounts {
+  created: number;
+  pushed: number;
+  awaitingTracking: number;
+  holds: number;
+  rejected: number;
+  cancelled: number;
+}
+
+export interface TikTokStoreRecentOrder {
+  tiktokOrderId: string;
+  veeqoOrderId: number | null;
+  state: string | null;
+  at: number | null;
+  pushedTracking: boolean;
+  pushedCarrier: string | null;
+  watchdogAlertedAt: number | string | null;
+}
+
+export interface TikTokStoreHealth {
+  store: TikTokStoreKey;
+  label: string;
+  channelId: number;
+  token: TikTokStoreTokenHealth;
+  counts: TikTokStoreSyncCounts;
+  recentOrders: TikTokStoreRecentOrder[];
+}
+
+export interface TikTokStoresHealthResponse {
+  stores: TikTokStoreHealth[];
+}
+
+export type TikTokStoreHealthSeverity = "ok" | "warn" | "error";
+
+export interface TikTokStoreHealthAssessment {
+  severity: TikTokStoreHealthSeverity;
+  alerts: string[];
+  watchdogAlertCount: number;
 }
 
 export type TikTokSyncDisplayState =
@@ -124,8 +193,18 @@ function parseBridgeResponse(raw: unknown, expectedOrderId: string): TikTokTrack
   if (obj.orderId !== expectedOrderId || typeof obj.outcome !== "string" || !obj.outcome) {
     throw new TikTokSyncUpstreamError("Mismatched TikTok sync response");
   }
+  let parsedStore: TikTokStoreKey | null = null;
+  if (obj.store !== undefined && obj.store !== null) {
+    parsedStore = normalizeTikTokStore(obj.store);
+    if (!parsedStore) {
+      throw new TikTokSyncUpstreamError("Invalid TikTok sync store field");
+    }
+  }
+  const parsedChannelId = asNullableNumber(obj.channelId);
   return {
     orderId: expectedOrderId,
+    ...(parsedStore !== null ? { store: parsedStore } : {}),
+    ...(parsedChannelId !== null ? { channelId: parsedChannelId } : {}),
     outcome: obj.outcome,
     state: asNullableString(obj.state),
     veeqoOrderId: asNullableNumber(obj.veeqoOrderId),
@@ -142,7 +221,7 @@ function parseBridgeResponse(raw: unknown, expectedOrderId: string): TikTokTrack
   };
 }
 
-function bridgeEndpointUrl(): string {
+function bridgeEndpointUrl(path = "/tiktok-sync-tracking"): string {
   const rawBase = (process.env.NAN_BRIDGE_URL || DEFAULT_BRIDGE_BASE_URL).trim().replace(/\/+$/, "");
   let parsed: URL;
   try {
@@ -153,12 +232,13 @@ function bridgeEndpointUrl(): string {
   if (parsed.protocol !== "https:") {
     throw new TikTokSyncConfigError("TikTok sync bridge must use HTTPS");
   }
-  return `${rawBase}/tiktok-sync-tracking`;
+  return `${rawBase}${path}`;
 }
 
 /**
  * Query or trigger TikTok Shop tracking sync for one order via the server bridge.
  *
+ * - `store`: `"salutem"` (default on bridge) or `"sirius"`.
  * - `push: false, verifyLive: false, reconcileOnly: false` reads the local sync ledger only.
  * - `push: false, verifyLive: true` also reads live TikTok order status via GET (fail-closed).
  * - `reconcileOnly: true` checks pending tracking strictly via TikTok GET under lock and NEVER posts a package.
@@ -168,6 +248,7 @@ function bridgeEndpointUrl(): string {
 export async function syncTikTokTracking(
   orderNumber: string,
   options: {
+    store?: TikTokStoreKey;
     push?: boolean;
     ignoreGrace?: boolean;
     verifyLive?: boolean;
@@ -178,6 +259,14 @@ export async function syncTikTokTracking(
   const orderId = normalizeTikTokOrderId(orderNumber);
   if (!orderId) {
     throw new TikTokSyncInputError("Invalid TikTok Shop order ID");
+  }
+  let store: TikTokStoreKey | undefined;
+  if (options.store !== undefined) {
+    const normalized = normalizeTikTokStore(options.store);
+    if (!normalized) {
+      throw new TikTokSyncInputError("Invalid TikTok store (salutem|sirius)");
+    }
+    store = normalized;
   }
   const push = options.push ?? false;
   const ignoreGrace = options.ignoreGrace ?? false;
@@ -207,8 +296,16 @@ export async function syncTikTokTracking(
     throw new TikTokSyncConfigError("TikTok Shop sync access is not configured");
   }
 
-  const endpoint = bridgeEndpointUrl();
+  const endpoint = bridgeEndpointUrl("/tiktok-sync-tracking");
   const fetchFn = options.fetchImpl ?? fetch;
+  const requestBody: Record<string, unknown> = {
+    orderId,
+    push,
+    ignoreGrace,
+    verifyLive,
+    reconcileOnly,
+    ...(store ? { store } : {}),
+  };
   let response: Response;
   try {
     response = await fetchFn(endpoint, {
@@ -220,7 +317,7 @@ export async function syncTikTokTracking(
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ orderId, push, ignoreGrace, verifyLive, reconcileOnly }),
+      body: JSON.stringify(requestBody),
     });
   } catch {
     throw new TikTokSyncUpstreamError("TikTok tracking sync bridge unreachable");
@@ -238,6 +335,205 @@ export async function syncTikTokTracking(
   }
 
   return parseBridgeResponse(payload, orderId);
+}
+
+function asNonNegativeInt(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new TikTokSyncUpstreamError("Invalid TikTok store count field");
+  }
+  return Math.trunc(value);
+}
+
+function parseStoresHealthResponse(raw: unknown): TikTokStoresHealthResponse {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new TikTokSyncUpstreamError("Invalid TikTok stores response");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.stores)) {
+    throw new TikTokSyncUpstreamError("Missing stores array in TikTok stores response");
+  }
+  const stores: TikTokStoreHealth[] = obj.stores.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new TikTokSyncUpstreamError("Invalid TikTok store entry");
+    }
+    const row = entry as Record<string, unknown>;
+    const storeKey = normalizeTikTokStore(row.store);
+    if (!storeKey) {
+      throw new TikTokSyncUpstreamError("Unknown TikTok store key in stores response");
+    }
+    const label = typeof row.label === "string" && row.label.trim() ? row.label.trim() : storeKey;
+    const channelId = asNullableNumber(row.channelId);
+    if (channelId === null) {
+      throw new TikTokSyncUpstreamError("Missing channelId in TikTok store entry");
+    }
+    const tokRaw =
+      row.token && typeof row.token === "object" && !Array.isArray(row.token)
+        ? (row.token as Record<string, unknown>)
+        : null;
+    if (!tokRaw) {
+      throw new TikTokSyncUpstreamError("Missing token object in TikTok store entry");
+    }
+    const countsRaw =
+      row.counts && typeof row.counts === "object" && !Array.isArray(row.counts)
+        ? (row.counts as Record<string, unknown>)
+        : null;
+    if (!countsRaw) {
+      throw new TikTokSyncUpstreamError("Missing counts object in TikTok store entry");
+    }
+    const recentRaw = Array.isArray(row.recentOrders) ? row.recentOrders : [];
+    const recentOrders: TikTokStoreRecentOrder[] = recentRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+      .map((item) => ({
+        tiktokOrderId: String(item.tiktokOrderId ?? ""),
+        veeqoOrderId: typeof item.veeqoOrderId === "number" && Number.isFinite(item.veeqoOrderId)
+          ? item.veeqoOrderId
+          : null,
+        state: typeof item.state === "string" ? item.state : null,
+        at: typeof item.at === "number" && Number.isFinite(item.at) ? item.at : null,
+        pushedTracking: Boolean(item.pushedTracking),
+        pushedCarrier: typeof item.pushedCarrier === "string" ? item.pushedCarrier : null,
+        watchdogAlertedAt:
+          typeof item.watchdogAlertedAt === "string" || typeof item.watchdogAlertedAt === "number"
+            ? item.watchdogAlertedAt
+            : null,
+      }))
+      .filter((item) => Boolean(item.tiktokOrderId));
+
+    return {
+      store: storeKey,
+      label,
+      channelId,
+      token: {
+        present: Boolean(tokRaw.present),
+        shopId: typeof tokRaw.shopId === "string" ? tokRaw.shopId : null,
+        accessExpiresInHours:
+          typeof tokRaw.accessExpiresInHours === "number" && Number.isFinite(tokRaw.accessExpiresInHours)
+            ? tokRaw.accessExpiresInHours
+            : null,
+        refreshExpiresInDays:
+          typeof tokRaw.refreshExpiresInDays === "number" && Number.isFinite(tokRaw.refreshExpiresInDays)
+            ? tokRaw.refreshExpiresInDays
+            : null,
+        ...(typeof tokRaw.error === "string" ? { error: tokRaw.error } : {}),
+      },
+      counts: {
+        created: asNonNegativeInt(countsRaw.created),
+        pushed: asNonNegativeInt(countsRaw.pushed),
+        awaitingTracking: asNonNegativeInt(countsRaw.awaitingTracking),
+        holds: asNonNegativeInt(countsRaw.holds),
+        rejected: asNonNegativeInt(countsRaw.rejected),
+        cancelled: asNonNegativeInt(countsRaw.cancelled),
+      },
+      recentOrders,
+    };
+  });
+  return { stores };
+}
+
+/**
+ * Fetch zero-PII store token health and Veeqo sync counts for all connected
+ * TikTok Shop stores (`salutem` + `sirius`) from `/nan-shipping/tiktok-stores`.
+ */
+export async function readTikTokStoresHealth(
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<TikTokStoresHealthResponse> {
+  const token = process.env.JACKIE_API_TOKEN?.trim();
+  if (!token) {
+    throw new TikTokSyncConfigError("TikTok Shop sync access is not configured");
+  }
+  const endpoint = bridgeEndpointUrl("/tiktok-stores");
+  const fetchFn = options.fetchImpl ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchFn(endpoint, {
+      method: "POST",
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+  } catch {
+    throw new TikTokSyncUpstreamError("TikTok stores health bridge unreachable");
+  }
+
+  if (!response.ok) {
+    throw new TikTokSyncUpstreamError(`TikTok stores health unavailable (HTTP ${response.status})`);
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new TikTokSyncUpstreamError("TikTok stores health returned invalid JSON");
+  }
+
+  return parseStoresHealthResponse(payload);
+}
+
+/**
+ * Derive health severity and operator-facing alert strings for one TikTok store.
+ */
+export function classifyTikTokStoreHealth(
+  store: TikTokStoreHealth,
+): TikTokStoreHealthAssessment {
+  const alerts: string[] = [];
+  let severity: TikTokStoreHealthSeverity = "ok";
+
+  const escalate = (next: TikTokStoreHealthSeverity) => {
+    if (next === "error" || (next === "warn" && severity === "ok")) {
+      severity = next;
+    }
+  };
+
+  if (store.token.error) {
+    escalate("error");
+    alerts.push(`Token ${store.token.error}`);
+  } else if (!store.token.present) {
+    escalate("error");
+    alerts.push("Token missing");
+  } else {
+    if (store.token.accessExpiresInHours !== null) {
+      if (store.token.accessExpiresInHours <= 0) {
+        escalate("error");
+        alerts.push("Access token expired");
+      } else if (store.token.accessExpiresInHours < 24) {
+        escalate("warn");
+        alerts.push(`Access token expires in ${store.token.accessExpiresInHours.toFixed(1)}h`);
+      }
+    }
+    if (store.token.refreshExpiresInDays !== null) {
+      if (store.token.refreshExpiresInDays <= 0) {
+        escalate("error");
+        alerts.push("Refresh token expired");
+      } else if (store.token.refreshExpiresInDays < 7) {
+        escalate("warn");
+        alerts.push(`Refresh token expires in ${store.token.refreshExpiresInDays.toFixed(1)}d`);
+      }
+    }
+  }
+
+  if (store.counts.rejected > 0) {
+    escalate("error");
+    alerts.push(`${store.counts.rejected} rejected`);
+  }
+  if (store.counts.holds > 0) {
+    escalate("warn");
+    alerts.push(`${store.counts.holds} ${store.counts.holds === 1 ? "hold" : "holds"}`);
+  }
+
+  const watchdogAlertCount = store.recentOrders.filter(
+    (o) => o.watchdogAlertedAt !== null && o.watchdogAlertedAt !== undefined,
+  ).length;
+  if (watchdogAlertCount > 0) {
+    escalate("warn");
+    alerts.push(`${watchdogAlertCount} watchdog ${watchdogAlertCount === 1 ? "alert" : "alerts"}`);
+  }
+
+  return { severity, alerts, watchdogAlertCount };
 }
 
 /**

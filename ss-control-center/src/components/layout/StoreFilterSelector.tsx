@@ -117,7 +117,7 @@ export function StoreFilterSelector() {
 
         <ScrollArea className="max-h-[320px]">
           <div className="py-1.5">
-            {(["Amazon", "Walmart", "Shopify"] as const).map(channel => {
+            {(["Amazon", "Walmart", "Shopify", "TikTok"] as const).map(channel => {
               const stores = allStores.filter(store => store.channel === channel);
               return stores.length > 0 && (
                 <div key={channel}>

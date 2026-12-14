@@ -1,3 +1,9 @@
+import {
+  TIKTOK_SIRIUS_VEEQO_CHANNEL_ID,
+  TIKTOK_VEEQO_CHANNEL_ID,
+  tiktokStoreByChannelId,
+} from "../tiktok/stores";
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 /**
@@ -95,10 +101,13 @@ export function isMalformedVeeqoOrder(
 // See docs/wiki/still-frozen-veeqo-import-gap.md.
 export const STILL_FROZEN_SHOPIFY_CHANNEL_ID = 1212612;
 export const STILL_FROZEN_DIRECT_CHANNEL_ID = 1281567;
-// TikTok Shop (Salutem Vita) lives in Veeqo as a custom_integration channel
-// ("TikTok channel"). Present it as canonical `tiktok` / "TikTok Shop" so
-// Procurement, Shipping Labels, Dashboard, and Search treat it consistently.
-export const TIKTOK_VEEQO_CHANNEL_ID = 1013701;
+// TikTok Shop stores live in Veeqo as custom_integration channels:
+//   - 1013701: Salutem Vita ("TikTok Shop")
+//   - 1297659: Sirius TikTok (Starfit-fl)
+// Present both as canonical `type_code: "tiktok"` so Procurement, Shipping
+// Labels, Dashboard, and Search treat them consistently while preserving each
+// store's channel ID and `tiktok_store` key.
+export { TIKTOK_VEEQO_CHANNEL_ID, TIKTOK_SIRIUS_VEEQO_CHANNEL_ID };
 
 function aliasStillFrozenDirectChannel(o: Record<string, any>): void {
   const channel = isObj(o.channel) ? (o.channel as Record<string, any>) : null;
@@ -117,16 +126,17 @@ function aliasStillFrozenDirectChannel(o: Record<string, any>): void {
 
 function aliasTikTokCustomChannel(o: Record<string, any>): void {
   const channel = isObj(o.channel) ? (o.channel as Record<string, any>) : null;
-  const id = String(channel?.id ?? o.channel_id ?? "");
-  if (id !== String(TIKTOK_VEEQO_CHANNEL_ID)) return;
+  const storeCfg = tiktokStoreByChannelId(channel?.id ?? o.channel_id);
+  if (!storeCfg) return;
   o.channel = {
     ...(channel ?? {}),
-    id: TIKTOK_VEEQO_CHANNEL_ID,
-    name: "TikTok Shop",
+    id: storeCfg.veeqoChannelId,
+    name: storeCfg.shortName,
     type_code: "tiktok",
+    tiktok_store: storeCfg.key,
     veeqo_raw_type_code: channel?.type_code ?? "custom_integration",
   };
-  if (o.channel_id != null) o.channel_id = TIKTOK_VEEQO_CHANNEL_ID;
+  if (o.channel_id != null) o.channel_id = storeCfg.veeqoChannelId;
 }
 
 // The Still Frozen delivery line `SF-DLV-<state>-<code>` ("Insulated cooler &

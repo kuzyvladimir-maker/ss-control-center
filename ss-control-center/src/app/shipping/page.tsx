@@ -33,6 +33,11 @@ import { BoxPresetPicker } from "./components/BoxPresetPicker";
 import { MergeGroupCard } from "./components/MergeGroupCard";
 import { TikTokSyncControl } from "./components/TikTokSyncControl";
 import { StillFrozenSyncControl } from "./components/StillFrozenSyncControl";
+import { TikTokStoresHealthWidget } from "@/components/tiktok/TikTokStoresHealthWidget";
+import {
+  resolveTikTokStoreFromStrings,
+  type TikTokStoreKey,
+} from "@/lib/tiktok/stores";
 import { WeightInput, toLbs, type WeightUnit } from "./components/WeightInput";
 import {
   Btn,
@@ -169,6 +174,8 @@ interface DashboardOrder {
   // "tiktok", "shopify", "direct" (merged), etc. Drives the dynamic
   // channel-filter chips at the top of the page.
   channelKind?: string | null;
+  // Connected TikTok Shop store key ("salutem" | "sirius") when channelKind === "tiktok".
+  tiktokStore?: TikTokStoreKey | null;
   // "shopify_only" = the order exists in Shopify but not yet in Veeqo
   // (needAttentionReason "missing_in_veeqo"); orderId is then NOT a Veeqo id.
   sourceSystem?: "veeqo" | "shopify_only";
@@ -483,6 +490,7 @@ interface BuyReportSuccess {
    *  Absent means Veeqo. */
   sourceChannel?: "shopify" | "walmart" | "veeqo";
   isTikTok?: boolean;
+  tiktokStore?: TikTokStoreKey;
   isStillFrozen?: boolean;
 }
 interface BuyReportError {
@@ -4750,6 +4758,11 @@ export default function ShippingLabelsPage() {
         </div>
       )}
 
+      {/* TikTok Shop store health & sync status (Salutem Vita + Sirius TikTok) */}
+      {(channelFilter === null || channelFilter === "tiktok") && (
+        <TikTokStoresHealthWidget compact />
+      )}
+
       {/* Bucket filter — viewScope selection moved into the AWAITING tile
           above (No label / Label bought segments), so this row is purely
           time-bucket. Counts roll up the FULL channelOrders set so they
@@ -5922,6 +5935,18 @@ function ArchiveRow({
                   (t) => !(t.discard?.state === "done" || t.service === "label discarded"),
                 ) && (
                   <StillFrozenSyncControl orderNumber={hit.orderNumber} compact lazy />
+                )}
+              {hit.channelKind === "tiktok" &&
+                hit.statusTone === "ok" &&
+                hit.tracking.some(
+                  (t) => !(t.discard?.state === "done" || t.service === "label discarded"),
+                ) && (
+                  <TikTokSyncControl
+                    orderNumber={hit.orderNumber}
+                    store={resolveTikTokStoreFromStrings({ channelName: hit.channel })}
+                    compact
+                    lazy
+                  />
                 )}
             </div>
           )}
@@ -7741,7 +7766,16 @@ function OrderRow({
             </a>
           )}
           {order.channelKind === "tiktok" && (
-            <TikTokSyncControl orderNumber={order.orderNumber} />
+            <TikTokSyncControl
+              orderNumber={order.orderNumber}
+              store={
+                order.tiktokStore ??
+                resolveTikTokStoreFromStrings({
+                  storeId: order.storeId,
+                  storeName: order.storeName,
+                })
+              }
+            />
           )}
           {order.channelKind === "still-frozen" && (
             <StillFrozenSyncControl orderNumber={order.orderNumber} />
@@ -9376,7 +9410,18 @@ function BuyReportDialog({
                         )}
                         {(b.isTikTok || order?.channelKind === "tiktok") && (
                           <div className="mt-1.5">
-                            <TikTokSyncControl orderNumber={b.orderNumber} compact />
+                            <TikTokSyncControl
+                              orderNumber={b.orderNumber}
+                              store={
+                                b.tiktokStore ??
+                                order?.tiktokStore ??
+                                resolveTikTokStoreFromStrings({
+                                  storeId: order?.storeId,
+                                  storeName: order?.storeName,
+                                })
+                              }
+                              compact
+                            />
                           </div>
                         )}
                         {(b.isStillFrozen || order?.channelKind === "still-frozen") && (

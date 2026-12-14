@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireModuleAccess } from "@/lib/auth-server";
 import {
+  normalizeTikTokStore,
   syncTikTokTracking,
   TikTokSyncConfigError,
   TikTokSyncInputError,
   TikTokSyncUpstreamError,
+  type TikTokStoreKey,
 } from "@/lib/shipping/tiktok-sync";
 
 function errorResponse(err: unknown) {
@@ -18,15 +20,50 @@ function errorResponse(err: unknown) {
   return NextResponse.json({ error: "TikTok tracking sync failed" }, { status: 500 });
 }
 
+function parseOptionalStore(raw: unknown): { ok: true; store?: TikTokStoreKey } | { ok: false } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, store: undefined };
+  }
+  const normalized = normalizeTikTokStore(raw);
+  if (!normalized) return { ok: false };
+  return { ok: true, store: normalized };
+}
+
+function parseOptionalQueryBool(raw: string | null): { ok: true; value: boolean } | { ok: false } {
+  if (raw === null || raw === "") return { ok: true, value: false };
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === "1" || cleaned === "true") return { ok: true, value: true };
+  if (cleaned === "0" || cleaned === "false") return { ok: true, value: false };
+  return { ok: false };
+}
+
 export async function GET(request: NextRequest) {
   const auth = await requireModuleAccess(request, "shipping");
   if (auth instanceof NextResponse) return auth;
 
   const orderNumber = request.nextUrl.searchParams.get("orderNumber") ?? "";
+  const storeParsed = parseOptionalStore(request.nextUrl.searchParams.get("store"));
+  if (!storeParsed.ok) {
+    return NextResponse.json(
+      { error: "Invalid TikTok store (salutem|sirius)" },
+      { status: 400 },
+    );
+  }
+  const verifyLiveParsed = parseOptionalQueryBool(
+    request.nextUrl.searchParams.get("verifyLive"),
+  );
+  if (!verifyLiveParsed.ok) {
+    return NextResponse.json(
+      { error: "Invalid verifyLive flag (expected 1|0|true|false)" },
+      { status: 400 },
+    );
+  }
   try {
     const status = await syncTikTokTracking(orderNumber, {
+      ...(storeParsed.store ? { store: storeParsed.store } : {}),
       push: false,
       ignoreGrace: false,
+      verifyLive: verifyLiveParsed.value,
     });
     return NextResponse.json(status);
   } catch (err) {
@@ -50,10 +87,18 @@ export async function POST(request: NextRequest) {
 
   const record = body as Record<string, unknown>;
   const orderNumber = typeof record.orderNumber === "string" ? record.orderNumber : "";
+  const storeParsed = parseOptionalStore(record.store);
+  if (!storeParsed.ok) {
+    return NextResponse.json(
+      { error: "Invalid TikTok store (salutem|sirius)" },
+      { status: 400 },
+    );
+  }
   const reconcileOnly = record.reconcileOnly === undefined ? false : record.reconcileOnly;
+  const verifyLive = record.verifyLive === undefined ? false : record.verifyLive;
   const push =
     record.push === undefined
-      ? reconcileOnly === true
+      ? reconcileOnly === true || verifyLive === true
         ? false
         : true
       : record.push;
@@ -62,18 +107,21 @@ export async function POST(request: NextRequest) {
   if (
     typeof push !== "boolean" ||
     typeof ignoreGrace !== "boolean" ||
+    typeof verifyLive !== "boolean" ||
     typeof reconcileOnly !== "boolean"
   ) {
     return NextResponse.json(
-      { error: "push, ignoreGrace, and reconcileOnly must be booleans" },
+      { error: "push, ignoreGrace, verifyLive, and reconcileOnly must be booleans" },
       { status: 400 },
     );
   }
 
   try {
     const status = await syncTikTokTracking(orderNumber, {
+      ...(storeParsed.store ? { store: storeParsed.store } : {}),
       push,
       ignoreGrace,
+      verifyLive,
       reconcileOnly,
     });
     return NextResponse.json(status);

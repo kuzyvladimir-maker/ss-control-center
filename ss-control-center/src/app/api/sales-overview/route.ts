@@ -38,6 +38,7 @@
  */
 import { readStillFrozenSales, stillFrozenCompleteFrom } from "@/lib/sales/still-frozen";
 import { readTikTokSalesSafe } from "@/lib/sales/tiktok";
+import { tiktokStoreLabel } from "@/lib/tiktok/stores";
 import { salesChannelKey } from "@/lib/sales/channel-identity";
 import { readOverviewScope } from "@/lib/sales/overview-scope";
 import { NextRequest, NextResponse } from "next/server";
@@ -658,7 +659,9 @@ export async function GET(request: NextRequest) {
       scope.wantWalmart ? loadWalmartOrders(priorFrom, priorTo) : [],
       scope.wantVeeqo ? loadOtherChannelOrders(priorFrom, to, scope.allowsVeeqo) : [],
       scope.wantFrozen ? readStillFrozenSales(priorFrom, to) : [],
-      scope.wantTikTok ? readTikTokSalesSafe(priorFrom, to) : Promise.resolve({ orders: [], unavailable: false }),
+      scope.wantTikTok
+        ? readTikTokSalesSafe(priorFrom, to, { store: scope.tiktokStore ?? "all" })
+        : Promise.resolve({ orders: [], unavailable: false }),
       scope.wantAmazon ? buildTopSkus(from, to, scope.amazonIndexes, 10) : [],
     ]);
     const frozen: NormalizedOrder[] = shopify.map(o => ({
@@ -670,7 +673,7 @@ export async function GET(request: NextRequest) {
     const tiktokOrders: NormalizedOrder[] = tiktokRes.orders.map(o => ({
       source: "tiktok", id: o.id, number: o.number, date: o.date, total: o.total,
       status: normalizeStatus(o.status), rawStatus: o.status, paid: o.paid, itemsCount: o.units,
-      channel: "tiktok", storeName: "TikTok Shop", storeIndex: 0, currency: "USD",
+      channel: "tiktok", storeName: tiktokStoreLabel(o.store), storeIndex: 0, currency: "USD",
       customerPaidShipping: null, customer: null, city: null, state: null, zip: null, items: [],
     }));
     const otherOrders = [...veeqo, ...frozen, ...tiktokOrders];

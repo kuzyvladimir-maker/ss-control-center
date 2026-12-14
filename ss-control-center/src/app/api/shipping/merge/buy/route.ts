@@ -39,6 +39,8 @@ import { loadShippingOrder, stillFrozenLabelBlock } from "@/lib/shipping/still-f
 import {
   isTikTokVeeqoOrder,
   normalizeTikTokOrderId,
+  resolveTikTokStoreFromStrings,
+  resolveTikTokStoreFromVeeqoOrder,
   syncTikTokTracking,
   tiktokBuyBlockReason,
 } from "@/lib/shipping/tiktok-sync";
@@ -176,7 +178,15 @@ export async function POST(request: NextRequest) {
           return "A TikTok Shop member is missing a valid TikTok order ID — label NOT bought.";
         }
         try {
+          const ttStore =
+            resolveTikTokStoreFromVeeqoOrder(order) ??
+            resolveTikTokStoreFromStrings({
+              storeName: group.storeName,
+              channelName: order.channel?.name,
+              channelId: order.channel?.id ?? order.channel_id,
+            });
           const ttStatus = await syncTikTokTracking(orderNum, {
+            store: ttStore,
             push: false,
             ignoreGrace: false,
             verifyLive: true,

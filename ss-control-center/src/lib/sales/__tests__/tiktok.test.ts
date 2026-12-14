@@ -60,28 +60,41 @@ describe("TikTok Shop sales resilience and payment eligibility", () => {
     }
   });
 
-  it("parses valid paid and unpaid rows from the bridge", async () => {
+  it("parses valid paid and unpaid rows across Salutem and Sirius stores and sends store filter", async () => {
     const prevToken = process.env.JACKIE_API_TOKEN;
     const prevFetch = globalThis.fetch;
     process.env.JACKIE_API_TOKEN = "test-token";
+    const sentBodies: Array<Record<string, unknown>> = [];
     try {
-      globalThis.fetch = (async () =>
-        new Response(
+      globalThis.fetch = (async (_input, init) => {
+        sentBodies.push(JSON.parse(String(init?.body)));
+        return new Response(
           JSON.stringify({
             orders: [
-              { id: "577738370566557784", number: "577738370566557784", date: "2026-12-05T16:52:07Z", total: 41.44, status: "Unshipped", paid: true, units: 1 },
-              { id: "577738370566557785", number: "577738370566557785", date: "2026-12-05T17:00:00Z", total: 50, status: "Pending", paid: false, units: 1 },
+              { id: "577738370566557784", number: "577738370566557784", date: "2026-12-05T16:52:07Z", total: 41.44, status: "Unshipped", paid: true, units: 1, store: "salutem" },
+              { id: "577759656404357310", number: "577759656404357310", date: "2026-12-05T17:10:00Z", total: 14.47, status: "Unshipped", paid: true, units: 1, store: "sirius" },
+              { id: "577738370566557785", number: "577738370566557785", date: "2026-12-05T17:00:00Z", total: 50, status: "Pending", paid: false, units: 1, store: "salutem" },
             ],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
-        )) as typeof fetch;
+        );
+      }) as typeof fetch;
       const res = await readTikTokSalesSafe(
         new Date("2026-12-01T00:00:00Z"),
         new Date("2026-12-06T23:59:59Z"),
       );
+      assert.equal(sentBodies[0].store, "all");
       assert.equal(res.unavailable, false);
-      assert.equal(res.orders.length, 2);
-      assert.equal(res.orders.filter(isCountableTikTokSale).length, 1);
+      assert.equal(res.orders.length, 3);
+      assert.equal(res.orders.filter(isCountableTikTokSale).length, 2);
+      assert.deepEqual(res.orders.map((o) => o.store), ["salutem", "sirius", "salutem"]);
+
+      await readTikTokSalesSafe(
+        new Date("2026-12-01T00:00:00Z"),
+        new Date("2026-12-06T23:59:59Z"),
+        { store: "sirius" },
+      );
+      assert.equal(sentBodies[1].store, "sirius");
     } finally {
       globalThis.fetch = prevFetch;
       if (prevToken !== undefined) process.env.JACKIE_API_TOKEN = prevToken;

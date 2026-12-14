@@ -139,3 +139,51 @@ test("TikTok Shop bridge outage preserves healthy channels and marks TikTok unav
   assert.deepEqual(tiktokOnlyBody.effectiveSources, ["tiktok"]);
   assert.deepEqual(tiktokOnlyBody.unavailableChannels, ["tiktok"]);
 });
+
+test("TikTok store scoping splits Salutem Vita and Sirius TikTok (Starfit-fl) and aggregates both for all", async t => {
+  const token = process.env.JACKIE_API_TOKEN;
+  process.env.JACKIE_API_TOKEN = "test";
+  t.after(() => { if (token === undefined) delete process.env.JACKIE_API_TOKEN; else process.env.JACKIE_API_TOKEN = token; });
+
+  assert.equal(overviewScope(new URLSearchParams("storeIds=tiktok")).tiktokStore, "salutem");
+  assert.equal(overviewScope(new URLSearchParams("storeIds=tiktok-sirius")).tiktokStore, "sirius");
+  assert.equal(overviewScope(new URLSearchParams("storeIds=tiktok,tiktok-sirius")).tiktokStore, "all");
+  assert.equal(overviewScope(new URLSearchParams("channels=tiktok")).tiktokStore, "all");
+
+  const allOrders = [
+    { id: "577738370566557784", number: "577738370566557784", date: "2026-12-05T21:52:07.000Z", total: 41.44, units: 1, status: "Shipped", paid: true, store: "salutem" },
+    { id: "577759656404357310", number: "577759656404357310", date: "2026-12-06T11:38:12.000Z", total: 14.47, units: 1, status: "Unshipped", paid: true, store: "sirius" },
+  ];
+  const requestedStores: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.match(url, /tiktok-sales$/);
+    const body = JSON.parse(String(options.body));
+    requestedStores.push(body.store);
+    const filtered = allOrders.filter(o =>
+      o.date >= body.from && o.date <= body.to && (body.store === "all" || o.store === body.store),
+    );
+    return Response.json({ orders: filtered });
+  });
+
+  const both = await (await GET(new NextRequest(
+    "https://example.test/api/sales-overview?from=2026-12-05&to=2026-12-06&channels=tiktok",
+  ))).json();
+  assert.equal(requestedStores[0], "all");
+  assert.equal(both.summary.revenue, 55.91);
+  assert.equal(both.summary.orders, 2);
+  assert.deepEqual(
+    both.byStore.map((s: { storeName: string; revenue: number }) => ({ storeName: s.storeName, revenue: s.revenue })),
+    [
+      { storeName: "TikTok Shop (Salutem Vita)", revenue: 41.44 },
+      { storeName: "Sirius TikTok (Starfit-fl)", revenue: 14.47 },
+    ],
+  );
+
+  const siriusOnly = await (await GET(new NextRequest(
+    "https://example.test/api/sales-overview?from=2026-12-05&to=2026-12-06&channels=tiktok&storeIds=tiktok-sirius",
+  ))).json();
+  assert.equal(requestedStores[1], "sirius");
+  assert.equal(siriusOnly.summary.revenue, 14.47);
+  assert.equal(siriusOnly.summary.orders, 1);
+  assert.equal(siriusOnly.orders[0].storeName, "Sirius TikTok (Starfit-fl)");
+});

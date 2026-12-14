@@ -4,6 +4,7 @@ const verifiedChannels: Readonly<Record<string, string>> = {
   "1212612": "still-frozen",
   "775090": "nan-health",
   "1013701": "tiktok",
+  "1297659": "tiktok",
 };
 
 export function salesChannelKey(

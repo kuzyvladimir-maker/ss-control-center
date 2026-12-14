@@ -331,7 +331,9 @@ export async function GET(request: NextRequest) {
     const [veeqo, frozen, tiktokRes] = await Promise.all([
       sel.wantVeeqo ? loadOtherChannelOrdersFromVeeqo(broadestFrom, broadestTo, sel.allowsVeeqo) : [],
       sel.wantFrozen ? readStillFrozenSales(broadestFrom, broadestTo) : [],
-      sel.wantTikTok ? readTikTokSalesSafe(broadestFrom, broadestTo) : Promise.resolve({ orders: [], unavailable: false }),
+      sel.wantTikTok
+        ? readTikTokSalesSafe(broadestFrom, broadestTo, { store: sel.tiktokStore ?? "all" })
+        : Promise.resolve({ orders: [], unavailable: false }),
     ]);
     const veeqoOthers = [
       ...veeqo,

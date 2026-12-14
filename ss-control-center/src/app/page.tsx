@@ -8,6 +8,7 @@ import { useDashboardRead, useDashboardReader } from "@/lib/dashboard/use-dashbo
 import { ChannelMark } from "@/lib/channel-brands";
 import { selectFulfilment, type FulfilmentOverview } from "@/lib/dashboard/fulfilment";
 import { SalesCardsRow } from "@/components/dashboard/SalesCardsRow";
+import { TikTokStoresHealthWidget } from "@/components/tiktok/TikTokStoresHealthWidget";
 import {
   OrdersByHourChart,
   SalesByDayChart,
@@ -149,6 +150,7 @@ export default function DashboardPage() {
     isLoading: filterLoading,
     hasWalmart,
     hasAmazon,
+    hasTikTok,
     isAllSelected,
     error: storeError,
     toQueryString,
@@ -579,6 +581,11 @@ export default function DashboardPage() {
         </div>
       )}
 
+      {/* TikTok Shop store health & sync status (Salutem Vita + Sirius TikTok) */}
+      {(hasTikTok || filterLoading) && (
+        <TikTokStoresHealthWidget compact refreshKey={manualRefresh} />
+      )}
+
       {/* Main grid */}
       <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
         {/* Today's orders */}
@@ -632,8 +639,8 @@ export default function DashboardPage() {
                           </td>
                           <td className="px-4 py-2.5">
                             <div className="flex items-center gap-2">
-                              {["still-frozen", "nan-health", "tiktok"].includes(o.storeId) || o.marketplace === "Amazon"
-                            ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId} />
+                              {["still-frozen", "nan-health", "tiktok", "tiktok-sirius"].includes(o.storeId) || o.marketplace === "Amazon"
+                            ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId.startsWith("tiktok") ? "tiktok" : o.storeId} />
                             : <StoreAvatar store={storeKeyFor(o)} size="sm" />}
                               <div className="leading-tight">
                                 <div className="text-ink">{o.storeName ?? "—"}</div>
@@ -689,8 +696,8 @@ export default function DashboardPage() {
 
                       {/* SUB: store with avatar */}
                       <div className="flex items-center gap-2 mb-1.5">
-                        {["still-frozen", "nan-health", "tiktok"].includes(o.storeId) || o.marketplace === "Amazon"
-                            ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId} />
+                        {["still-frozen", "nan-health", "tiktok", "tiktok-sirius"].includes(o.storeId) || o.marketplace === "Amazon"
+                            ? <ChannelMark channel={o.marketplace === "Amazon" ? "amazon" : o.storeId.startsWith("tiktok") ? "tiktok" : o.storeId} />
                             : <StoreAvatar store={storeKeyFor(o)} size="sm" />}
                         <div className="min-w-0 flex-1 leading-tight">
                           <div className="text-[12px] text-ink truncate">

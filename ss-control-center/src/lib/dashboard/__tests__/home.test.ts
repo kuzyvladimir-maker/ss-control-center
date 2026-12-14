@@ -123,6 +123,21 @@ test("overview keeps the purchased variant and marketplace and calculates a miss
   assert.equal(tt.rows[0].storeId, "tiktok");
   assert.equal(tt.rows[0].storeName, "TikTok Shop");
   assert.equal(tt.rows[0].marketplace, "TikTok");
+
+  // Sirius TikTok (channel 1297659) maps to its own TikTok store filter ID and
+  // never falls through to channelToStore (which would collide with Walmart SIRIUS).
+  const sirius = fulfilmentOverview([{
+    id: 2382911766, number: "577759656404357310",
+    channel: { id: 1297659, name: "Sirius TikTok", type_code: "custom_integration" },
+    due_date: "2026-12-15T07:59:59.000Z",
+    line_items: [{ sellable: { product_title: "Starfit Bundle", title: "1 Pack" } }],
+  }], new Set(), (name) =>
+    /sirius/i.test(name) ? { id: "walmart-sirius", name: "SIRIUS TRADING INTERNATIONAL LLC", storeIndex: 1 } : null,
+  );
+  assert.equal(sirius.counts["tiktok-sirius"], 1);
+  assert.equal(sirius.rows[0].storeId, "tiktok-sirius");
+  assert.equal(sirius.rows[0].storeName, "Sirius TikTok (Starfit-fl)");
+  assert.equal(sirius.rows[0].marketplace, "TikTok");
 });
 
 test("fulfilment overview shows the same revised Amazon deadline as Shipping Labels", () => {

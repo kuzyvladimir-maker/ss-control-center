@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import type { TikTokSalesStoreFilter } from "../tiktok/stores";
 
 interface StoreRow {
   channel: string;
@@ -21,13 +22,27 @@ export function overviewScope(params: URLSearchParams, stores: StoreRow[] = []) 
   const wantAmazon = !nan && allowed("amazon") && (amazonIndexes === null || amazonIndexes.length > 0);
   const wantWalmart = !nan && allowed("walmart") && (rawStores === null || stores.some(s => s.channel === "Walmart"));
   const wantFrozen = !nan && allowed("still-frozen") && (rawStores === null || ids.has("still-frozen"));
-  const wantTikTok = !nan && allowed("tiktok") && (rawStores === null || ids.has("tiktok"));
+  const hasTikTokSalutem = ids.has("tiktok");
+  const hasTikTokSirius = ids.has("tiktok-sirius");
+  const tiktokStore: TikTokSalesStoreFilter | null =
+    !nan && allowed("tiktok")
+      ? rawStores === null
+        ? "all"
+        : hasTikTokSalutem && hasTikTokSirius
+          ? "all"
+          : hasTikTokSalutem
+            ? "salutem"
+            : hasTikTokSirius
+              ? "sirius"
+              : null
+      : null;
+  const wantTikTok = tiktokStore !== null;
   function allowsVeeqo(key: string) {
     if (key === "nan-health") return nan;
     return !nan && rawStores === null && allowed(key) && !["amazon", "walmart", "still-frozen", "tiktok"].includes(key);
   }
   const wantVeeqo = nan || rawStores === null && (allChannels || [...channels].some(allowsVeeqo));
-  return { amazonIndexes, wantAmazon, wantWalmart, wantFrozen, wantTikTok, wantVeeqo, allowsVeeqo };
+  return { amazonIndexes, wantAmazon, wantWalmart, wantFrozen, wantTikTok, tiktokStore, wantVeeqo, allowsVeeqo };
 }
 
 export async function readOverviewScope(params: URLSearchParams) {

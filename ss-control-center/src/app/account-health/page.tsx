@@ -7,9 +7,10 @@ import { RefreshCw } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AmazonHealthTab } from "@/components/account-health/AmazonHealthTab";
 import { WalmartHealthTab } from "@/components/account-health/WalmartHealthTab";
+import { TikTokStoresHealthWidget } from "@/components/tiktok/TikTokStoresHealthWidget";
 
 export default function AccountHealthPage() {
-  const { hasAmazon, hasWalmart, isLoading: filterLoading } = useStoreFilter();
+  const { hasAmazon, hasWalmart, hasTikTok, isLoading: filterLoading } = useStoreFilter();
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -61,14 +62,14 @@ export default function AccountHealthPage() {
     }
   }
 
-  // Default to whichever channel is selected. When both, prefer Amazon.
-  const defaultTab = hasAmazon ? "amazon" : hasWalmart ? "walmart" : "amazon";
+  // Default to whichever channel is selected. Prefer Amazon → Walmart → TikTok.
+  const defaultTab = hasAmazon ? "amazon" : hasWalmart ? "walmart" : hasTikTok ? "tiktok" : "amazon";
 
   return (
     <div className="space-y-5">
       <PageHead
         title="Account Health"
-        subtitle="Amazon AHR + Policy Compliance · Walmart Performance + Items"
+        subtitle="Amazon AHR + Policy Compliance · Walmart Performance + Items · TikTok Shop Token & Sync"
         actions={
           <div className="flex items-center gap-2">
             {syncMsg && (
@@ -89,7 +90,7 @@ export default function AccountHealthPage() {
         <div className="rounded-lg border border-rule bg-surface p-6 text-[12px] text-ink-3">
           Loading store filter…
         </div>
-      ) : !hasAmazon && !hasWalmart ? (
+      ) : !hasAmazon && !hasWalmart && !hasTikTok ? (
         <div className="rounded-lg border border-rule bg-surface p-6 text-center text-[13px] text-ink-3">
           Select at least one store to view account health.
         </div>
@@ -98,6 +99,7 @@ export default function AccountHealthPage() {
           <TabsList>
             {hasAmazon && <TabsTrigger value="amazon">Amazon</TabsTrigger>}
             {hasWalmart && <TabsTrigger value="walmart">Walmart</TabsTrigger>}
+            {hasTikTok && <TabsTrigger value="tiktok">TikTok Shop</TabsTrigger>}
           </TabsList>
 
           {hasAmazon && (
@@ -109,6 +111,12 @@ export default function AccountHealthPage() {
           {hasWalmart && (
             <TabsContent value="walmart" className="mt-4">
               <WalmartHealthTab refreshNonce={refreshNonce} />
+            </TabsContent>
+          )}
+
+          {hasTikTok && (
+            <TabsContent value="tiktok" className="mt-4">
+              <TikTokStoresHealthWidget refreshKey={refreshNonce} showRecentOrders />
             </TabsContent>
           )}
         </Tabs>

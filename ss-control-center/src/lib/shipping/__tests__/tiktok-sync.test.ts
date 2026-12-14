@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  classifyTikTokStoreHealth,
   isTikTokVeeqoOrder,
   normalizeTikTokOrderId,
+  readTikTokStoresHealth,
+  resolveTikTokStoreFromVeeqoOrder,
   resolveTikTokSyncDisplay,
   syncTikTokTracking,
   tiktokBuyBlockReason,
   TikTokSyncConfigError,
   TikTokSyncInputError,
   TikTokSyncUpstreamError,
+  type TikTokStoreHealth,
   type TikTokTrackingSyncStatus,
 } from "../tiktok-sync";
 
@@ -226,13 +230,23 @@ test("resolveTikTokSyncDisplay prioritizes pushPendingTracking over unknown reje
   assert.equal(queued.showPushNow, true);
 });
 
-test("isTikTokVeeqoOrder detects TikTok orders by channel ID, name, or type_code", () => {
+test("isTikTokVeeqoOrder and resolveTikTokStoreFromVeeqoOrder detect both Salutem (1013701) and Sirius (1297659)", () => {
   assert.equal(isTikTokVeeqoOrder({ channel: { id: 1013701 } }), true);
+  assert.equal(isTikTokVeeqoOrder({ channel: { id: 1297659 } }), true);
   assert.equal(isTikTokVeeqoOrder({ channel: { id: 99, name: "TikTok channel" } }), true);
+  assert.equal(isTikTokVeeqoOrder({ channel: { id: 99, name: "Sirius TikTok" } }), true);
   assert.equal(isTikTokVeeqoOrder({ channel: { id: 99, type_code: "tiktok" } }), true);
   assert.equal(isTikTokVeeqoOrder({ channel: { id: 99, name: "Amazon US" } }), false);
   assert.equal(isTikTokVeeqoOrder({ channel: null }), false);
   assert.equal(isTikTokVeeqoOrder(null), false);
+
+  assert.equal(resolveTikTokStoreFromVeeqoOrder({ channel: { id: 1013701 } }), "salutem");
+  assert.equal(resolveTikTokStoreFromVeeqoOrder({ channel: { id: 1297659 } }), "sirius");
+  assert.equal(
+    resolveTikTokStoreFromVeeqoOrder({ channel: { id: 99, name: "Sirius TikTok (Starfit-fl)", type_code: "tiktok" } }),
+    "sirius",
+  );
+  assert.equal(resolveTikTokStoreFromVeeqoOrder({ channel: { id: 99, name: "SIRIUS TRADING INTERNATIONAL LLC", type_code: "walmart" } }), null);
 });
 
 test("syncTikTokTracking supports reconcileOnly and rejects conflicting flags", async () => {
@@ -270,6 +284,129 @@ test("syncTikTokTracking supports reconcileOnly and rejects conflicting flags", 
       reconcileOnly: true,
     });
     assert.equal(res.outcome, "not_pending");
+  } finally {
+    if (prevToken === undefined) delete process.env.JACKIE_API_TOKEN;
+    else process.env.JACKIE_API_TOKEN = prevToken;
+    if (prevUrl === undefined) delete process.env.NAN_BRIDGE_URL;
+    else process.env.NAN_BRIDGE_URL = prevUrl;
+  }
+});
+
+test("syncTikTokTracking forwards store='sirius', parses store/channelId, and rejects invalid store", async () => {
+  const prevToken = process.env.JACKIE_API_TOKEN;
+  const prevUrl = process.env.NAN_BRIDGE_URL;
+  process.env.JACKIE_API_TOKEN = "test-secret";
+  process.env.NAN_BRIDGE_URL = "https://bridge.example.test/nan-shipping";
+
+  try {
+    await assert.rejects(
+      () => syncTikTokTracking("577759656404357310", { store: "unknown" as never }),
+      TikTokSyncInputError,
+    );
+
+    let sentBody: unknown = null;
+    const res = await syncTikTokTracking("577759656404357310", {
+      store: "sirius",
+      push: true,
+      ignoreGrace: true,
+      fetchImpl: async (_input, init) => {
+        sentBody = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify(
+            baseStatus({
+              orderId: "577759656404357310",
+              store: "sirius",
+              channelId: 1297659,
+              veeqoOrderId: 2382911766,
+              outcome: "pushed",
+              pushedTracking: "1Z999AA10123456784",
+              pushedCarrier: "UPS",
+            }),
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    assert.deepEqual(sentBody, {
+      orderId: "577759656404357310",
+      store: "sirius",
+      push: true,
+      ignoreGrace: true,
+      verifyLive: false,
+      reconcileOnly: false,
+    });
+    assert.equal(res.store, "sirius");
+    assert.equal(res.channelId, 1297659);
+    assert.equal(res.veeqoOrderId, 2382911766);
+  } finally {
+    if (prevToken === undefined) delete process.env.JACKIE_API_TOKEN;
+    else process.env.JACKIE_API_TOKEN = prevToken;
+    if (prevUrl === undefined) delete process.env.NAN_BRIDGE_URL;
+    else process.env.NAN_BRIDGE_URL = prevUrl;
+  }
+});
+
+test("readTikTokStoresHealth parses /tiktok-stores for both Salutem and Sirius and classifyTikTokStoreHealth flags alerts", async () => {
+  const prevToken = process.env.JACKIE_API_TOKEN;
+  const prevUrl = process.env.NAN_BRIDGE_URL;
+  process.env.JACKIE_API_TOKEN = "test-secret";
+  process.env.NAN_BRIDGE_URL = "https://bridge.example.test/nan-shipping";
+
+  const mockStores: TikTokStoreHealth[] = [
+    {
+      store: "salutem",
+      label: "Salutem Vita",
+      channelId: 1013701,
+      token: { present: true, shopId: "7495884234476784482", accessExpiresInHours: 136.8, refreshExpiresInDays: 36019.1 },
+      counts: { created: 2, pushed: 2, awaitingTracking: 0, holds: 0, rejected: 0, cancelled: 0 },
+      recentOrders: [
+        { tiktokOrderId: "577739848470073678", veeqoOrderId: 2349717417, state: "created", at: 1796573497.6, pushedTracking: true, pushedCarrier: "FEDEX", watchdogAlertedAt: null },
+      ],
+    },
+    {
+      store: "sirius",
+      label: "Sirius TikTok (Starfit-fl)",
+      channelId: 1297659,
+      token: { present: true, shopId: "7495728181516274462", accessExpiresInHours: 12.5, refreshExpiresInDays: 36135.0 },
+      counts: { created: 1, pushed: 0, awaitingTracking: 1, holds: 1, rejected: 0, cancelled: 0 },
+      recentOrders: [
+        { tiktokOrderId: "577759656404357310", veeqoOrderId: 2382911766, state: "created", at: 1797267498.3, pushedTracking: false, pushedCarrier: null, watchdogAlertedAt: 1797269000 },
+      ],
+    },
+  ];
+
+  try {
+    let calledUrl = "";
+    const res = await readTikTokStoresHealth({
+      fetchImpl: async (input) => {
+        calledUrl = String(input);
+        return new Response(JSON.stringify({ stores: mockStores }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+    assert.equal(calledUrl, "https://bridge.example.test/nan-shipping/tiktok-stores");
+    assert.equal(res.stores.length, 2);
+    assert.equal(res.stores[1].channelId, 1297659);
+
+    const salutemHealth = classifyTikTokStoreHealth(res.stores[0]);
+    assert.equal(salutemHealth.severity, "ok");
+    assert.deepEqual(salutemHealth.alerts, []);
+
+    const siriusHealth = classifyTikTokStoreHealth(res.stores[1]);
+    assert.equal(siriusHealth.severity, "warn");
+    assert.equal(siriusHealth.watchdogAlertCount, 1);
+    assert.equal(siriusHealth.alerts.length, 3);
+
+    const brokenHealth = classifyTikTokStoreHealth({
+      ...res.stores[1],
+      token: { present: false, shopId: null, accessExpiresInHours: null, refreshExpiresInDays: null },
+      counts: { ...res.stores[1].counts, rejected: 2 },
+    });
+    assert.equal(brokenHealth.severity, "error");
+    assert.ok(brokenHealth.alerts.includes("Token missing"));
+    assert.ok(brokenHealth.alerts.includes("2 rejected"));
   } finally {
     if (prevToken === undefined) delete process.env.JACKIE_API_TOKEN;
     else process.env.JACKIE_API_TOKEN = prevToken;
