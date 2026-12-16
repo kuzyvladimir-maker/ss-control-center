@@ -1451,9 +1451,29 @@ export async function prepareAnalysisPrompt(input: AnalysisInput) {
       orderBy: { createdAt: "desc" },
       take: 40,
     });
-    ownerRules = rows.map(
-      (r) => `[${r.createdAt.toISOString().slice(0, 10)}${r.problemType ? ` ${r.problemType}` : ""}] ${r.text}`
-    );
+    // A correction saved from a card is about THAT case: "this product is
+    // chilled" said of Freshpet dog food must not turn a frozen order chilled
+    // (owner, 2026-12-16). Show the case's product and order with the rule, so
+    // the writer applies it only to the same product or the same situation.
+    const cardIds = [...new Set(rows.map((r) => r.cardId).filter((id): id is string => !!id))];
+    const cards = cardIds.length
+      ? await prisma.csCard.findMany({ where: { id: { in: cardIds } }, select: { id: true, buyerMessageId: true } })
+      : [];
+    const cases = cards.length
+      ? await prisma.buyerMessage.findMany({
+          where: { id: { in: [...new Set(cards.map((c) => c.buyerMessageId))] } },
+          select: { id: true, product: true, amazonOrderId: true },
+        })
+      : [];
+    const caseById = new Map(cases.map((c) => [c.id, c]));
+    const caseOfCard = new Map(cards.map((c) => [c.id, caseById.get(c.buyerMessageId)]));
+    ownerRules = rows.map((r) => {
+      const from = r.cardId ? caseOfCard.get(r.cardId) : undefined;
+      const context = from
+        ? `; said about order ${from.amazonOrderId ?? "—"}${from.product ? `, product "${from.product.slice(0, 120)}"` : ""}`
+        : "";
+      return `[${r.createdAt.toISOString().slice(0, 10)}${r.problemType ? ` ${r.problemType}` : ""}${context}] ${r.text}`;
+    });
   } catch {
     ownerRules = [];
   }
@@ -1640,7 +1660,7 @@ ${notAccepted}- First carrier scan: ${tf.firstCarrierScan || "None"}
   }
 
   if (ownerRules.length > 0) {
-    msg += `\n\nOWNER CORRECTIONS (from the owner's reviews of earlier cases, newest first; apply them where relevant — they add to the playbook):\n${ownerRules.map((r) => `- ${r}`).join("\n")}\n`;
+    msg += `\n\nOWNER CORRECTIONS (from the owner's reviews of earlier cases, newest first; apply them where relevant — they add to the playbook. A correction that speaks of \"this product\", \"this order\" or one case's facts applies only to the same product or the same situation named in its brackets, never to other products):\n${ownerRules.map((r) => `- ${r}`).join("\n")}\n`;
   }
 
   if (input.revision) {

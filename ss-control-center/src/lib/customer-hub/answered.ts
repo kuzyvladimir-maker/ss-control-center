@@ -106,7 +106,12 @@ export async function closeMessageAnswered(messageId: string, sentAt: Date, via:
     await tx.csCard.updateMany({ where: { buyerMessageId: messageId, status: { in: LIVE_CARD } }, data: { status: "SENT", ownerComment: note } });
     await tx.csTask.updateMany({
       where: { buyerMessageId: messageId, status: { in: ["QUEUED", "MANUAL", "UNKNOWN", "FAILED", "BLOCKED"] } },
-      data: { status: "CANCELLED", error: `Already answered via ${via} at ${sentAt.toISOString()}` },
+      // The label must say who sent it: the sender's own reply confirmed by
+      // Amazon read "answered in Seller Central" and looked like a reply that
+      // never went out (owner, 2026-12-16).
+      data: { status: "CANCELLED", error: sentBy === "VPS_AGENT"
+        ? `Sent by the VPS sender; Amazon confirmed it at ${sentAt.toISOString()}`
+        : `Already answered via ${via} at ${sentAt.toISOString()}` },
     });
     return true;
   });
