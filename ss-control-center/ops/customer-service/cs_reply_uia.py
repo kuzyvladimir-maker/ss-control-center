@@ -60,6 +60,19 @@ def norm(text):
     return text.replace('\r\n', '\n').replace('\r', '\n')
 
 
+READBACK_TRIES = 6
+READBACK_PAUSE = 0.5
+
+
+def readback_diff(got, want):
+    """Where the read-back text leaves the approved one: our own reply text only."""
+    i = 0
+    while i < min(len(got), len(want)) and got[i] == want[i]:
+        i += 1
+    return {'readLen': len(got), 'bodyLen': len(want), 'firstDiff': i,
+            'readAt': repr(got[max(0, i - 20):i + 40]), 'bodyAt': repr(want[max(0, i - 20):i + 40])}
+
+
 def mode_switch():
     try:
         mode = (STATE / 'mode').read_text().strip()
@@ -603,8 +616,21 @@ class Reply:
         require(self.permit is None or self.switch() == self.mode, 'mode_changed')
         self.mark('paste_intent', draftPossible=True, pasteEverArmed=True)
         self.desktop.paste()
-        snap = self.scoped('composer')
-        require(sha(norm(snap['reply']['value'])) == sha(norm(self.body)), 'readback_hash_mismatch')
+        # Read back until the field holds exactly the approved text. A long
+        # paste can still be landing when the first read happens; the exact
+        # hash stays the only way past this step (15–16.12.2026: two replies
+        # stopped here with nothing sent and no trace of what was read).
+        want = sha(norm(self.body))
+        for attempt in range(READBACK_TRIES):
+            snap = self.scoped('composer')
+            got = norm(snap['reply']['value'] or '')
+            if sha(got) == want:
+                break
+            if attempt + 1 < READBACK_TRIES:
+                time.sleep(READBACK_PAUSE)
+        if sha(got) != want:
+            self.result['readbackDiag'] = readback_diff(got, norm(self.body))
+        require(sha(got) == want, 'readback_hash_mismatch')
         self.result['readbackMatched'] = True
         self.mark('paste_verified')
 
