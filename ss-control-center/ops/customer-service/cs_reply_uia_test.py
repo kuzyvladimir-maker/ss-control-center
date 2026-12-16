@@ -145,6 +145,11 @@ class FakeDesktop:
 
     def paste(self):
         self.events.append('paste')
+        stale = getattr(self, 'stale_pastes', 0)
+        if stale:
+            self.stale_pastes = stale - 1
+            self.value = 'Hello Seller Support,\r\n\r\nWe dispute the carrier'
+            return
         self.value = 'mismatch' if self.corrupt_paste else self.clipboard.replace('\n', '\r\n')
 
     def clear(self):
@@ -366,6 +371,23 @@ class ReplyTest(unittest.TestCase):
         self.assertTrue(result['readbackMatched'] and result['fieldEmpty'] and result['tabClosed'])
         self.assertIn('paste_verified', result['timings'])
         self.permit.assert_not_called()
+
+    def test_stale_clipboard_is_cleared_and_pasted_again(self):
+        # 16.12.2026: another task's text sat in the Windows clipboard.
+        self.desktop.stale_pastes = 1
+        result = self.execute()
+        self.assertTrue(result['result']['readbackMatched'])
+        self.assertIn('sendClickedAt', result['result'])
+        self.assertEqual(self.desktop.events.count('paste'), 2)
+        diag = result['result']['readbackDiag']
+        self.assertEqual(len(diag), 1)
+
+    def test_wrong_text_every_round_stops_without_send(self):
+        self.desktop.stale_pastes = 10
+        result = self.assert_stopped('readback_hash_mismatch', 'FAILED')['result']
+        self.assertEqual(len(result['readbackDiag']), 3)
+        self.assertTrue(result['fieldEmpty'])
+        self.assertNotIn('sendClickedAt', result)
 
     def test_unproven_clear_is_draft_left(self):
         self.desktop.fail_clear = True

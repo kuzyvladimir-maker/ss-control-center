@@ -62,6 +62,8 @@ def norm(text):
 
 READBACK_TRIES = 6
 READBACK_PAUSE = 0.5
+PASTE_ROUNDS = 3
+CLIPBOARD_SYNC_PAUSE = 1.5
 
 
 def readback_diff(got, want):
@@ -345,9 +347,17 @@ class Desktop:
 
     def prepare_paste(self, body):
         self.guard()
+        env = {**os.environ, 'DISPLAY': ':92'}
         subprocess.run(['xclip', '-selection', 'clipboard', '-i'], input=body.encode('utf-8'),
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10,
-                       env={**os.environ, 'DISPLAY': ':92'})
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10, env=env)
+        # The VPS pastes from the Windows clipboard, which the RDP client fills
+        # from this X clipboard. 16.12.2026 Windows still held another task's
+        # text ("Hello Seller Support, We dispute the carrier…") and that text
+        # landed in the buyer's composer. Prove the X side, then give RDP time.
+        held = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], capture_output=True,
+                              timeout=10, env=env).stdout.decode('utf-8', 'replace')
+        require(norm(held) == norm(body), 'clipboard_not_set')
+        time.sleep(CLIPBOARD_SYNC_PAUSE)
 
     def paste(self):
         self.hands('key', 'ctrl+v')
@@ -615,21 +625,37 @@ class Reply:
         require(snap['reply']['value'] == '' and snap['reply']['field']['focused'], 'paste_focus_unproven')
         require(self.permit is None or self.switch() == self.mode, 'mode_changed')
         self.mark('paste_intent', draftPossible=True, pasteEverArmed=True)
-        self.desktop.paste()
-        # Read back until the field holds exactly the approved text. A long
-        # paste can still be landing when the first read happens; the exact
-        # hash stays the only way past this step (15–16.12.2026: two replies
-        # stopped here with nothing sent and no trace of what was read).
+        # Read back until the field holds exactly the approved text; the exact
+        # hash stays the only way past this step. A wrong text in the field
+        # (stale Windows clipboard, 15–16.12.2026) is cleared and the approved
+        # one pasted again. Nothing is sent from this step.
         want = sha(norm(self.body))
-        for attempt in range(READBACK_TRIES):
-            snap = self.scoped('composer')
-            got = norm(snap['reply']['value'] or '')
+        diags = []
+        for paste_round in range(PASTE_ROUNDS):
+            if paste_round:
+                field = snap['reply']['field']
+                if not field['focused']:
+                    self.desktop.click(field)
+                    snap = self.scoped('composer', foreground=True)
+                require(snap['reply']['field']['focused'], 'clear_focus_unproven')
+                self.desktop.clear()
+                snap = self.scoped('composer')
+                if snap['reply']['value'] != '':
+                    break  # the normal cleanup below decides what is left in the field
+                self.desktop.prepare_paste(self.body)
+            self.desktop.paste()
+            for attempt in range(READBACK_TRIES):
+                snap = self.scoped('composer')
+                got = norm(snap['reply']['value'] or '')
+                if sha(got) == want:
+                    break
+                if attempt + 1 < READBACK_TRIES:
+                    time.sleep(READBACK_PAUSE)
             if sha(got) == want:
                 break
-            if attempt + 1 < READBACK_TRIES:
-                time.sleep(READBACK_PAUSE)
-        if sha(got) != want:
-            self.result['readbackDiag'] = readback_diff(got, norm(self.body))
+            diags.append(readback_diff(got, norm(self.body)))
+        if diags:
+            self.result['readbackDiag'] = diags
         require(sha(got) == want, 'readback_hash_mismatch')
         self.result['readbackMatched'] = True
         self.mark('paste_verified')
