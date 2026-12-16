@@ -1,0 +1,4 @@
+usage: server.py [-h] [--data-root DATA_ROOT]
+                 [--approvals-path APPROVALS_PATH] [--port PORT] [--bind BIND]
+                 [--stale-hours STALE_HOURS]
+server.py: error: Разрешён только --bind 127.0.0.1

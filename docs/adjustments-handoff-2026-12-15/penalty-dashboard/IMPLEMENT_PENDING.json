@@ -1,0 +1,13 @@
+{
+  "goal": "Working private local penalty dashboard",
+  "phase": "implementation",
+  "token": "penalty-dashboard-impl-20261118",
+  "expected": [
+    "dashboard_data.py",
+    "server.py",
+    "static/index.html",
+    "IMPLEMENT_RESULT.md"
+  ],
+  "attempt": 1,
+  "next": "independent review then launch and owner access"
+}

@@ -23,6 +23,7 @@ import { ChevronRight, Info, RefreshCw } from "lucide-react";
 import AdjustmentsTable from "@/components/adjustments/AdjustmentsTable";
 import AdjustmentsRegistry from "@/components/adjustments/AdjustmentsRegistry";
 import SkuIssuesPanel from "@/components/adjustments/SkuIssuesPanel";
+import RecoveryDashboard from "@/components/adjustments/RecoveryDashboard";
 import {
   BoardLoading,
   CronHealthPanel,
@@ -121,6 +122,7 @@ export default function AdjustmentsPage() {
   // Старая таблица по умолчанию свёрнута — рабочая поверхность теперь реестр.
   const [showLegacy, setShowLegacy] = useState(false);
   const [showSku, setShowSku] = useState(false);
+  const [showLegacyBoard, setShowLegacyBoard] = useState(false);
 
   // Вкладка и период сводки
   const [tab, setTab] = useState<TabId>("queue");
@@ -395,18 +397,32 @@ export default function AdjustmentsPage() {
         </div>
       )}
 
+      {/* Возврат штрафов: деньги, конвейер, кейсы, сроки и динамика работы (16.12.2026) */}
+      <RecoveryDashboard />
+
       {/* Сводка споров за период и кейсы — то, что смотрят каждый день */}
       {board ? (
         <>
           <StaleCronBanner board={board} />
-          <DisputeSummary
-            board={board}
-            period={period}
-            onPeriodChange={setPeriod}
-            loading={boardLoading}
-            onReload={reloadBoard}
-          />
-          <DisputeCases board={board} />
+          {/* Прежняя сводка считала по таблице SP-API (с компонентами списаний),
+              поэтому её суммы не совпадают с реестром выше — свёрнута. */}
+          <Accordion
+            title="Сводка споров по базе SP-API (прежняя)"
+            hint="другая база: компоненты списаний, без реестра Джеки — цифры отличаются от блока выше"
+            open={showLegacyBoard}
+            onToggle={() => setShowLegacyBoard((v) => !v)}
+          >
+            <div className="space-y-4 p-3">
+              <DisputeSummary
+                board={board}
+                period={period}
+                onPeriodChange={setPeriod}
+                loading={boardLoading}
+                onReload={reloadBoard}
+              />
+              <DisputeCases board={board} />
+            </div>
+          </Accordion>
         </>
       ) : (
         <BoardLoading error={boardError} />

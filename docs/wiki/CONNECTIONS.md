@@ -128,7 +128,7 @@ legacy implementation detail, не разрешение строить пара�
 
 ### [Adjustments Monitor](adjustments-monitor.md)
 ← [Amazon SP-API](amazon-sp-api.md), [SKU Database](sku-database-migration.md)
-→ [Dashboard](dashboard.md)
+→ [Dashboard](dashboard.md), [Возврат штрафов Buy Shipping](adjustments-recovery-plan-2026-12-15.md)
 ⇔ [Shipping Labels](shipping-labels.md) (label cost/carrier)
 
 ### [Shipment Monitor](shipment-monitor.md)

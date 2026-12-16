@@ -1,0 +1,9 @@
+{
+  "goal": "One cumulative daily actual refunds chart as primary UI",
+  "status": "complete",
+  "result": "CHART_RESULT.md",
+  "date": "2026-11-18",
+  "verified_tests": 51,
+  "verified_confirmed_cents": 119628,
+  "verified_last_cumulative_cents": 119628
+}

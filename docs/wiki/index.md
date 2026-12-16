@@ -114,6 +114,7 @@
 - [Account Health (исходный)](account-health.md) — предыдущая версия, оставлена как reference
 - [Frozen Analytics](frozen-analytics.md) — инциденты с frozen, SKU risk profiles
 - [Adjustments Monitor](adjustments-monitor.md) — корректировки веса/размеров
+- [Возврат штрафов Buy Shipping](adjustments-recovery-plan-2026-12-15.md) — реестр, кейсы, решатель, мост VPS, панель (16.12.2026)
 - [A-to-Z & Chargeback](atoz-chargeback.md) — защита от претензий
 - [Feedback Manager](feedback-manager.md) — отзывы, классификация удаляемости
 - [Pricing Module](pricing-module.md) — модуль ценообразования: floor/ceiling guardrails, классификация по cost-модели, sync cron (старт с Uncrustables, store1)

@@ -622,6 +622,259 @@ model AdjustmentDisputeEvent {
   @@index([submittedFromStore])
 }
 
+// ===========================================================================
+// Возврат штрафов Buy Shipping — реестр, кейсы, кредиты, задания (16.12.2026)
+// ===========================================================================
+//
+// Источник: реестр Джеки (penalties/credits/queue.csv на сервере OpenClaw),
+// который ежечасный мост `ops/adjustments/adjustments_ledger_push.py` целиком
+// зеркалит сюда через POST /api/adjustments/ledger-sync. Ключ строки — SP-API
+// transactionId (Finances v2024-06-19), поэтому дублей нет по построению.
+// Деньги — только целые центы. Отсутствие значения = «неизвестно», не 0.
+// План: docs/wiki/adjustments-recovery-plan-2026-12-15.md
+
+/// Одна штрафная транзакция LabmanLabelChargeBack (строка penalties.csv).
+model AdjustmentLedgerPenalty {
+  id                 String    @id @default(cuid())
+  storeId            String
+  transactionId      String
+  postedUtc          String?
+  dateEt             String? // YYYY-MM-DD
+  orderId            String?
+  amountCents        Int // положительное: сколько списали
+  labelPaidCents     Int?
+  carrierChargeCents Int?
+  carrier            String?
+  tracking           String?
+  declared           String?
+  audited            String?
+  cls                String? // класс детектора Джеки
+  pattern            String? // наш класс для доводов: ONE_RATE_TIER_MISMATCH и т.д.
+  disputable         String?
+  reason             String?
+  precedent          String?
+  caseIds            String? // история кейсов «a|b|c», последний — текущий
+  statusRaw          String?
+  state              String? // разобранный статус: NOT_FILED | IN_WORK | DENIED | APPROVED | CREDITED | SKIPPED
+  creditTx           String?
+  creditDate         String?
+  firstSeenEt        String?
+  source             String?
+  removedAt          DateTime? // строка пропала из реестра — не удаляем, помечаем
+  syncedAt           DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@unique([storeId, transactionId])
+  @@index([storeId, dateEt])
+  @@index([storeId, state])
+  @@index([orderId])
+}
+
+/// Кредит в Payments (MiscAdjustment) или авто-возврат перевозчика (PostageRefund_*).
+model AdjustmentLedgerCredit {
+  id            String    @id @default(cuid())
+  storeId       String
+  transactionId String
+  postedUtc     String?
+  dateEt        String?
+  amountCents   Int
+  kind          String? // MiscAdjustment | PostageRefund_PostageAdjustment
+  matchedOrder  String?
+  matchedIn     String? // как Джеки привязал: AMBIGUOUS, already_credited, case_…
+  firstSeenEt   String?
+  removedAt     DateTime?
+  syncedAt      DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([storeId, transactionId])
+  @@index([storeId, dateEt])
+}
+
+/// Строка queue.csv — нужна для сверки охвата и истории подач. Перезаписывается целиком.
+model AdjustmentLedgerQueueRow {
+  id          String   @id @default(cuid())
+  storeId     String
+  rowNo       Int
+  orderId     String?
+  date        String?
+  carrier     String?
+  cls         String?
+  amountCents Int?
+  tracking    String?
+  declared    String?
+  audited     String?
+  storeName   String?
+  vps         String?
+  caseIds     String?
+  statusRaw   String?
+  syncedAt    DateTime @default(now())
+
+  @@unique([storeId, rowNo])
+  @@index([storeId, orderId])
+}
+
+/// Свежесть каждого файла-источника: когда файл менялся и сколько строк прочитано.
+model AdjustmentLedgerSource {
+  id         String    @id @default(cuid())
+  storeId    String
+  sourceId   String // penalties.csv | credits.csv | queue.csv
+  mtimeUtc   DateTime?
+  rows       Int       @default(0)
+  badRows    Int       @default(0)
+  status     String // ok | partial | missing | error
+  error      String?
+  receivedAt DateTime  @default(now())
+
+  @@unique([storeId, sourceId])
+}
+
+/// Кейс Amazon (Case Lobby / Email) как сущность со сроками.
+model AdjustmentCase {
+  id                String    @id @default(cuid())
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  storeId           String
+  caseId            String // номер кейса Amazon
+  parentCaseId      String? // предыдущая попытка по тем же строкам
+  attemptNo         Int       @default(1)
+  /// DRAFT | QUEUED | FILED | AWAITING | NEEDS_REPLY | APPROVED | CREDITED | PARTIAL | DENIED | AUTO_CLOSED | ESCALATED
+  status            String
+  channel           String? // EMAIL | CASE_LOBBY | CHAT | PHONE
+  pattern           String?
+  groundKey         String?
+  groundVersion     Int?
+  amazonAgent       String?
+  filedAt           DateTime?
+  lastAmazonReplyAt DateTime?
+  lastOurReplyAt    DateTime?
+  nextActionAt      DateTime?
+  /// REFILE | FOLLOW_UP | REPLY | VERIFY_PAYMENTS | ASK_ORDER_LIST | WAIT
+  nextActionType    String?
+  reopenDeadlineAt  DateTime?
+  creditDueAt       DateTime?
+  claimedCents      Int       @default(0)
+  creditedCents     Int       @default(0) // CONFIRMED распределения
+  probableCents     Int       @default(0) // PROBABLE распределения
+  lineCount         Int       @default(0)
+  /// IMPORT — из реестра Джеки; ENGINE — подан по заданию модуля; INBOUND — из письма
+  statusSource      String    @default("IMPORT")
+  statusRaw         String?
+  notes             String?
+
+  lines  AdjustmentCaseLine[]
+  events AdjustmentCaseEvent[]
+
+  @@unique([storeId, caseId])
+  @@index([storeId, status])
+  @@index([nextActionAt])
+}
+
+/// Связь кейса со штрафной транзакцией. Одна транзакция может быть в нескольких кейсах (переподачи).
+model AdjustmentCaseLine {
+  id            String         @id @default(cuid())
+  caseRowId     String
+  case          AdjustmentCase @relation(fields: [caseRowId], references: [id], onDelete: Cascade)
+  storeId       String
+  transactionId String
+  orderId       String?
+  amountCents   Int
+  isCurrent     Boolean        @default(false) // последний кейс в истории строки
+  /// OPEN | CREDITED | PROBABLE | DENIED | APPROVED
+  outcome       String         @default("OPEN")
+
+  @@unique([caseRowId, transactionId])
+  @@index([storeId, transactionId])
+}
+
+/// Событие кейса: ответ Amazon, наш ответ, отказ, одобрение, кредит, выполненное задание.
+model AdjustmentCaseEvent {
+  id          String         @id @default(cuid())
+  caseRowId   String
+  case        AdjustmentCase @relation(fields: [caseRowId], references: [id], onDelete: Cascade)
+  at          DateTime       @default(now())
+  /// FILED | AMAZON_REPLY | OUR_REPLY | DENIED | APPROVED | CREDIT | AUTO_CLOSED | INFO_REQUESTED | NOTE
+  type        String
+  amazonAgent String?
+  messageRef  String? // Gmail message-id / sourceRef для дедупликации
+  summary     String?
+  sourceType  String? // INBOUND_MAIL | JOB | IMPORT | MANUAL
+
+  @@unique([caseRowId, messageRef])
+  @@index([caseRowId, at])
+}
+
+/// Распределение кредита по штрафам/кейсам. «Выиграно» = CONFIRMED.
+model AdjustmentCreditAllocation {
+  id            String   @id @default(cuid())
+  createdAt     DateTime @default(now())
+  storeId       String
+  allocKey      String // storeId:creditTx:penaltyTx|caseId — идемпотентность
+  creditTx      String
+  penaltyTx     String?
+  caseId        String?
+  cents         Int
+  /// CREDIT_TX | AMAZON_LETTER | MATCHED_ORDER | UNIQUE_AMOUNT | CLASS_MULTIPLE | MANUAL
+  method        String
+  /// CONFIRMED | PROBABLE
+  confidence    String
+  evidence      String?
+
+  @@unique([allocKey])
+  @@index([storeId, creditTx])
+  @@index([storeId, penaltyTx])
+}
+
+/// Задание исполнителю на VPS Salutem (через очередь vps_queue Джеки).
+/// Правило «один POST, ноль повторов»: UNKNOWN_RESULT только проверяется чтением.
+model AdjustmentJob {
+  id           String    @id @default(cuid())
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  storeId      String
+  /// FILE_NEW | REFILE | FOLLOW_UP | REPLY | HARVEST_AUDIT | VERIFY_PAYMENTS | ASK_ORDER_LIST
+  type         String
+  /// READY | CLAIMED | DONE | BLOCKED | UNKNOWN_RESULT | CANCELLED
+  status       String    @default("READY")
+  dedupeKey    String    @unique
+  caseId       String? // кейс, в который отвечаем (REPLY / FOLLOW_UP)
+  parentCaseId String? // отказанный кейс, который переподаём
+  pattern      String?
+  groundKey    String?
+  attemptNo    Int?
+  orderIds     String // JSON-массив
+  transactions String // JSON-массив transactionId
+  amountCents  Int       @default(0)
+  subject      String?
+  body         String?
+  bodySha256   String?
+  dueAt        DateTime?
+  priority     Int       @default(50) // меньше — срочнее
+  /// STOP_BEFORE_SUBMIT | LIVE
+  mode         String    @default("STOP_BEFORE_SUBMIT")
+  claimToken   String?
+  claimedAt    DateTime?
+  claimedBy    String?
+  resultCaseId String?
+  resultNote   String?
+  evidenceRef  String? // путь к скриншоту Case Lobby
+  completedAt  DateTime?
+
+  @@index([storeId, status, priority])
+  @@index([type, status])
+}
+
+/// Почасовой снимок показателей — для графиков динамики на /adjustments.
+model AdjustmentKpiSnapshot {
+  id         String   @id @default(cuid())
+  storeId    String // store1 | all
+  hourKey    String // YYYY-MM-DDTHH (UTC)
+  capturedAt DateTime @default(now())
+  metrics    String // JSON: центы и счётчики, см. recovery-data.ts
+
+  @@unique([storeId, hourKey])
+  @@index([storeId, capturedAt])
+}
+
 model SkuAdjustmentProfile {
   id        String   @id @default(cuid())
   updatedAt DateTime @updatedAt

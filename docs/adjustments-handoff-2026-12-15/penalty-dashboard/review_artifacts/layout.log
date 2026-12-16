@@ -1,0 +1,16 @@
+127.0.0.1 - GET /
+127.0.0.1 - GET /static/app.css
+127.0.0.1 - GET /static/app.js
+127.0.0.1 - GET /api/transactions
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/credits
+127.0.0.1 - GET /favicon.ico
+LAYOUT {'width': 500, 'scroll': 500, 'cases': 42, 'credits': 58, 'transactions': 100, 'chart': 28}
+127.0.0.1 - GET /
+127.0.0.1 - GET /static/app.css
+127.0.0.1 - GET /static/app.js
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /favicon.ico
+127.0.0.1 - GET /api/credits
+127.0.0.1 - GET /api/transactions
+LAYOUT {'width': 1280, 'scroll': 1280, 'cases': 42, 'credits': 58, 'transactions': 100, 'chart': 28}

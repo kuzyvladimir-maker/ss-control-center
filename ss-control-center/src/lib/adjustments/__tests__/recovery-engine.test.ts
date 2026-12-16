@@ -1,0 +1,112 @@
+/**
+ * Правила владельца для решателя — на снимке реестра 15.12.2026.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseLedgerFiles } from "../recovery/ledger";
+import { attributeCredits, deriveCases, effectiveState } from "../recovery/model";
+import { parseStatus } from "../recovery/status";
+import { GROUNDS, groundFor, patternOf } from "../recovery/grounds";
+import { addBusinessDays, chunkLines, LIMITS, planJobs } from "../recovery/engine";
+import { classifyReply, agentName } from "../recovery/jobs";
+
+const SNAP = resolve(__dirname, "../../../../../docs/adjustments-handoff-2026-12-15/data/salutem");
+const NOW = new Date("2026-12-16T14:00:00Z");
+
+function model() {
+  const r = (f: string) => ({ text: readFileSync(join(SNAP, f), "utf8"), mtimeUtc: null });
+  const L = parseLedgerFiles("salutem", { penalties: r("penalties.csv"), credits: r("credits.csv"), queue: r("queue.csv") });
+  const derived = deriveCases(L.penalties);
+  const attribution = attributeCredits(L.penalties, L.credits, derived, L.queue);
+  return { L, derived, attribution };
+}
+
+test("parseStatus: last state token wins, CREDITED is final", () => {
+  assert.equal(parseStatus("FILED_2026-10-27_22832773421; NEWCASE_FILED_EMAIL_2026-10-28_22853142011").state, "IN_WORK");
+  const d = parseStatus("DENIED_EMAIL_2026-12-09_24087084041; REFILE_PENDING; NO_NEW_CASE_SENT");
+  assert.equal(d.state, "DENIED");
+  assert.equal(d.lastCaseId, "24087084041");
+  assert.equal(d.refilePending, true);
+  assert.equal(parseStatus("SKIPPED_WEAK_20261105_SURCHARGE_ONLY|FILED_2026-11-06_23090920531").state, "IN_WORK");
+  assert.equal(parseStatus("CREDITED_GROUP_121.79_X|FILED_2026-11-06_23091643201").state, "CREDITED");
+  const fu = parseStatus("ESCALATED_INTERNAL_TEAM_2026-12-07_24218756041_NEXT_FU_2026-12-10");
+  assert.equal(fu.nextFollowUp, "2026-12-10");
+  assert.equal(fu.tokens[0].date, "2026-12-07");
+});
+
+test("One Rate tier is detected by paid → billed pair, not by $6.41 only", () => {
+  const base = { cls: "UNIFORM_GROWTH", carrier: "FEDEX", audited: "12x12x10/12lb" };
+  assert.equal(patternOf({ ...base, labelPaidCents: 1752, carrierChargeCents: 2415, amountCents: 663 }), "ONE_RATE_TIER_MISMATCH");
+  assert.equal(patternOf({ ...base, labelPaidCents: 1704, carrierChargeCents: 2415, amountCents: 711 }), "ONE_RATE_TIER_MISMATCH");
+  assert.equal(patternOf({ ...base, labelPaidCents: 2945, carrierChargeCents: 3786, amountCents: 841 }), "UNIFORM_GROWTH");
+});
+
+test("every pattern has a fileable ground and rotation always changes the ground", () => {
+  for (const [pattern, list] of Object.entries(GROUNDS)) {
+    assert.ok(list.length >= 2, pattern);
+    assert.equal(list.at(-1)!.key, "LINE_BY_LINE_CALCULATION", `${pattern}: last resort is the line-by-line calculation`);
+    for (let n = 1; n < 12; n++) assert.notEqual(groundFor(pattern as never, n).key, groundFor(pattern as never, n + 1).key);
+  }
+});
+
+test("chunkLines: < $100, ≤ 3 orders for refiles", () => {
+  const lines = Array.from({ length: 10 }, (_, i) => ({ orderId: `o${i}`, amountCents: 3000 + i }));
+  for (const c of chunkLines(lines, 3, 15)) {
+    assert.ok(new Set(c.map((l) => l.orderId)).size <= 3);
+    assert.ok(c.reduce((s, l) => s + l.amountCents, 0) < 10000);
+  }
+});
+
+test("addBusinessDays skips weekends", () => {
+  assert.equal(addBusinessDays("2026-12-11", 3), "2026-12-16"); // пт → ср
+});
+
+test("engine on snapshot follows the owner's orders", { skip: !existsSync(SNAP) }, () => {
+  const { L, derived, attribution } = model();
+  const pen = new Map(L.penalties.map((p) => [p.transactionId, p]));
+  const info = new Map(derived.rows.map((r) => [r.transactionId, r]));
+  const base = { storeId: "store1", penalties: L.penalties, derived, attribution, now: NOW, busyTransactions: new Set<string>(), busyCases: new Set<string>() };
+  const all = planJobs({ ...base, createdToday: { newCases: -1e9, followUps: -1e9 } });
+  const today = planJobs({ ...base, createdToday: { newCases: 0, followUps: 0 } });
+
+  assert.ok(today.filter((j) => j.type === "FILE_NEW" || j.type === "REFILE").length <= LIMITS.newCasesPerDay);
+  assert.ok(today.filter((j) => j.type === "FOLLOW_UP" || j.type === "ASK_ORDER_LIST").length <= LIMITS.followUpsPerDay);
+
+  for (const j of all.filter((x) => x.type === "FILE_NEW" || x.type === "REFILE")) {
+    const cents = j.transactions.reduce((s, t) => s + pen.get(t)!.amountCents, 0);
+    const big = j.transactions.length === 1 && cents >= 10000;
+    assert.ok(cents < 10000 || big, `${j.dedupeKey}: ${cents}`);
+    if (j.type === "REFILE") assert.ok(j.orderIds.length <= 3, j.dedupeKey);
+    assert.ok(j.body && j.bodySha256 && j.subject);
+    for (const t of j.transactions) {
+      const st = effectiveState(info.get(t)!, pen.get(t)!.amountCents, attribution.creditedByTx.get(t));
+      assert.ok(st !== "CREDITED" && st !== "PROBABLE", `${j.dedupeKey} contains paid row ${t}`);
+      assert.ok(pen.get(t)!.orderId, "no order id → cannot file");
+    }
+  }
+  // Каждая отказанная строка с номером заказа получает переподачу (приказ 07.11).
+  const deniedRows = derived.rows.filter((r) => effectiveState(r, pen.get(r.transactionId)!.amountCents, attribution.creditedByTx.get(r.transactionId)) === "DENIED" && pen.get(r.transactionId)!.orderId);
+  const refiled = new Set(all.filter((j) => j.type === "REFILE").flatMap((j) => j.transactions));
+  for (const r of deniedRows) assert.ok(refiled.has(r.transactionId), `denied row ${r.transactionId} not refiled`);
+  // Переподача использует довод, отличный от первой подачи.
+  for (const j of all.filter((x) => x.type === "REFILE")) assert.ok((j.attemptNo ?? 0) >= 2);
+});
+
+test("credit attribution never confirms the ambiguous $6.41 batch", { skip: !existsSync(SNAP) }, () => {
+  const { L, attribution } = model();
+  const batch = new Set(L.credits.filter((c) => c.matchedIn === "AMBIGUOUS").map((c) => c.transactionId));
+  for (const a of attribution.allocations) if (batch.has(a.creditTx)) assert.equal(a.confidence, "PROBABLE");
+  // Ни одна строка не покрыта больше своей суммы.
+  const amount = new Map(L.penalties.map((p) => [p.transactionId, p.amountCents]));
+  for (const [tx, v] of attribution.creditedByTx) assert.ok(v.confirmed + v.probable <= amount.get(tx)!, tx);
+});
+
+test("inbound mail classification", () => {
+  assert.equal(classifyReply("We are unable to approve your request as the adjustment is valid."), "DENIED");
+  assert.equal(classifyReply("We have issued a credit of $19.23 to your account."), "APPROVED");
+  assert.equal(classifyReply("Could you please provide the photos of the package?"), "INFO_REQUESTED");
+  assert.equal(classifyReply("This case has been resolved due to no response from you."), "AUTO_CLOSED");
+  assert.equal(agentName("Some text.\n\nThanks,\nKarthik R.\n"), "Karthik R.");
+});

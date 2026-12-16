@@ -1,0 +1,44 @@
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/summary
+BIND ('127.0.0.1', 34621)
+127.0.0.1 - GET /
+127.0.0.1 - GET /static/app.css
+127.0.0.1 - GET /static/app.js
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /favicon.ico
+127.0.0.1 - GET /api/credits
+127.0.0.1 - GET /api/transactions
+CHROMIUM 390 0 cards rendered True True
+127.0.0.1 - GET /
+127.0.0.1 - GET /static/app.css
+127.0.0.1 - GET /static/app.js
+127.0.0.1 - GET /api/transactions
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/credits
+127.0.0.1 - GET /favicon.ico
+CHROMIUM 1280 0 cards rendered True True
+SOURCE_UNCHANGED 1246
+amzcommerce {"accrued_cents": 14911, "accrued_tx_count": 22, "accrued_incomplete": false, "credits_incomplete": false, "in_work_cents": 4558, "not_filed_cents": 0, "denied_cents": 3442, "approved_cents": null, "approved_not_credited_cents": null, "approved_not_credited_max_cents": null, "approved_not_credited_uncertain": null, "approved_credit_match": {}, "confirmed_credited_cents": 0, "auto_refund_cents": 217, "auto_refund_count": 4, "unlinked_credit_cents": 0}
+SCOPE amzcommerce {'orders_in_both': 2, 'orders_only_penalties': 20, 'orders_only_queue': 6, 'comparable': False}
+salutem {"accrued_cents": 281283, "accrued_tx_count": 422, "accrued_incomplete": false, "credits_incomplete": false, "in_work_cents": 183675, "not_filed_cents": 67357, "denied_cents": 23607, "approved_cents": null, "approved_not_credited_cents": null, "approved_not_credited_max_cents": null, "approved_not_credited_uncertain": null, "approved_credit_match": {}, "confirmed_credited_cents": 119628, "auto_refund_cents": 6440, "auto_refund_count": 38, "unlinked_credit_cents": 116333}
+SCOPE salutem {'orders_in_both': 3, 'orders_only_penalties': 388, 'orders_only_queue': 266, 'comparable': False}
+NAIVE_CASES 391044
+DEDUP_CASES 213926

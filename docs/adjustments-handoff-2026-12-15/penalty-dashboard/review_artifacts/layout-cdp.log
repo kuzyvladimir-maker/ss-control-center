@@ -1,0 +1,31 @@
+127.0.0.1 - GET /
+127.0.0.1 - GET /static/app.css
+127.0.0.1 - GET /static/app.js
+127.0.0.1 - GET /api/credits
+127.0.0.1 - GET /favicon.ico
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/transactions
+127.0.0.1 - GET /
+127.0.0.1 - GET /static/app.css
+127.0.0.1 - GET /static/app.js
+127.0.0.1 - GET /api/summary
+127.0.0.1 - GET /api/credits
+127.0.0.1 - GET /api/transactions
+LAYOUT_CDP {
+  width: 390,
+  scroll: 375,
+  cards: 6,
+  cases: 42,
+  credits: 58,
+  chart: 28
+}
+LAYOUT_CDP {
+  width: 1280,
+  scroll: 1265,
+  cards: 6,
+  cases: 42,
+  credits: 58,
+  chart: 28
+}
+
+

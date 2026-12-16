@@ -43,6 +43,10 @@
       "schedule": "30 8 * * *"
     },
     {
+      "path": "/api/cron/adjustments-recovery",
+      "schedule": "0 14 * * *"
+    },
+    {
       "path": "/api/cron/amazon-listing-health",
       "schedule": "35 */6 * * *"
     },
