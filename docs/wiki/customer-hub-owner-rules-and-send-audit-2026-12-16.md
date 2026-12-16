@@ -53,3 +53,19 @@ auto-retry after a paste that never landed.
 
 Related: [[customer-hub-send-recovery-2026-11-30]],
 [[customer-hub-vps-reply-executor-2026-11-29]], [[customer-hub]].
+
+## Bill's reply, 2026-12-16 evening
+
+- 18:07 ET approved (auto). 18:07–18:29 sender logged `screen_busy`: the Salutem
+  screen lease was held by VPS-queue task `048-shipping-templates-freight-readonly`,
+  dead since 17:21 (no process, RDP unit failed) but still `status: running`, so
+  `vps_queue.py reap` would not release the expired lease. Jackie closed it with
+  `block` on request. **Gap:** a dead `running` task blocks every buyer reply
+  until someone closes it by hand.
+- 18:29–18:32 attempt: `phase fill`, `readback_hash_mismatch`, field cleared, nothing
+  sent — same as 15.12. Not text length (1200 chars pasted fine on 09.12).
+- Fix (`ops/customer-service/cs_reply_uia.py`, deployed to the server, backup
+  `cs_reply_uia.py.bak-20261216`): read-back retried up to 6× (0.5 s apart), exact
+  hash still required before Send; on mismatch `readbackDiag` (lengths, first
+  differing spot, our reply text only) goes into the task result.
+- Next: owner re-approves; if it fails again, `readbackDiag` names the cause.
