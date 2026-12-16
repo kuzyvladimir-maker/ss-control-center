@@ -1,0 +1,55 @@
+---
+title: Customer Hub — owner corrections in context, send audit (2026-12-16)
+type: fix + audit
+source: General thread, owner request 2026-12-16 (case Bill, 112-1100526-5749839)
+privacy: internal (no customer PII)
+status: done (send of Bill's reply pending a free VPS screen)
+updated: 2026-12-16
+---
+
+# Customer Hub: corrections saved as rules, and why replies seemed not to send
+
+Owner (2026-12-16): «то, что я там делаю какой-то опрув или корректировки, оно
+время от времени работает или не работает… я нажимаю кнопку Approve and send,
+но они не уходят в Seller Central клиентам».
+
+## Checked on the live case
+
+- Rework with the box "Also save this feedback now as a rule" checked = action
+  `wrong` → `CsOwnerRule` kind `correction` (goes to every future case) plus a
+  rebuilt card. Case 112-1100526-5749839: v2 card says the product is kept in
+  the refrigerator and shipped chilled, as asked. Approved 18:07 ET, SEND task
+  queued (auto).
+
+## Fix 1 — corrections carry their case
+
+12 active general rules; several are about one case only ("данный товар —
+охлаждёнка", "ежевика закончилась, положили виноград"), with no product named.
+Without context the writer could make frozen orders "chilled".
+`message-analyzer.ts` now renders each rule with the order and product it was
+said about, and instructs that "this product / this order" corrections apply
+only to the same product or situation. Rule texts are unchanged.
+
+## Audit — sends since 2026-11-29 (20 approved replies)
+
+| Outcome | Count |
+|---|---|
+| Sender clicked Send, Amazon confirmation 2–5 min later (`responseSentVia = VPS_AGENT`) | 19 |
+| Paste did not land (`phase fill`, field empty, tab closed), nothing sent, no auto-retry; owner closed it by hand 10 h later (111-2110079-5013859) | 1 |
+
+Why it looked "not sent":
+- The sender's own `verify` step fails since 04.12 (`UIA refused: message_layout`),
+  so attempts report `UNKNOWN`; the mail confirmation then closes the task with
+  the label "Already answered via SELLER_CENTRAL". **Fix 2** (`answered.ts`):
+  such a task is now labelled "Sent by the VPS sender; Amazon confirmed it at …".
+- Waits: the sender types only when the Salutem VPS screen is free (lease held by
+  other VPS-queue tasks). One wait reached 17 h.
+- A failed paste is not retried automatically (hub requires `paste_verified` for
+  the technical retry). Not changed: it is part of the no-double-send guard; a
+  change needs the owner's word.
+
+Open follow-ups: verify step `message_layout` refusal; owner decision on
+auto-retry after a paste that never landed.
+
+Related: [[customer-hub-send-recovery-2026-11-30]],
+[[customer-hub-vps-reply-executor-2026-11-29]], [[customer-hub]].
