@@ -454,7 +454,7 @@ export default function RecoveryDashboard() {
           <PanelHeader
             title="Начислено и возвращено, нарастающим итогом"
             right={
-              <div className="flex items-center gap-3 text-[11.5px] text-ink-2">
+              <div className="hidden items-center gap-3 sm:flex text-[11.5px] text-ink-2">
                 <span className="flex items-center gap-1.5">
                   <span className="inline-block h-[2px] w-4" style={{ background: C_ACCRUED }} /> Начислено штрафов
                 </span>
