@@ -2889,8 +2889,11 @@ POST не выполнялся.
   в день; тесты 12/12, сверка с Python до цента.
 - [x] ✅ Ф4 Вкладка «Возврат штрафов» на /adjustments (график, конвейер, кейсы и
   сроки, задания, динамика); старая сводка свёрнута.
-- [ ] 🔄 Ф3 Мост на сервере OpenClaw (`ops/adjustments/adjustments_recovery_bridge.py`):
-  установка в crontab, первые 3 подачи в stop-before-submit. Следующая проверка 17.12.
+- [x] ✅ Ф3 Мост на сервере OpenClaw установлен (crontab: hourly :05, jobs каждые 30 мин
+  08:15–20:45 ET, digest 18:00). Первый прогон исполнителя 16.12: форма требует поле
+  «What steps have you taken already?» — добавлено (`stepsTaken`), задание пересоздано.
+- [ ] 🔄 Первые 3 подачи в stop-before-submit (проверка скриншотов — ежедневная задача T3 10:00).
+- [ ] ⛔ Почта для `inbound`: ждёт Джеки (GOG_KEYRING_PASSWORD в окружении крона).
 - [ ] ⬜ Переключение 22.12: Джеки ставит на паузу `penalty-fight-loop`,
   `penalty-report-6h`, `case-22422031321-money-watch`, `penalty-weekly-compare`.
 - [ ] ⛔ Ф5 Профилактика One Rate — ждёт решения владельца (А «настоящая цена» в
