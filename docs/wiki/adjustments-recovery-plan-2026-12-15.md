@@ -21,7 +21,7 @@
        → POST /api/adjustments/ledger-sync  (CSV целиком)
             ingestLedger → rebuildModel → runEngine → снимок KPI
   └─ … inbound  → POST /api/adjustments/inbound   (письма «RE: [CASE …]»)
-  └─ … jobs     → POST /api/adjustments/jobs/claim → memory/vps_queue/tasks/adj-*.md
+  └─ … jobs (каждые 30 мин 08:15–20:45 ET, по одному) → POST /api/adjustments/jobs/claim → memory/vps_queue/tasks/adj-*.md
        исполнитель VPS Salutem → … report → POST /api/adjustments/jobs/:id/report
   └─ … digest   → GET /api/adjustments/digest → Telegram 19167 (18:00 ET)
 Vercel cron 14:00 UTC → /api/cron/adjustments-recovery (страховка: решатель без моста)
@@ -62,6 +62,10 @@ Vercel cron 14:00 UTC → /api/cron/adjustments-recovery (страховка: р
 - Первые 3 подачи — stop-before-submit; форма уходит на проверку (`REVIEW`),
   `POST /api/adjustments/jobs/:id/approve` переводит в боевую отправку.
 - Только Salutem (store1). AMZ Commerce на паузе.
+- Форма Seller Support («My issue is not listed») требует поле «What steps have you taken
+  already?» — текст в `AdjustmentJob.stepsTaken`, мост кладёт его в `bodies/adj-<id>.steps.txt`
+  (найдено первым прогоном исполнителя 16.12). Потолки дня считаются по времени ET.
+- Отмена задания (`POST /api/adjustments/jobs/:id/cancel`) освобождает его строки для решателя.
 
 ## Проверка
 
