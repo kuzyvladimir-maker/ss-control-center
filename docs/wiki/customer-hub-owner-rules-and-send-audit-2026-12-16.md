@@ -69,3 +69,29 @@ Related: [[customer-hub-send-recovery-2026-11-30]],
   hash still required before Send; on mismatch `readbackDiag` (lengths, first
   differing spot, our reply text only) goes into the task result.
 - Next: owner re-approves; if it fails again, `readbackDiag` names the cause.
+
+## Root cause found and fixed (2026-12-16, 18:51–19:03 ET)
+
+`readbackDiag` on the next attempt showed the composer held **another task's
+text**: `Hello Seller Support, We dispute the carrier…` (1126 chars). The sender
+puts the reply into the X clipboard (`xclip`) and presses Ctrl+V on the Windows
+VPS; the RDP client (`ss_hands.sh`, `+clipboard`) did not move the new text to
+Windows, which kept a stale clipboard. Proven: X clipboard read back equal to the
+reply, Windows still pasted the old text on all three rounds.
+
+Fix in `cs_reply_uia.py` (deployed, 136 tests pass):
+- `prepare_paste` reads the X clipboard back (`clipboard_not_set` otherwise) and
+  waits 1.5 s for RDP.
+- On a wrong read-back the field is cleared, proven empty, and the approved text is
+  **typed** (`ss_hands.sh type`, 200-char pieces, line breaks as Shift+Enter —
+  never a submit). Up to 3 rounds; Send still needs the exact hash.
+
+Bill's reply (requeued three times on the owner's 18:07 approval, each failed
+attempt proven nothing-sent): typed round matched, Send 19:03:04 ET, Amazon
+confirmation 19:03:21, `responseSentVia = VPS_AGENT`.
+
+Still open: the post-send `verify` step cannot read the thread
+(`sent_text_not_read_back` / `UIA refused: message_layout`), so attempts report
+`UNKNOWN` and Amazon's mail settles them; the Windows clipboard lock on the
+Salutem VPS (source: a dispute-appeal task) is not cleared; a dead `running`
+VPS-queue task still blocks the screen until closed by hand.

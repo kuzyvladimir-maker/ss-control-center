@@ -152,6 +152,13 @@ class FakeDesktop:
             return
         self.value = 'mismatch' if self.corrupt_paste else self.clipboard.replace('\n', '\r\n')
 
+    def type_text(self, body):
+        self.events.append('type')
+        if getattr(self, 'corrupt_type', False):
+            self.value = 'mismatch'
+            return
+        self.value = body.replace('\n', '\r\n')
+
     def clear(self):
         self.events.append('clear')
         if not self.fail_clear:
@@ -351,6 +358,7 @@ class ReplyTest(unittest.TestCase):
                         reply.precheck(snapshot)
 
     def test_readback_mismatch_clears_and_proves_empty(self):
+        self.desktop.corrupt_type = True
         self.desktop.corrupt_paste = True
         result = self.assert_stopped('readback_hash_mismatch', 'FAILED')
         self.assertTrue(result['result']['fieldEmpty'])
@@ -372,18 +380,20 @@ class ReplyTest(unittest.TestCase):
         self.assertIn('paste_verified', result['timings'])
         self.permit.assert_not_called()
 
-    def test_stale_clipboard_is_cleared_and_pasted_again(self):
+    def test_stale_clipboard_is_cleared_and_typed_instead(self):
         # 16.12.2026: another task's text sat in the Windows clipboard.
         self.desktop.stale_pastes = 1
         result = self.execute()
         self.assertTrue(result['result']['readbackMatched'])
         self.assertIn('sendClickedAt', result['result'])
-        self.assertEqual(self.desktop.events.count('paste'), 2)
+        self.assertEqual(self.desktop.events.count('paste'), 1)
+        self.assertEqual(self.desktop.events.count('type'), 1)
         diag = result['result']['readbackDiag']
         self.assertEqual(len(diag), 1)
 
     def test_wrong_text_every_round_stops_without_send(self):
         self.desktop.stale_pastes = 10
+        self.desktop.corrupt_type = True
         result = self.assert_stopped('readback_hash_mismatch', 'FAILED')['result']
         self.assertEqual(len(result['readbackDiag']), 3)
         self.assertTrue(result['fieldEmpty'])

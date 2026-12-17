@@ -63,6 +63,7 @@ def norm(text):
 READBACK_TRIES = 6
 READBACK_PAUSE = 0.5
 PASTE_ROUNDS = 3
+TYPE_CHUNK = 200
 CLIPBOARD_SYNC_PAUSE = 1.5
 
 
@@ -363,6 +364,17 @@ class Desktop:
         self.hands('key', 'ctrl+v')
         time.sleep(0.8)
 
+    def type_text(self, body):
+        """Type the reply key by key, for when the VPS clipboard will not take it.
+        Line breaks are Shift+Enter: a new line in the composer, never a submit."""
+        for index, line in enumerate(norm(body).split('\n')):
+            if index:
+                self.hands('key', 'shift+Return')
+            # Short pieces: one hands call has a 40 s limit at 40 ms a key.
+            for start in range(0, len(line), TYPE_CHUNK):
+                self.hands('type', line[start:start + TYPE_CHUNK])
+        time.sleep(0.8)
+
     def clear(self):
         self.hands('key', 'ctrl+a', 'BackSpace')
         time.sleep(0.3)
@@ -628,7 +640,7 @@ class Reply:
         # Read back until the field holds exactly the approved text; the exact
         # hash stays the only way past this step. A wrong text in the field
         # (stale Windows clipboard, 15–16.12.2026) is cleared and the approved
-        # one pasted again. Nothing is sent from this step.
+        # one typed instead. Nothing is sent from this step.
         want = sha(norm(self.body))
         diags = []
         for paste_round in range(PASTE_ROUNDS):
@@ -642,8 +654,11 @@ class Reply:
                 snap = self.scoped('composer')
                 if snap['reply']['value'] != '':
                     break  # the normal cleanup below decides what is left in the field
-                self.desktop.prepare_paste(self.body)
-            self.desktop.paste()
+                # 16.12.2026 the Windows clipboard kept another task's text even
+                # after a proven X clipboard: type the approved text instead.
+                self.desktop.type_text(self.body)
+            else:
+                self.desktop.paste()
             for attempt in range(READBACK_TRIES):
                 snap = self.scoped('composer')
                 got = norm(snap['reply']['value'] or '')
