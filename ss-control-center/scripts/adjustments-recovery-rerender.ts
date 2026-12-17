@@ -8,7 +8,8 @@
  */
 import { createHash } from "node:crypto";
 import { prisma } from "../src/lib/prisma";
-import { amazonSafe } from "../src/lib/adjustments/recovery/grounds";
+import { amazonSafe, GROUNDS, measureChanged } from "../src/lib/adjustments/recovery/grounds";
+import { cancelJob } from "../src/lib/adjustments/recovery/jobs";
 
 async function main() {
   const dry = process.argv.includes("--dry-run");
@@ -18,7 +19,7 @@ async function main() {
     const body = amazonSafe(j.body!);
     const subject = j.subject ? amazonSafe(j.subject) : j.subject;
     const steps = j.stepsTaken ? amazonSafe(j.stepsTaken) : j.stepsTaken;
-    const toReady = j.status === "REVIEW";
+    const toReady = j.status === "REVIEW" && body !== j.body;
     if (body === j.body && subject === j.subject && steps === j.stepsTaken && !toReady) continue;
     changed++;
     console.log(`${j.id} ${j.type} ${j.status}${toReady ? " → READY" : ""}${body !== j.body ? " текст" : ""}`);
@@ -35,6 +36,19 @@ async function main() {
     });
   }
   console.log(`итого: ${changed} из ${jobs.length}${dry ? " (dry-run)" : ""}`);
+
+  // Проверка доводов по данным: «замер не изменился» при выросшем замере → отмена,
+  // решатель поставит те же строки с подходящим доводом.
+  const noChange = new Set(Object.values(GROUNDS).flat().filter((g) => g.requiresNoChange).map((g) => g.key));
+  const open = await prisma.adjustmentJob.findMany({ where: { status: { in: ["READY", "REVIEW"] }, groundKey: { in: [...noChange] } } });
+  for (const j of open) {
+    const txs = JSON.parse(j.transactions) as string[];
+    const pens = await prisma.adjustmentLedgerPenalty.findMany({ where: { storeId: j.storeId, transactionId: { in: txs } } });
+    const bad = pens.filter((p) => measureChanged(p.declared, p.audited) !== false);
+    if (!bad.length) continue;
+    console.log(`✗ ${j.id} ${j.groundKey}: ${bad.length} строк с выросшим/неизвестным замером → отмена`);
+    if (!dry) await cancelJob(j.id, `довод ${j.groundKey} противоречит замеру (${bad.map((p) => p.orderId).join(", ")})`);
+  }
 }
 
 main().then(() => process.exit(0), (e) => {

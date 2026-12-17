@@ -149,7 +149,7 @@ export function planJobs(input: EngineInput): ProposedJob[] {
   for (const [pattern, rows] of deniedGroups) {
     for (const chunk of chunkLines(rows, LIMITS.maxOrdersPerRefile, LIMITS.maxLinesPerNewCase)) {
       const attemptNo = Math.max(...chunk.map((p) => rowInfo.get(p.transactionId)!.caseIds.length)) + 1;
-      const ground = groundFor(pattern, attemptNo);
+      const ground = groundFor(pattern, attemptNo, chunk);
       const prev = [...new Set(chunk.flatMap((p) => rowInfo.get(p.transactionId)!.caseIds))];
       const text = composeDisputeText(pattern, ground, { lines: chunk.map(line), previousCases: prev, attemptNo });
       const tx = chunk.map((p) => p.transactionId).sort();
@@ -199,7 +199,7 @@ export function planJobs(input: EngineInput): ProposedJob[] {
   for (const [pattern, rows] of fileGroups) {
     const maxOrders = pattern === "ONE_RATE_TIER_MISMATCH" ? LIMITS.maxLinesPerNewCase : LIMITS.maxOrdersPerRefile;
     for (const chunk of chunkLines(rows, maxOrders, LIMITS.maxLinesPerNewCase)) {
-      const ground = groundFor(pattern, 1);
+      const ground = groundFor(pattern, 1, chunk);
       const text = composeDisputeText(pattern, ground, { lines: chunk.map(line), previousCases: [], attemptNo: 1 });
       const tx = chunk.map((p) => p.transactionId).sort();
       jobs.push({

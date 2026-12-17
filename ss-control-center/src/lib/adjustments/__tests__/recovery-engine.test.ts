@@ -126,3 +126,30 @@ test("generated dispute texts are ASCII", { skip: !existsSync(SNAP) }, () => {
     for (const t of [j.body, j.subject, j.stepsTaken]) if (t && j.type !== "HARVEST_AUDIT" && j.type !== "VERIFY_PAYMENTS") assert.ok(/^[\x00-\x7F]*$/.test(t), `${j.dedupeKey}: non-ASCII`);
   }
 });
+
+test("measureChanged understands both registry formats", async () => {
+  const { measureChanged, parseMeasureText, groundFor } = await import("../recovery/grounds");
+  assert.deepEqual(parseMeasureText("13 X 13 X 15 IN 256 OZ"), { dims: [15, 13, 13], weightLb: 16 });
+  assert.deepEqual(parseMeasureText("13x13x15/16lb"), { dims: [15, 13, 13], weightLb: 16 });
+  assert.equal(measureChanged("24 X 13 X 16 IN 512 OZ", "25.0 X 14.0 X 17.0 IN 43 LB"), true); // 32 → 43 lb
+  assert.equal(measureChanged("13 X 13 X 15 IN 256 OZ", "13 X 13 X 15 IN 23 LB"), true);
+  assert.equal(measureChanged("12x12x10/12lb", "13x11x13/12lb"), false); // каждая сторона +1" — допуск
+  assert.equal(measureChanged("12x12x10/12lb", "15x12x10/12lb"), true); // сторона +3"
+  assert.equal(measureChanged("12x12x10/12lb", "12x12x11/12lb"), false);
+  assert.equal(measureChanged("12x12x10/12lb", null), null);
+  // Довод «замер не изменился» не выбирается, если строка выросла.
+  const g = groundFor("SURCHARGE", 1, [{ declared: "13 X 13 X 15 IN 256 OZ", audited: "13 X 13 X 15 IN 23 LB" }]);
+  assert.notEqual(g.key, "SURCHARGE_NOT_IN_QUOTE");
+});
+
+test("no job claims 'no change' when the audit grew", { skip: !existsSync(SNAP) }, async () => {
+  const { GROUNDS, measureChanged } = await import("../recovery/grounds");
+  const { L, derived, attribution } = model();
+  const pen = new Map(L.penalties.map((p) => [p.transactionId, p]));
+  const noChange = new Set(Object.values(GROUNDS).flat().filter((g) => g.requiresNoChange).map((g) => g.key));
+  const jobs = planJobs({ storeId: "store1", penalties: L.penalties, derived, attribution, now: NOW, busyTransactions: new Set(), busyCases: new Set(), createdToday: { newCases: -1e9, followUps: -1e9 } });
+  for (const j of jobs) {
+    if (!j.groundKey || !noChange.has(j.groundKey)) continue;
+    for (const t of j.transactions) assert.equal(measureChanged(pen.get(t)!.declared, pen.get(t)!.audited), false, `${j.dedupeKey} ${t}`);
+  }
+});

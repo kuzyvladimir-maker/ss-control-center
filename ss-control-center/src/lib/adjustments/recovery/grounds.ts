@@ -27,6 +27,35 @@ const TIER_LABEL = new Set([1778, 1752, 1704]);
 const TIER_BILLED = new Set([2419, 2415, 2316]);
 const TIER_AMOUNTS = new Set([641, 663, 711, 1012]);
 
+/**
+ * Заявлено / замер из реестра: «13x13x15/16lb» или «13 X 13 X 15 IN 256 OZ».
+ * Возвращает отсортированные стороны (дюймы) и вес (фунты).
+ */
+export function parseMeasureText(text: string | null | undefined): { dims: number[] | null; weightLb: number | null } {
+  if (!text) return { dims: null, weightLb: null };
+  const t = text.toUpperCase();
+  const d = /(\d+(?:\.\d+)?)\s*X\s*(\d+(?:\.\d+)?)\s*X\s*(\d+(?:\.\d+)?)/.exec(t);
+  const dims = d ? [Number(d[1]), Number(d[2]), Number(d[3])].sort((a, b) => b - a) : null;
+  const w = /(\d+(?:\.\d+)?)\s*(LBS?|OZ|KG)\b/.exec(t.replace(/^.*?X[^/]*?X\s*\d+(?:\.\d+)?\s*(IN)?/, ""));
+  let weightLb: number | null = null;
+  if (w) weightLb = w[2] === "OZ" ? Number(w[1]) / 16 : w[2] === "KG" ? Number(w[1]) * 2.20462 : Number(w[1]);
+  return { dims, weightLb };
+}
+
+/**
+ * Изменил ли замер посылку существенно: любая сторона больше чем на 1" или вес
+ * больше чем на 10% (и больше чем на 1 lb). Неизвестно (нет замера) → null.
+ */
+export function measureChanged(declared: string | null | undefined, audited: string | null | undefined): boolean | null {
+  const a = parseMeasureText(declared);
+  const b = parseMeasureText(audited);
+  if (!b.dims && b.weightLb == null) return null;
+  let changed = false;
+  if (a.dims && b.dims) changed ||= b.dims.some((v, i) => v - a.dims![i] > 1);
+  if (a.weightLb != null && b.weightLb != null) changed ||= b.weightLb > a.weightLb * 1.1 && b.weightLb - a.weightLb > 1;
+  return changed;
+}
+
 export const PATTERN_LABEL: Record<Pattern, string> = {
   ONE_RATE_TIER_MISMATCH: "FedEx One Rate → тариф 2Day",
   MEASUREMENT_ERROR: "Ошибка замера (одна ось / вес)",
@@ -43,7 +72,7 @@ export const PATTERN_LABEL: Record<Pattern, string> = {
  * а не по сумме $6.41: с ноября тот же штраф приходит как $6.63 и $7.11, и
  * детектор относил такие строки к UNIFORM_GROWTH / NEEDS_AUDIT.
  */
-export function patternOf(p: Pick<PenaltyRow, "labelPaidCents" | "carrierChargeCents" | "amountCents" | "cls" | "carrier" | "audited">): Pattern {
+export function patternOf(p: Pick<PenaltyRow, "labelPaidCents" | "carrierChargeCents" | "amountCents" | "cls" | "carrier" | "audited"> & { declared?: string | null }): Pattern {
   if (p.labelPaidCents != null && p.carrierChargeCents != null) {
     if (TIER_LABEL.has(p.labelPaidCents) && TIER_BILLED.has(p.carrierChargeCents)) return "ONE_RATE_TIER_MISMATCH";
   } else if (TIER_AMOUNTS.has(p.amountCents) && (p.carrier ?? "FEDEX").toUpperCase() !== "UPS" && !p.audited) {
@@ -53,6 +82,11 @@ export function patternOf(p: Pick<PenaltyRow, "labelPaidCents" | "carrierChargeC
   if (["GROSS_DIM", "GROSS_WEIGHT", "DISCREPANCY", "STRONG_DIMS_EQUAL_WEIGHT_NOT_HIGHER", "ANOMALY_IDENTICAL_CHARGE_DIFF_AUDITS", "GROWN_DIMS"].includes(c))
     return "MEASUREMENT_ERROR";
   if (["UNIFORM_GROWTH", "MEASURE_GROWTH_SMALL", "WEAK_DIMS_EQUAL_WEIGHT_UP", "WEAK_DIMS_AND_WEIGHT_UP"].includes(c)) return "UNIFORM_GROWTH";
+  // «Надбавки при тех же габаритах» и «замер не изменился» — только если
+  // замер действительно не вырос; иначе это рост габаритов/веса (найдено на
+  // проверке формы 17.12: вес 32→43 lb шёл с доводом «ничего не менялось»).
+  const grew = measureChanged((p as { declared?: string | null }).declared ?? null, p.audited);
+  if ((c === "SURCHARGE_ONLY" || c === "NO_BILLED_CHANGE") && grew) return "UNIFORM_GROWTH";
   if (c === "SURCHARGE_ONLY") return "SURCHARGE";
   if (c === "DECLARED_UNDER_DIMWEIGHT") return "DECLARED_UNDER_DIMWEIGHT";
   if (c === "NO_BILLED_CHANGE") return "NO_BILLED_CHANGE";
@@ -82,6 +116,8 @@ export interface Ground {
   version: number;
   title: string; // по-русски, для панели
   body: (ctx: GroundContext) => string;
+  /** довод утверждает, что замер не изменил посылку — нельзя, если хоть одна строка выросла */
+  requiresNoChange?: boolean;
 }
 
 const usd = (c: number | null) => (c == null ? "n/a" : `$${(c / 100).toFixed(2)}`);
@@ -134,6 +170,7 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
     {
       key: "ONE_RATE_AUDIT_MATCHED",
       version: 1,
+      requiresNoChange: true,
       title: "Замер совпал с заявленным — расхождения нет",
       body: () =>
         `There is no measured discrepancy on these shipments: the carrier audit did not change the weight or dimensions we declared. A carrier adjustment is a charge for a discrepancy between declared and audited package data; where there is none, there is nothing to adjust. ${PACKING_FACTS}`,
@@ -206,6 +243,7 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
     {
       key: "SURCHARGE_NOT_IN_QUOTE",
       version: 1,
+      requiresNoChange: true,
       title: "Надбавка не была в котировке, габариты не менялись",
       body: () =>
         "The package dimensions and weight were not materially changed by the audit, yet surcharges were added after purchase. Buy Shipping quoted and sold these labels including all applicable surcharges for the address Amazon provided. Any surcharge missing from that quote is a quote error on the platform side, not a package discrepancy.",
@@ -237,6 +275,7 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
     {
       key: "DIMS_CONFIRMED",
       version: 1,
+      requiresNoChange: true,
       title: "Замер подтвердил наши габариты",
       body: () =>
         "The carrier audit confirms the dimensions we entered. Since the package matches our declaration, the label price Amazon sold us is the correct price for this package.",
@@ -247,6 +286,7 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
     {
       key: "NO_CHANGE_NO_CHARGE",
       version: 1,
+      requiresNoChange: true,
       title: "Замер не изменился — доплаты быть не может",
       body: () =>
         `The audited weight and dimensions equal what we declared, yet an adjustment was charged. An adjustment with no measured change has no basis. ${PACKING_FACTS}`,
@@ -254,6 +294,7 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
     {
       key: "NO_CHANGE_QUOTE_ERROR",
       version: 1,
+      requiresNoChange: true,
       title: "Расхождение котировки и счёта — ошибка платформы",
       body: () =>
         "Because the package data did not change, the only difference is between the price Buy Shipping quoted and the price later billed. That is a quote error of the rating platform and must not be passed to the seller.",
@@ -286,9 +327,17 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
  * Довод для попытки номер attemptNo (1 — первая подача). Ротация по кругу:
  * следующая попытка всегда берёт другой довод, чем предыдущая.
  */
-export function groundFor(pattern: Pattern, attemptNo: number): Ground {
+export function groundFor(pattern: Pattern, attemptNo: number, lines?: Array<Pick<GroundLine, "declared" | "audited">>): Ground {
   const list = GROUNDS[pattern];
-  return list[(Math.max(1, attemptNo) - 1) % list.length];
+  const start = (Math.max(1, attemptNo) - 1) % list.length;
+  // Довод «замер не изменился» пропускаем, если по данным хоть одна строка выросла
+  // или замера нет: Amazon получает только утверждения, которые подтверждают данные.
+  const ok = (g: Ground) => !g.requiresNoChange || (lines ?? []).every((l) => measureChanged(l.declared, l.audited) === false);
+  for (let k = 0; k < list.length; k++) {
+    const g = list[(start + k) % list.length];
+    if (!lines || ok(g)) return g;
+  }
+  return list[list.length - 1];
 }
 
 export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: GroundContext): { subject: string; body: string; totalCents: number } {
@@ -305,8 +354,10 @@ export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: Ground
     parts.push(`adjustment ${usd(l.amountCents)}${l.date ? ` (posted ${l.date})` : ""}`);
     return `- ${parts.join(", ")}`;
   });
+  const shown = ctx.previousCases.slice(-3);
+  const more = ctx.previousCases.length - shown.length;
   const prev = ctx.previousCases.length
-    ? `\n\nThis request concerns charges previously raised in case${ctx.previousCases.length > 1 ? "s" : ""} ${ctx.previousCases.join(", ")}. It presents a different basis than before and is a new request for review, not a duplicate.`
+    ? `\n\nThis request concerns charges previously raised in case${ctx.previousCases.length > 1 ? "s" : ""} ${shown.join(", ")}${more > 0 ? ` and ${more} earlier case${more > 1 ? "s" : ""}` : ""}. It presents a different basis than before and is a new request for review, not a duplicate.`
     : "";
   const body = [
     "Hello Seller Support,",
@@ -330,7 +381,7 @@ export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: Ground
 /** Текст для поля «What steps have you taken already?» формы Seller Support. */
 export function composeStepsTaken(ctx: GroundContext): string {
   const prev = ctx.previousCases.length
-    ? ` We raised these charges before in case${ctx.previousCases.length > 1 ? "s" : ""} ${ctx.previousCases.join(", ")}; the decision did not explain the charge, so we are submitting a new request with a different basis.`
+    ? ` We raised these charges before in case${ctx.previousCases.length > 1 ? "s" : ""} ${ctx.previousCases.slice(-3).join(", ")}${ctx.previousCases.length > 3 ? ` and ${ctx.previousCases.length - 3} earlier` : ""}; the decision did not explain the charge, so we are submitting a new request with a different basis.`
     : "";
   return amazonSafe(`We reviewed each adjustment in Payments and Transaction Details, compared the label we purchased through Buy Shipping with the carrier billing, and confirmed our packaging and declared weight.${prev}`);
 }
