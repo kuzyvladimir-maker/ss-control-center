@@ -303,6 +303,14 @@ export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: Ground
   return { subject, body, totalCents: total };
 }
 
+/** Текст для поля «What steps have you taken already?» формы Seller Support. */
+export function composeStepsTaken(ctx: GroundContext): string {
+  const prev = ctx.previousCases.length
+    ? ` We raised these charges before in case${ctx.previousCases.length > 1 ? "s" : ""} ${ctx.previousCases.join(", ")}; the decision did not explain the charge, so we are submitting a new request with a different basis.`
+    : "";
+  return `We reviewed each adjustment in Payments and Transaction Details, compared the label we purchased through Buy Shipping with the carrier billing, and confirmed our packaging and declared weight.${prev}`;
+}
+
 export function composeFollowUp(caseId: string, kind: "STATUS" | "APPROVED_NO_CREDIT" | "ORDER_LIST", ctx: { totalCents: number; since?: string | null; orders?: string[] }): { subject: string; body: string } {
   if (kind === "APPROVED_NO_CREDIT") {
     return {

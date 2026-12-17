@@ -124,6 +124,21 @@ export async function reportJob(id: string, r: JobReport) {
   return { status: "DONE" };
 }
 
+/**
+ * Отмена задания. dedupeKey освобождается, чтобы решатель мог поставить те же
+ * строки заново (например, после исправления текста или формы).
+ */
+export async function cancelJob(id: string, reason: string) {
+  const j = await prisma.adjustmentJob.findUnique({ where: { id } });
+  if (!j) throw new Error("задание не найдено");
+  if (j.status === "DONE") throw new Error("выполненное задание не отменяется");
+  await prisma.adjustmentJob.update({
+    where: { id },
+    data: { status: "CANCELLED", dedupeKey: `${j.dedupeKey}:cancelled:${Date.now()}`, claimToken: null, resultNote: `${j.resultNote ?? ""}\nотменено: ${reason}`.trim() },
+  });
+  return { status: "CANCELLED" };
+}
+
 /** Проверка stop-before-submit пройдена: следующая выдача — боевая отправка. */
 export async function approveJob(id: string, reviewer: string, note?: string) {
   const j = await prisma.adjustmentJob.findUnique({ where: { id } });

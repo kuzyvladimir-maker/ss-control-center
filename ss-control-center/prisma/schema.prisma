@@ -847,6 +847,8 @@ model AdjustmentJob {
   subject      String?
   body         String?
   bodySha256   String?
+  /// текст для обязательного поля формы «What steps have you taken already?»
+  stepsTaken   String?
   dueAt        DateTime?
   priority     Int       @default(50) // меньше — срочнее
   /// STOP_BEFORE_SUBMIT | LIVE

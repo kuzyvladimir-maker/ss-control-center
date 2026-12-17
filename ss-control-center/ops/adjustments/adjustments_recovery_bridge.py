@@ -8,7 +8,7 @@
   push      раз в час: penalties/credits/queue.csv Salutem целиком → /api/adjustments/ledger-sync
             (модуль пересобирает кейсы, кредиты, ставит задания, пишет снимок для графиков)
   inbound   раз в час: письма Amazon «RE: [CASE …]» из amazon@salutem.solutions → /api/adjustments/inbound
-  jobs      09:15 / 13:15 / 16:15 ET: забрать одно задание и положить в vps_queue (memory/vps_queue/tasks/adj-*.md)
+  jobs      каждые 30 мин 08:15–20:45 ET: если прошлое задание модуля закрыто — забрать следующее в vps_queue
   report    вызывает исполнитель на VPS по итогам задания (см. текст задания)
   digest    18:00 ET: сводка дня в Telegram-топик 19167
   hourly    push + inbound
@@ -24,7 +24,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 WS = Path(os.environ.get("ADJ_WS", "/root/.openclaw/workspace"))
@@ -182,12 +182,27 @@ def open_adj_tasks():
     return out
 
 
+DEFAULT_STEPS = ("We reviewed each adjustment in Payments and Transaction Details, compared the label we purchased "
+                 "through Buy Shipping with the carrier billing, and confirmed our packaging and declared weight.")
+
+
+def steps_text(j):
+    """Текст для обязательного поля «What steps have you taken already?» (форма My issue is not listed)."""
+    if j.get("stepsTaken"):
+        return j["stepsTaken"]
+    prev = j.get("parentCaseId")
+    tail = f" We raised these charges before in case {prev}; the decision did not explain the charge, so we are submitting a new request with a different basis." if prev else ""
+    return DEFAULT_STEPS + tail
+
+
 def task_text(j):
     jid = j["id"]
     orders = j.get("orderIds") or []
     write = j["type"] in ("FILE_NEW", "REFILE", "FOLLOW_UP", "ASK_ORDER_LIST", "REPLY")
     live = j.get("mode") == "LIVE"
     body_file = BODY_DIR / f"adj-{jid}.txt"
+    steps_file = BODY_DIR / f"adj-{jid}.steps.txt"
+    deadline = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=24)
     report = f"python3 scripts/adjustments_recovery_bridge.py report {jid} --token {j['claimToken']}"
     lines = [
         "---",
@@ -197,7 +212,7 @@ def task_text(j):
         f'topic: "telegram:{TOPIC}"',
         "model: opus",
         f"priority: {2 if write else 4}",
-        f'deadline: "{(j.get("dueAt") or "")[:19]}Z"',
+        f'deadline: "{deadline.isoformat().replace("+00:00", "Z")}"',
         'not_before: ""',
         "agent: jackie",
         'requested_by: "модуль /adjustments (решатель возврата штрафов, план Владимира 16.12)"',
@@ -227,8 +242,9 @@ def task_text(j):
         lines += [
             "1. Preflight: VPS Salutem, вход в Seller Central Salutem подтверждён на странице (имя аккаунта), чужая RDP-сессия не выбивается.",
             "2. Precheck: Case Log → поиск по каждому заказу. Если по этим заказам уже есть кейс, созданный ПОСЛЕ " + (j.get("parentCaseId") or "—") + " и открытый, — не подавать, отчёт BLOCKED с номером найденного кейса.",
-            "3. Help → Get Support → Selling on Amazon → Shipping / Buy Shipping → Carrier adjustment dispute (или Other → Email). Канал: Email.",
-            f"4. Тема — из задания; описание — содержимое `{body_file}` целиком. Проверь sha256 вставленного текста: `sha256sum {body_file}` = {j.get('bodySha256')}.",
+            "3. Help → Get Support → Selling on Amazon → Shipping / Buy Shipping → Carrier adjustment dispute; если такого пункта нет — «My issue is not listed». Канал: Email.",
+            f"4. Описание — содержимое `{body_file}` целиком. Обязательное поле «What steps have you taken already?» — содержимое `{steps_file}` целиком. Поле темы, если оно есть, — тема из задания; если поля темы нет, пропустить.",
+            "   Если буфер RDP не работает — набрать текст печатью (ss_hands type), затем сверить по скриншоту поля, что текст совпадает с файлом полностью (начало, суммы, номера заказов, конец). sha в отчёте тогда не указывать.",
             "5. Скриншот заполненной формы до отправки.",
             "6. " + ("Отправить (Send) ОДИН раз." if live else "НЕ отправлять: режим stop-before-send. Отчёт STOPPED_BEFORE_SUBMIT со скриншотом формы."),
             "7. " + ("Case Log: найти новый кейс, записать номер, скриншот Case Log с номером." if live else "Закрыть форму без отправки."),
@@ -237,7 +253,7 @@ def task_text(j):
         lines += [
             "1. Preflight как обычно (VPS Salutem, аккаунт Salutem на странице).",
             f"2. Case Log → кейс {j.get('caseId')}. Если кейс закрыт и Reply недоступен — отчёт BLOCKED «кейс закрыт» (модуль переподаст сам).",
-            f"3. Reply: вставить текст из `{body_file}` целиком, проверить sha256.",
+            f"3. Reply: вставить текст из `{body_file}` целиком (при неработающем буфере — печатью, со сверкой по скриншоту).",
             "4. Скриншот перед отправкой.",
             "5. " + ("Send ОДИН раз, скриншот кейса с нашим ответом." if live else "НЕ отправлять (stop-before-send): отчёт STOPPED_BEFORE_SUBMIT со скриншотом."),
         ]
@@ -278,6 +294,7 @@ def cmd_jobs(limit=1):
         if j.get("body"):
             bf = BODY_DIR / f"adj-{j['id']}.txt"
             bf.write_text(j["body"], encoding="utf-8")
+            (BODY_DIR / f"adj-{j['id']}.steps.txt").write_text(steps_text(j), encoding="utf-8")
             if j.get("bodySha256") and hashlib.sha256(j["body"].encode()).hexdigest() != j["bodySha256"]:
                 log(f"jobs: хеш текста {j['id']} не совпал — задание не ставлю")
                 continue
@@ -328,6 +345,10 @@ def main():
         return cmd_inbound() or rc
     if cmd == "jobs":
         return cmd_jobs()
+    if cmd == "cancel":
+        res = api("POST", f"/api/adjustments/jobs/{sys.argv[2]}/cancel", {"reason": " ".join(sys.argv[3:]) or "отменено"})
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if cmd == "report":
         return cmd_report(sys.argv[2:])
     if cmd == "digest":

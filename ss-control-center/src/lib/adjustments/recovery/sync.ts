@@ -12,7 +12,7 @@ import { prisma } from "@/lib/prisma";
 import { originFor } from "@/lib/adjustments/submission-origin";
 import { caseList, parseLedgerFiles, type CreditRow, type LedgerFiles, type PenaltyRow, type QueueRow, type SourceInfo } from "./ledger";
 import { attributeCredits, deriveCases, effectiveState, type DerivedCase } from "./model";
-import { caseNextAction, planJobs, backlog } from "./engine";
+import { caseNextAction, planJobs, backlog, etDay } from "./engine";
 import { parseStatus } from "./status";
 
 const DAY = 86400_000;
@@ -196,7 +196,7 @@ export async function buildModel(storeId: string) {
 
 export async function rebuildModel(storeId: string, now = new Date()) {
   const m = await buildModel(storeId);
-  const today = isoDay(now);
+  const today = etDay(now);
   const amount = new Map(m.penalties.map((p) => [p.transactionId, p.amountCents]));
   const credited = m.attribution.creditedByTx;
 
@@ -312,7 +312,11 @@ export async function runEngine(storeId: string, now = new Date(), model?: Await
     if (!["HARVEST_AUDIT", "VERIFY_PAYMENTS", "ASK_ORDER_LIST"].includes(j.type)) for (const t of JSON.parse(j.transactions) as string[]) busyTransactions.add(t);
     if (j.caseId) busyCases.add(j.caseId);
   }
-  const dayStart = new Date(`${isoDay(now)}T00:00:00Z`);
+  // Начало суток ET: потолки дня считаются по времени владельца, не по UTC.
+  const etToday = etDay(now);
+  // Полночь ET = 04:00Z летом (EDT) или 05:00Z зимой (EST).
+  const edt = new Date(`${etToday}T04:00:00Z`);
+  const dayStart = etDay(edt) === etToday ? edt : new Date(`${etToday}T05:00:00Z`);
   const [newCases, followUps] = await Promise.all([
     prisma.adjustmentJob.count({ where: { storeId, type: { in: SUBMIT_TYPES }, createdAt: { gte: dayStart } } }),
     prisma.adjustmentJob.count({ where: { storeId, type: { in: ["FOLLOW_UP", "ASK_ORDER_LIST"] }, createdAt: { gte: dayStart } } }),
@@ -340,6 +344,7 @@ export async function runEngine(storeId: string, now = new Date(), model?: Await
         subject: j.subject,
         body: j.body,
         bodySha256: j.bodySha256,
+        stepsTaken: j.stepsTaken ?? null,
         dueAt: new Date(j.dueAt),
         priority: j.priority,
         mode: SUBMIT_TYPES.includes(j.type) || ["FOLLOW_UP", "ASK_ORDER_LIST", "REPLY"].includes(j.type) ? mode : "LIVE",

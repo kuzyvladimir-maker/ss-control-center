@@ -20,7 +20,7 @@ import { createHash } from "node:crypto";
 import type { PenaltyRow } from "./ledger";
 import type { AttributionResult, DerivedCase, DerivedRow } from "./model";
 import { effectiveState } from "./model";
-import { composeDisputeText, composeFollowUp, groundFor, type GroundLine, type Pattern } from "./grounds";
+import { composeDisputeText, composeFollowUp, composeStepsTaken, groundFor, type GroundLine, type Pattern } from "./grounds";
 
 export type JobType = "FILE_NEW" | "REFILE" | "FOLLOW_UP" | "REPLY" | "HARVEST_AUDIT" | "VERIFY_PAYMENTS" | "ASK_ORDER_LIST";
 
@@ -38,6 +38,7 @@ export interface ProposedJob {
   subject: string | null;
   body: string | null;
   bodySha256: string | null;
+  stepsTaken?: string | null;
   dueAt: string; // ISO
   priority: number;
   reason: string; // по-русски, для панели
@@ -57,6 +58,8 @@ export const LIMITS = {
 const DAY = 86400_000;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+/** Календарный день по времени ET — сутки владельца и Amazon US, а не UTC. */
+export const etDay = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
 
 export function addBusinessDays(day: string, n: number): string {
   const d = new Date(`${day}T12:00:00Z`);
@@ -112,7 +115,7 @@ export function chunkLines<T extends { orderId: string | null; amountCents: numb
 
 export function planJobs(input: EngineInput): ProposedJob[] {
   const { penalties, derived, attribution, now } = input;
-  const today = isoDay(now);
+  const today = etDay(now);
   const pen = new Map(penalties.map((p) => [p.transactionId, p]));
   const rowInfo = new Map(derived.rows.map((r) => [r.transactionId, r]));
   const eff = new Map(
@@ -169,6 +172,7 @@ export function planJobs(input: EngineInput): ProposedJob[] {
         subject: text.subject,
         body: text.body,
         bodySha256: sha(text.body),
+        stepsTaken: composeStepsTaken({ lines: chunk.map(line), previousCases: prev, attemptNo }),
         dueAt: now.toISOString(),
         priority: autoClosed ? 10 : 20,
         reason: `${autoClosed ? "кейс закрыт без ответа" : "отказ"} по ${prev.at(-1) ?? "?"} → попытка ${attemptNo}, довод «${ground.title}»`,
@@ -212,6 +216,7 @@ export function planJobs(input: EngineInput): ProposedJob[] {
         subject: text.subject,
         body: text.body,
         bodySha256: sha(text.body),
+        stepsTaken: composeStepsTaken({ lines: chunk.map(line), previousCases: [], attemptNo: 1 }),
         dueAt: now.toISOString(),
         priority: 30,
         reason: `не подано: ${chunk.length} строк, довод «${ground.title}»`,

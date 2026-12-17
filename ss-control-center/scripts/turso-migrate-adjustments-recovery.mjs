@@ -83,6 +83,22 @@ for (const stmt of statements) {
   console.log(`✓ ${head}`);
 }
 
+// Колонки, добавленные позже (17.12.2026): ADD COLUMN только если её нет.
+const LATER_COLUMNS = [["AdjustmentJob", "stepsTaken", "TEXT"]];
+for (const [table, col, type] of LATER_COLUMNS) {
+  const info = await exec(`PRAGMA table_info("${table}")`);
+  if (info.rows.some((r) => String(r.name) === col)) {
+    console.log(`· ${table}.${col} — уже есть`);
+    continue;
+  }
+  const stmt = `ALTER TABLE "${table}" ADD COLUMN "${col}" ${type}`;
+  if (dryRun) console.log(`[dry-run] ${stmt}`);
+  else {
+    await exec(stmt);
+    console.log(`+ ${table}.${col}`);
+  }
+}
+
 if (!dryRun) {
   const t = await exec(
     `SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'AdjustmentLedger%' OR name IN ('AdjustmentCase','AdjustmentCaseLine','AdjustmentCaseEvent','AdjustmentCreditAllocation','AdjustmentJob','AdjustmentKpiSnapshot'))`
