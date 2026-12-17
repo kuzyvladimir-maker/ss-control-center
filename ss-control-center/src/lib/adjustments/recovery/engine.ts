@@ -257,11 +257,13 @@ export function planJobs(input: EngineInput): ProposedJob[] {
 
     if (probableLines.length) {
       const body = composeFollowUp(c.caseId, "ORDER_LIST", { totalCents: 0, orders: [...new Set(probableLines.map((l) => l.orderId ?? "?"))].slice(0, 40) });
+      // Закрытый кейс: Reply недоступен — спрашиваем новым Email-кейсом со ссылкой на него.
+      const closed = c.status === "AUTO_CLOSED" || c.status === "DENIED";
       jobs.push({
         type: "ASK_ORDER_LIST",
-        dedupeKey: `ASK_ORDER_LIST:${input.storeId}:${c.caseId}`,
-        caseId: c.caseId,
-        parentCaseId: null,
+        dedupeKey: `ASK_ORDER_LIST:${input.storeId}:${c.caseId}${closed ? ":new" : ""}`,
+        caseId: closed ? null : c.caseId,
+        parentCaseId: closed ? c.caseId : null,
         pattern: c.pattern,
         groundKey: null,
         attemptNo: null,

@@ -78,6 +78,13 @@ export async function reportJob(id: string, r: JobReport) {
   }
   if (r.outcome === "BLOCKED" || r.outcome === "UNKNOWN_RESULT") {
     await prisma.adjustmentJob.update({ where: { id }, data: { status: r.outcome, resultNote: note, evidenceRef: r.evidenceRef ?? j.evidenceRef } });
+    // Кейс закрыт и Reply недоступен: отмечаем кейс закрытым и освобождаем
+    // строки — решатель переподаст их новым кейсом (приказ 07.11).
+    if (r.outcome === "BLOCKED" && j.caseId && WRITE_TYPES.has(j.type) && !SUBMIT_TYPES.has(j.type) && isClosedNote(r.note ?? "")) {
+      await markCaseClosed(j.storeId, j.caseId, `job:${j.id}`, r.note ?? "");
+      await cancelJob(id, "кейс закрыт — строки вернутся решателю");
+      return { status: "CANCELLED", caseClosed: true };
+    }
     return { status: r.outcome };
   }
 
@@ -122,6 +129,17 @@ export async function reportJob(id: string, r: JobReport) {
     }
   }
   return { status: "DONE" };
+}
+
+export function isClosedNote(note: string) {
+  return /закрыт|closed|reply (нет|недоступ)|no reply|answered/i.test(note);
+}
+
+async function markCaseClosed(storeId: string, caseId: string, ref: string, note: string) {
+  const c = await prisma.adjustmentCase.findUnique({ where: { storeId_caseId: { storeId, caseId } } });
+  if (!c) return;
+  await prisma.adjustmentCase.update({ where: { id: c.id }, data: { status: "AUTO_CLOSED", statusSource: c.statusSource === "IMPORT" ? "INBOUND" : c.statusSource, nextActionType: "REFILE", nextActionAt: new Date() } });
+  await addCaseEvent(c.id, { type: "AUTO_CLOSED", messageRef: ref, summary: `исполнитель: ${note}`.slice(0, 300), sourceType: "JOB" });
 }
 
 /**

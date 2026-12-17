@@ -86,6 +86,30 @@ export interface Ground {
 
 const usd = (c: number | null) => (c == null ? "n/a" : `$${(c / 100).toFixed(2)}`);
 
+/**
+ * Текст для Amazon — только ASCII, и переносы строк не склеивают предложения.
+ * Найдено 16.12 на первых формах: исполнитель набирает текст печатью через
+ * RDP, тире теряется («10–20%» стало «1020%»), переносы исчезают
+ * («account.This»). Поэтому: тире/стрелки/кавычки → ASCII, перед каждым
+ * переносом — пробел.
+ */
+export function amazonSafe(text: string): string {
+  const ascii = text
+    .replace(/[\u2013\u2014\u2212]/g, "-")
+    .replace(/\u2192/g, "->")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u00D7/g, "x")
+    .replace(/\u2026/g, "...")
+    .replace(/\u00A0/g, " ")
+    .replace(/[^\x00-\x7F]/g, "");
+  return ascii
+    .split("\n")
+    .map((l) => l.replace(/\s+$/, ""))
+    .map((l, i, arr) => (i < arr.length - 1 && l !== "" ? `${l} ` : l))
+    .join("\n");
+}
+
 /** Факты о нашей упаковке и весе — приказ 30.10, говорить уверенно. */
 const PACKING_FACTS =
   "We ship in factory-made ULINE corrugated boxes of fixed size, and the weight we declare at label purchase already includes a 10–20% margin above the actual packed weight.";
@@ -300,7 +324,7 @@ export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: Ground
     "Salutem Solutions LLC",
   ].join("\n");
   void pattern;
-  return { subject, body, totalCents: total };
+  return { subject: amazonSafe(subject), body: amazonSafe(body), totalCents: total };
 }
 
 /** Текст для поля «What steps have you taken already?» формы Seller Support. */
@@ -308,10 +332,15 @@ export function composeStepsTaken(ctx: GroundContext): string {
   const prev = ctx.previousCases.length
     ? ` We raised these charges before in case${ctx.previousCases.length > 1 ? "s" : ""} ${ctx.previousCases.join(", ")}; the decision did not explain the charge, so we are submitting a new request with a different basis.`
     : "";
-  return `We reviewed each adjustment in Payments and Transaction Details, compared the label we purchased through Buy Shipping with the carrier billing, and confirmed our packaging and declared weight.${prev}`;
+  return amazonSafe(`We reviewed each adjustment in Payments and Transaction Details, compared the label we purchased through Buy Shipping with the carrier billing, and confirmed our packaging and declared weight.${prev}`);
 }
 
 export function composeFollowUp(caseId: string, kind: "STATUS" | "APPROVED_NO_CREDIT" | "ORDER_LIST", ctx: { totalCents: number; since?: string | null; orders?: string[] }): { subject: string; body: string } {
+  const r = composeFollowUpRaw(caseId, kind, ctx);
+  return { subject: amazonSafe(r.subject), body: amazonSafe(r.body) };
+}
+
+function composeFollowUpRaw(caseId: string, kind: "STATUS" | "APPROVED_NO_CREDIT" | "ORDER_LIST", ctx: { totalCents: number; since?: string | null; orders?: string[] }): { subject: string; body: string } {
   if (kind === "APPROVED_NO_CREDIT") {
     return {
       subject: `Case ${caseId}: approved credit not received`,

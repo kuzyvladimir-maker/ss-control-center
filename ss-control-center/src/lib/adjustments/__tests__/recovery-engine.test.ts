@@ -110,3 +110,19 @@ test("inbound mail classification", () => {
   assert.equal(classifyReply("This case has been resolved due to no response from you."), "AUTO_CLOSED");
   assert.equal(agentName("Some text.\n\nThanks,\nKarthik R.\n"), "Karthik R.");
 });
+
+test("amazonSafe: ASCII only, line breaks never glue sentences", async () => {
+  const { amazonSafe } = await import("../recovery/grounds");
+  const out = amazonSafe("a 10–20% margin → ok’s\naccount.\nThis");
+  assert.ok(/^[\x00-\x7F]*$/.test(out));
+  assert.ok(out.includes("10-20%"));
+  assert.equal(out.replace(/\n/g, ""), "a 10-20% margin -> ok's account. This");
+});
+
+test("generated dispute texts are ASCII", { skip: !existsSync(SNAP) }, () => {
+  const { L, derived, attribution } = model();
+  const jobs = planJobs({ storeId: "store1", penalties: L.penalties, derived, attribution, now: NOW, busyTransactions: new Set(), busyCases: new Set(), createdToday: { newCases: -1e9, followUps: -1e9 } });
+  for (const j of jobs) {
+    for (const t of [j.body, j.subject, j.stepsTaken]) if (t && j.type !== "HARVEST_AUDIT" && j.type !== "VERIFY_PAYMENTS") assert.ok(/^[\x00-\x7F]*$/.test(t), `${j.dedupeKey}: non-ASCII`);
+  }
+});
