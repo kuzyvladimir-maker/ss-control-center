@@ -168,10 +168,17 @@ def newer_approval_replaces_claim(task, state):
     )):
         return False
     if state.get('phase') == 'cleared':
+        # The field was proven empty and the tab closed, with no permit asked for:
+        # nothing can have been sent, whether the text had landed (readbackMatched)
+        # or never did (18.12.2026, a hung VPS clipboard). The Hub accepts the same
+        # report; without this a lost acknowledgement left the owner's fresh
+        # "Try auto-send again" unclaimed for good.
+        timings = result.get('timings') if isinstance(result.get('timings'), dict) else {}
+        landed = result.get('readbackMatched') is True
         return (state.get('draftPossible') is False and report.get('outcome') == 'FAILED'
                 and result.get('phase') == 'fill' and result.get('fieldEmpty') is True
-                and result.get('tabClosed') is True and result.get('readbackMatched') is True
-                and result.get('cleanupErrors') == [])
+                and result.get('tabClosed') is True and result.get('cleanupErrors') == []
+                and (landed or ('readbackMatched' not in result and 'paste_verified' not in timings)))
     before_paste = ('preflight', 'focus', 'locate', 'precheck', 'thread_verified',
                     'write_visible', 'write_clicked', 'composer_open')
     return (state.get('phase') in before_paste and not state.get('pasteEverArmed')

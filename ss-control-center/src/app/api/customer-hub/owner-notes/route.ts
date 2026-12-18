@@ -2,8 +2,8 @@
  * Relay endpoint for the owner's notifications (owner, 2026-11-29: the command
  * center notifies him itself, no agent in between).
  *
- * GET  → what is owed right now: one plain-text note per ready card and, at a
- *        reminder hour, the digest. The relay on the agent server
+ * GET  → what is owed right now: one plain-text note per ready card, one per
+ *        approved reply that did not go out, and, at a reminder hour, the digest. The relay on the agent server
  *        (ops/customer-service/owner-notify.py — a cron script, no model)
  *        posts each text to the Customer Hub topic as is.
  * POST → { sent: [{ cardId, telegramMessageId }], digestKey? } marks them
@@ -14,7 +14,7 @@
  */
 import { verifyJackieAuth } from "@/lib/jackie-mcp/registry";
 import { markPublished } from "@/lib/customer-hub/cs-cards";
-import { digestDue, markDigestSent, pendingNotes } from "@/lib/customer-hub/owner-notify";
+import { SEND_ALERT_PREFIX, digestDue, markDigestSent, markSendAlertDelivered, pendingNotes } from "@/lib/customer-hub/owner-notify";
 
 export const maxDuration = 60;
 
@@ -34,7 +34,9 @@ export async function POST(request: Request) {
   for (const s of Array.isArray(body.sent) ? body.sent : []) {
     if (!s?.cardId) continue;
     try {
-      await markPublished(s.cardId, String(s.telegramMessageId || "relay"));
+      // A note about a reply that did not go out carries its own key, not a card.
+      if (s.cardId.startsWith(SEND_ALERT_PREFIX)) await markSendAlertDelivered(s.cardId);
+      else await markPublished(s.cardId, String(s.telegramMessageId || "relay"));
       marked.push(s.cardId);
     } catch (e) {
       errors.push(`${s.cardId}: ${e instanceof Error ? e.message : String(e)}`);

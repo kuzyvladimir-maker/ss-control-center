@@ -61,9 +61,13 @@ if [[ "${1:-}" == _run_rdp ]]; then
   # $RDP_LOG (the password is passed as an argument only, never logged).
   ts() { while IFS= read -r line; do printf '%s %s\n' "$(date -Is)" "$line"; done; }
   printf '%s xfreerdp starting -> %s as %s\n' "$(date -Is)" "$SS_VPS_TAILSCALE_IP" "$SS_VPS_USER" | tee -a "$RDP_LOG" >&2
+  # T-088 only. Allow a stalled TCP connection to resume without starting a second session.
+  rdp_timeout=()
+  if [[ ${SS_SCREEN_OWNER:-} == jackie-t088-* ]]; then rdp_timeout=(/timeout:45000); fi
+
   set +e
   /usr/bin/xfreerdp /v:"$SS_VPS_TAILSCALE_IP" /u:"$SS_VPS_USER" /p:"$SS_VPS_PASS" /cert:fingerprint:sha256:ff:ed:d8:0e:08:ee:13:d0:ab:30:af:4a:96:9e:4b:76:8f:11:63:85:35:32:d3:b4:7b:02:7e:59:d6:a6:c1:bf \
-    /size:1366x768 /bpp:32 +clipboard -themes -wallpaper -auto-reconnect /log-level:ERROR \
+    /size:1366x768 /bpp:32 +clipboard -themes -wallpaper -auto-reconnect "${rdp_timeout[@]}" /log-level:ERROR \
     /drive:uploads,/root/.openclaw/workspace/media 2> >(ts | tee -a "$RDP_LOG" >&2)
   rc=$?
   set -e
@@ -135,7 +139,8 @@ case "$cmd" in
   shot) lease_check; f="${1:-/tmp/ss_shot.png}"; import -window root "$f" && echo "$f" ;;
   click) lease_check; xdotool mousemove "$1" "$2" click 1; echo "click $1 $2" ;;
   dclick) lease_check; xdotool mousemove "$1" "$2" click --repeat 2 --delay 120 1; echo "dclick $1 $2" ;;
-  type) lease_check; xdotool type --delay 40 "$1"; echo typed ;;
+  # "--": a line of the reply may start with a dash ("- the outer box"); without it xdotool reads the text as an option and fails (18.12.2026).
+  type) lease_check; xdotool type --delay 40 -- "$1"; echo typed ;;
   key) lease_check; xdotool key "$@"; echo "key $*" ;;
   scroll)
     lease_check

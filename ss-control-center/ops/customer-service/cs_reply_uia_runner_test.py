@@ -123,9 +123,13 @@ class RunnerSchedulingTest(unittest.TestCase):
         cleared = dict(phase='cleared', pasteEverArmed=True, draftPossible=False,
                        report={'outcome': 'FAILED', 'result': {'phase': 'fill', 'fieldEmpty': True,
                                'tabClosed': True, 'readbackMatched': True, 'cleanupErrors': []}})
+        # 18.12.2026: the text never landed (hung clipboard), the field was proven empty.
+        never_landed = dict(phase='cleared', pasteEverArmed=True, draftPossible=False,
+                            report={'outcome': 'FAILED', 'result': {'phase': 'fill', 'fieldEmpty': True, 'tabClosed': True,
+                                    'cleanupErrors': [], 'timings': {'paste_intent': 80.0, 'cleared': 120.0}}})
         self.state_dir.mkdir()
-        for prior in [old, dict(old, **cleared)]:
-            with self.subTest(phase=prior['phase']):
+        for prior in [old, dict(old, **cleared), dict(old, **never_landed)]:
+            with self.subTest(phase=prior['phase'], landed='readbackMatched' in str(prior)):
                 sender.save(self.state_dir / 'same.json', prior)
                 with patch.object(runner, 'hub', side_effect=[[task], sender.Refused('cs_task_claim_refused')]), \
                      patch.object(runner, 'screen_free', return_value=True), patch.object(sender, 'execute') as execute:

@@ -52,7 +52,9 @@ Open follow-ups: verify step `message_layout` refusal; owner decision on
 auto-retry after a paste that never landed.
 
 Related: [[customer-hub-send-recovery-2026-11-30]],
-[[customer-hub-vps-reply-executor-2026-11-29]], [[customer-hub]].
+[[customer-hub-vps-reply-executor-2026-11-29]], [[customer-hub]]. The clipboard's real
+cause and the automatic repeat that replaced the position above:
+[[customer-hub-send-line-audit-2026-12-18]].
 
 ## Bill's reply, 2026-12-16 evening
 

@@ -62,9 +62,53 @@ def norm(text):
 
 READBACK_TRIES = 6
 READBACK_PAUSE = 0.5
-PASTE_ROUNDS = 3
 TYPE_CHUNK = 200
 CLIPBOARD_SYNC_PAUSE = 1.5
+# How the approved text gets into the reply field, in this order. Each next way
+# is tried only after the field is proven empty again; the exact hash of the
+# read-back text stays the only way on to Send.
+#   paste                          Ctrl+V of the text the RDP client carries over;
+#   paste_after_clipboard_restart  10–18.12.2026 the Windows side of that clipboard
+#                                  (rdpclip.exe on the VPS) hung and every paste put
+#                                  ANOTHER task's text into the buyer's field: restart
+#                                  that helper and paste once more;
+#   type                           key by key, for when the clipboard stays broken.
+FILL_METHODS = ('paste', 'paste_after_clipboard_restart', 'type')
+# rdpclip.exe must start inside the interactive session: a one-off task of the
+# user who owns that session, removed again whatever happens. Only the helper of
+# that one session is stopped and counted; nothing else on the VPS is touched.
+RDPCLIP_RESTART = (
+    "$ErrorActionPreference='Stop';"
+    "$x=@(Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\");"
+    "$s=@($x | Select-Object -ExpandProperty SessionId -Unique);"
+    "if($s.Count -ne 1){'rdpclip=sessions'+$s.Count;return};"
+    "$s=$s[0];"
+    "$o=Invoke-CimMethod -InputObject $x[0] -MethodName GetOwner;"
+    "if(-not $o.User){'rdpclip=owner';return};"
+    "$u=$o.Domain+'\\'+$o.User;"
+    "Get-Process rdpclip -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $s} | Stop-Process -Force;"
+    "Start-Sleep -Milliseconds 800;"
+    "$a=New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\\rdpclip.exe');"
+    "$p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited;"
+    "$n=-1;"
+    "try{"
+    "Unregister-ScheduledTask -TaskName 'SSCC-RdpClip' -Confirm:$false -ErrorAction SilentlyContinue;"
+    "Register-ScheduledTask -TaskName 'SSCC-RdpClip' -Action $a -Principal $p | Out-Null;"
+    "Start-ScheduledTask -TaskName 'SSCC-RdpClip';"
+    "Start-Sleep -Seconds 3;"
+    "$n=@(Get-Process rdpclip -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $s}).Count"
+    "}finally{"
+    "Unregister-ScheduledTask -TaskName 'SSCC-RdpClip' -Confirm:$false -ErrorAction SilentlyContinue"
+    "};"
+    "'rdpclip='+$n"
+)
+# A clipboard that could not even be loaded is a reason to try the next way, not to give up.
+CLIPBOARD_ERRORS = ('clipboard_not_set', 'clipboard_tool_failed', 'clipboard_tool_timeout')
+
+
+def typable(text):
+    """Keys the RDP keyboard carries faithfully: plain ASCII and line breaks."""
+    return all(ch == '\n' or ' ' <= ch <= '~' for ch in norm(text))
 
 
 def readback_diff(got, want):
@@ -122,6 +166,18 @@ def failure_result(state):
 def error_code(error):
     if isinstance(error, Refused):
         return str(error)
+    if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        # Name the step that failed, never its arguments (they can be the reply text).
+        # 18.12.2026 a bare "CalledProcessError" hid that typing a line starting
+        # with a dash was what broke.
+        command = error.cmd if isinstance(error.cmd, (list, tuple)) else []
+        tool = Path(str(command[0])).name if command else ''
+        verb = str(command[1]) if len(command) > 1 else ''
+        kind = 'failed' if isinstance(error, subprocess.CalledProcessError) else 'timeout'
+        if tool == 'ss_hands.sh' and re.fullmatch(r'[a-z]{1,10}', verb):
+            return f'hands_{kind}:{verb}'
+        if tool == 'xclip':
+            return f'clipboard_tool_{kind}'
     if isinstance(error, ValueError) and re.fullmatch(
         r'UIA (?:refused: [a-z_]+|result invalid: [a-z ]+|WinRM command (?:unavailable|failed)|'
         r'request expired without a current result|reader is already in use)', str(error)
@@ -364,15 +420,33 @@ class Desktop:
         self.hands('key', 'ctrl+v')
         time.sleep(0.8)
 
-    def type_text(self, body):
+    def restart_clipboard_helper(self):
+        """Restart rdpclip.exe on the VPS: the Windows half of the RDP clipboard."""
+        self.guard()
+        result = worker.winrm_session().run_ps(RDPCLIP_RESTART)
+        answer = result.std_out.decode('ascii', errors='replace').strip().splitlines()
+        require(result.status_code == 0 and answer and answer[-1].strip() == 'rdpclip=1',
+                'clipboard_helper_restart_failed')
+        time.sleep(2)
+        self.guard()
+
+    def type_text(self, body, before):
         """Type the reply key by key, for when the VPS clipboard will not take it.
-        Line breaks are Shift+Enter: a new line in the composer, never a submit."""
+        Line breaks are Shift+Enter: a new line in the composer, never a submit.
+        before(typed) is the caller's last look at the field before every single
+        keyboard step: keys never go out on the strength of an older reading."""
+        typed = ''
         for index, line in enumerate(norm(body).split('\n')):
             if index:
+                before(typed)
                 self.hands('key', 'shift+Return')
+                typed += '\n'
             # Short pieces: one hands call has a 40 s limit at 40 ms a key.
             for start in range(0, len(line), TYPE_CHUNK):
-                self.hands('type', line[start:start + TYPE_CHUNK])
+                piece = line[start:start + TYPE_CHUNK]
+                before(typed)
+                self.hands('type', piece)
+                typed += piece
         time.sleep(0.8)
 
     def clear(self):
@@ -581,6 +655,36 @@ class Reply:
         self.result['fieldEmpty'] = True
         self.mark('cleared', draftPossible=False)
 
+    def empty_focused_field(self):
+        """The reply field, focused and proven empty — or None when it cannot be emptied."""
+        snap = self.scoped('composer', foreground=True)
+        field = snap['reply']['field']
+        if not field['focused']:
+            self.desktop.click(field)
+            snap = self.scoped('composer', foreground=True)
+        require(snap['reply']['field']['focused'], 'clear_focus_unproven')
+        if snap['reply']['value'] != '':
+            self.desktop.clear()
+            # Clearing can move the focus: read again with Chrome in front and
+            # take the field back before anything else is keyed.
+            snap = self.scoped('composer', foreground=True)
+            if snap['reply']['value'] == '' and not snap['reply']['field']['focused']:
+                self.desktop.click(snap['reply']['field'])
+                snap = self.scoped('composer', foreground=True)
+        if snap['reply']['value'] != '':
+            return None
+        require(snap['reply']['field']['focused'], 'clear_focus_unproven')
+        return snap
+
+    def typing_check(self, typed):
+        """The last look before more keys go out: this conversation in front, the reply
+        field focused and holding exactly what has been typed so far. Keys that are
+        landing anywhere else stop after one piece."""
+        snap = self.scoped('composer', foreground=True)
+        reply = snap['reply']
+        require(reply['field']['focused'], 'type_focus_unproven')
+        require(norm(reply['value'] or '').rstrip() == typed.rstrip(), 'type_progress_mismatch')
+
     def open_composer(self):
         self.mark('preflight')
         require(self.permit is None or self.switch() == self.mode, 'mode_changed')
@@ -631,32 +735,54 @@ class Reply:
         snap, field = self.fit_control('composer', snap, 'field')
         require(snap['reply']['value'] == '', 'composer_not_empty')
         self.desktop.click(field)
-        self.desktop.prepare_paste(self.body)
+        clipboard_error = None
+        try:
+            self.desktop.prepare_paste(self.body)
+        except Exception as exc:
+            # Nothing has been keyed yet. A clipboard that could not be loaded
+            # leaves the other two ways; anything else stops here as before.
+            clipboard_error = error_code(exc)
+            if clipboard_error not in CLIPBOARD_ERRORS:
+                raise
         snap = self.scoped('composer', foreground=True)
         self.precheck(snap)
         require(snap['reply']['value'] == '' and snap['reply']['field']['focused'], 'paste_focus_unproven')
         require(self.permit is None or self.switch() == self.mode, 'mode_changed')
         self.mark('paste_intent', draftPossible=True, pasteEverArmed=True)
         # Read back until the field holds exactly the approved text; the exact
-        # hash stays the only way past this step. A wrong text in the field
-        # (stale Windows clipboard, 15–16.12.2026) is cleared and the approved
-        # one typed instead. Nothing is sent from this step.
+        # hash stays the only way past this step. A wrong text in the field is
+        # cleared, the field proven empty, and the next way of entering the
+        # text is tried (FILL_METHODS). Nothing is sent from this step.
         want = sha(norm(self.body))
-        diags = []
-        for paste_round in range(PASTE_ROUNDS):
-            if paste_round:
-                field = snap['reply']['field']
-                if not field['focused']:
-                    self.desktop.click(field)
-                    snap = self.scoped('composer', foreground=True)
-                require(snap['reply']['field']['focused'], 'clear_focus_unproven')
-                self.desktop.clear()
-                snap = self.scoped('composer')
-                if snap['reply']['value'] != '':
+        trace = self.result.setdefault('fillTrace', [])
+        diags = self.result.setdefault('readbackDiag', [])
+        got = ''
+        for method in FILL_METHODS:
+            step = dict(method=method)
+            trace.append(step)
+            if method == 'paste' and clipboard_error:
+                step['skipped'] = clipboard_error
+                continue
+            if method != 'paste':
+                if self.empty_focused_field() is None:
+                    step['skipped'] = 'field_not_empty'
                     break  # the normal cleanup below decides what is left in the field
-                # 16.12.2026 the Windows clipboard kept another task's text even
-                # after a proven X clipboard: type the approved text instead.
-                self.desktop.type_text(self.body)
+            if method == 'paste_after_clipboard_restart':
+                try:
+                    self.desktop.restart_clipboard_helper()
+                    self.desktop.prepare_paste(self.body)
+                    snap = self.scoped('composer', foreground=True)
+                    require(snap['reply']['value'] == '' and snap['reply']['field']['focused'], 'paste_focus_unproven')
+                except Exception as exc:
+                    if str(exc) == 'terminated':
+                        raise
+                    step['skipped'] = error_code(exc)
+                    continue
+            if method == 'type':
+                if not typable(self.body):
+                    step['skipped'] = 'not_typable'
+                    continue
+                self.desktop.type_text(self.body, self.typing_check)
             else:
                 self.desktop.paste()
             for attempt in range(READBACK_TRIES):
@@ -667,10 +793,11 @@ class Reply:
                 if attempt + 1 < READBACK_TRIES:
                     time.sleep(READBACK_PAUSE)
             if sha(got) == want:
+                step['matched'] = True
                 break
             diags.append(readback_diff(got, norm(self.body)))
-        if diags:
-            self.result['readbackDiag'] = diags
+        if not diags:
+            self.result.pop('readbackDiag')
         require(sha(got) == want, 'readback_hash_mismatch')
         self.result['readbackMatched'] = True
         self.mark('paste_verified')

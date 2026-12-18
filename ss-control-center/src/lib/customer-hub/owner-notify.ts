@@ -12,6 +12,9 @@ import { sendTelegramMessageTo } from "@/lib/telegram";
 import { markPublished, pendingCards } from "./cs-cards";
 import { openThreads } from "./inbox-watch";
 import { caseEvidence, loadQueueSources } from "./case-queue";
+import { isAutoSend, nothingSent } from "./cs-tasks";
+import { ACTIVE_CS_STORES } from "./config";
+import { SEND_APPROVAL_TTL_H } from "./send-verification";
 
 /** Project group «GitHub · ss-control-center», topic 42 (Customer Hub). Not secrets. */
 const CS_CHAT_ID = process.env.TELEGRAM_CS_CHAT_ID || "-1003924739153";
@@ -103,10 +106,118 @@ export function cardNoteText(card: PendingCard, buyer: string | null, now = new 
  * them when the hub's own bot cannot. No model is involved on either path.
  */
 export async function pendingNotes(limit = 10): Promise<{ cardId: string; text: string }[]> {
-  const cards = (await pendingCards(limit)) as PendingCard[];
-  if (!cards.length) return [];
+  const [cards, alerts] = await Promise.all([pendingCards(limit) as Promise<PendingCard[]>, pendingSendAlerts()]);
+  if (!cards.length) return alerts;
   const names = await buyerNames(cards.map((c) => c.buyerMessageId));
-  return cards.map((c) => ({ cardId: c.cardId, text: cardNoteText(c, names.get(c.buyerMessageId) ?? null) }));
+  return [...alerts, ...cards.map((c) => ({ cardId: c.cardId, text: cardNoteText(c, names.get(c.buyerMessageId) ?? null) }))];
+}
+
+/**
+ * An approved reply that did not go out (owner, 2026-12-18: «у меня нарисовано,
+ * что отправлено, а по факту не отправлено… уже в который раз»). The hub
+ * repeats a failed attempt by itself; this note is for what is left after
+ * that: the attempts ran out, the result of a Send click stayed unconfirmed,
+ * or the reply has waited too long for the VPS screen. One note per event,
+ * delivered through the same relay as the card notes.
+ */
+export const SEND_ALERT_PREFIX = "send-alert:";
+/** One Setting row per delivered note: two acknowledgements at once cannot overwrite each other. */
+const SEND_ALERT_KEY = "cs_send_alert_v2:";
+/** Nothing older than the day these notes were switched on is reported. */
+const SEND_ALERTS_SINCE = new Date("2026-12-18T15:00:00Z");
+const SEND_ALERT_WINDOW_H = 48;
+/** An approved reply still not sent after this long is worth a note. */
+export const SEND_WAIT_ALERT_MIN = 45;
+/** A pressed Send with no confirmation email from Amazon after this long. */
+export const SEND_UNCONFIRMED_ALERT_MIN = 20;
+
+const SEND_ERROR_RU: [RegExp, string][] = [
+  [/^readback_hash_mismatch$|^clipboard_/, "текст ответа не встал в поле Seller Central"],
+  [/^hands_|^CalledProcessError$|^TimeoutExpired$|^terminated$/, "сбой управления экраном VPS"],
+  [/^UIA /, "экран Seller Central не удалось прочитать"],
+  [/thread_|last_buyer_message_differs|seller_already_last|approved_body_already_present/, "переписка в Seller Central изменилась после утверждения"],
+];
+const sendErrorRu = (error: string | null) => SEND_ERROR_RU.find(([re]) => re.test(error || ""))?.[1] ?? (error ? `код ${error}` : "причина не записана");
+
+export type SendAlertKind = "failed" | "unresolved" | "unconfirmed" | "waiting";
+
+/** The note itself. Pure. */
+export function sendAlertText(kind: SendAlertKind, who: { buyer: string | null; orderId: string | null; messageId: string }, detail: { error?: string | null; minutes?: number } = {}): string {
+  const head = `${who.buyer || "Покупатель"} · ${who.orderId || "без номера заказа"}`;
+  const link = `Открыть в командном центре: ${caseUrl(who.messageId)}`;
+  if (kind === "waiting")
+    return ["Customer Service: утверждённый ответ ЕЩЁ НЕ отправлен", head, `Ждёт отправки уже ${detail.minutes} мин: экран VPS занят другой задачей или отправщик не на связи. Отправится сам, как только экран освободится.`, "Вручную в Seller Central не отправляйте, пока кейс стоит на автоотправке: агент может нажать Send в ту же минуту, и покупатель получит два ответа. Хотите отправить сами — сначала переключите кейс на ручную отправку.", link].join("\n");
+  if (kind === "unconfirmed")
+    return ["Customer Service: отправка не подтверждена", head, `Агент нажал Send ${detail.minutes} мин назад, письмо-подтверждение Amazon не пришло. Повторно не отправляем — проверьте переписку в Seller Central.`, link].join("\n");
+  if (kind === "unresolved")
+    return ["Customer Service: отправка не подтверждена", head, "Попытка оборвалась после разрешения на Send; ушёл ли ответ — неизвестно. Повторно не отправляем — проверьте переписку в Seller Central.", link].join("\n");
+  return ["Customer Service: утверждённый ответ НЕ отправлен", head, `Автоотправка не прошла, покупателю ничего не ушло. Причина: ${sendErrorRu(detail.error ?? null)}.`, "В кейсе: «Try auto-send again» или отправьте вручную.", link].join("\n");
+}
+
+/** When the sender recorded its click on Send — null when no click is on record. */
+function sendClickedAt(resultJson: string | null): Date | null {
+  try {
+    const at = (JSON.parse(resultJson || "{}") as { sendClickedAt?: unknown }).sendClickedAt;
+    const date = typeof at === "string" ? new Date(at) : null;
+    return date && Number.isFinite(date.getTime()) ? date : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function pendingSendAlerts(now = new Date(), db = prisma, namesOf: (ids: string[]) => Promise<Map<string, string | null>> = buyerNames): Promise<{ cardId: string; text: string }[]> {
+  const since = new Date(Math.max(now.getTime() - SEND_ALERT_WINDOW_H * 3600_000, SEND_ALERTS_SINCE.getTime()));
+  // Newest first: old, already reported rows can never push a fresh failure out of the page.
+  const tasks = await db.csTask.findMany({
+    where: { kind: "SEND", storeIndex: { in: ACTIVE_CS_STORES }, status: { in: ["FAILED", "BLOCKED", "UNKNOWN", "QUEUED"] }, updatedAt: { gte: since } },
+    orderBy: { updatedAt: "desc" },
+    take: 200,
+  });
+  const due: { id: string; kind: SendAlertKind; task: (typeof tasks)[number]; minutes?: number }[] = [];
+  for (const t of tasks) {
+    if (!isAutoSend(t)) continue;
+    const minutes = (from: Date | null) => (from ? Math.floor((now.getTime() - from.getTime()) / 60_000) : 0);
+    if (t.status === "FAILED" || t.status === "BLOCKED") {
+      due.push({ id: `${SEND_ALERT_PREFIX}${t.id}:${t.updatedAt.getTime()}:failed`, kind: nothingSent(t) ? "failed" : "unresolved", task: t });
+    } else if (t.status === "UNKNOWN") {
+      if (minutes(t.updatedAt) < SEND_UNCONFIRMED_ALERT_MIN) continue;
+      // "The agent pressed Send" is said only when the click itself is on record;
+      // a claim that died after the permit is reported as unknown.
+      const clicked = sendClickedAt(t.resultJson);
+      due.push({ id: `${SEND_ALERT_PREFIX}${t.id}:${t.updatedAt.getTime()}:unconfirmed`, kind: clicked ? "unconfirmed" : "unresolved", task: t, minutes: clicked ? minutes(clicked) : undefined });
+    } else if (t.approvedAt && minutes(t.approvedAt) >= SEND_WAIT_ALERT_MIN && minutes(t.approvedAt) < SEND_APPROVAL_TTL_H * 60) {
+      // Only a reply still in the queue. One the sender holds right now (CLAIMED) may be
+      // seconds from Send: a note then could make the owner answer by hand on top of it.
+      due.push({ id: `${SEND_ALERT_PREFIX}${t.id}:${t.approvedAt.getTime()}:waiting`, kind: "waiting", task: t, minutes: minutes(t.approvedAt) });
+    }
+  }
+  if (!due.length) return [];
+  const told = await db.setting.findMany({ where: { key: { in: due.map((d) => SEND_ALERT_KEY + d.id) } }, select: { key: true } });
+  const delivered = new Set(told.map((row) => row.key.slice(SEND_ALERT_KEY.length)));
+  const owed = due.filter((d) => !delivered.has(d.id));
+  if (!owed.length) return [];
+  const messages = await db.buyerMessage.findMany({ where: { id: { in: owed.map((d) => d.task.buyerMessageId) } } });
+  const names = await namesOf(messages.map((m) => m.id)).catch(() => new Map<string, string | null>());
+  const out: { cardId: string; text: string }[] = [];
+  for (const d of owed) {
+    const m = messages.find((x) => x.id === d.task.buyerMessageId);
+    // Answered meanwhile (by hand, or Amazon's confirmation arrived): nothing to say.
+    if (!m || m.responseSentAt || m.status === "SENT" || m.status === "RESOLVED") continue;
+    out.push({ cardId: d.id, text: sendAlertText(d.kind, { buyer: names.get(m.id) ?? m.customerName, orderId: d.task.amazonOrderId, messageId: m.id }, { error: d.task.error, minutes: d.minutes }) });
+  }
+  return out;
+}
+
+const SEND_ALERT_ID = /^send-alert:[a-z0-9]{1,40}:\d{1,16}:(?:failed|unconfirmed|waiting)$/;
+
+export async function markSendAlertDelivered(id: string, now = new Date(), db = prisma): Promise<void> {
+  if (!SEND_ALERT_ID.test(id)) throw new Error("not a send alert");
+  const key = SEND_ALERT_KEY + id;
+  const value = now.toISOString();
+  await db.setting.upsert({ where: { key }, create: { key, value }, update: {} });
+  // Rows older than the reporting window can never be asked for again.
+  const stale = new Date(now.getTime() - 2 * SEND_ALERT_WINDOW_H * 3600_000).toISOString();
+  await db.setting.deleteMany({ where: { key: { startsWith: SEND_ALERT_KEY }, value: { lt: stale } } }).catch(() => undefined);
 }
 
 const DIGEST_SENT_KEY = "cs_digest_sent_v1";

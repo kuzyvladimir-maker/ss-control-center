@@ -254,6 +254,22 @@ const TRANSIENT_UI_ERRORS = new Set([
   "interrupted_attempt",
 ]);
 const TECHNICAL_RETRY_SECONDS = [0, 60, 120, 300] as const;
+/**
+ * The approved text did not land in the reply field (or a screen step broke
+ * after the paste was armed), the sender emptied the field and proved it
+ * empty. The owner had to press "Try auto-send again" each time (15, 16 and
+ * 18.12.2026: a hung clipboard helper on the VPS); his instruction of
+ * 18.12.2026 is that an approved reply goes out without a second press. Such
+ * an attempt is repeated on the same approval, this many attempts in all.
+ */
+export const MAX_FILL_ATTEMPTS = 4;
+/** Failures of the screen or of the text entry — never a verdict about the conversation itself. */
+const FILL_RETRY_ERRORS = new Set([
+  ...TRANSIENT_UI_ERRORS,
+  "readback_hash_mismatch", "clipboard_not_set", "clipboard_tool_failed", "clipboard_tool_timeout",
+  "clear_focus_unproven", "type_focus_unproven", "type_progress_mismatch", "chrome_foreground_unproven", "CalledProcessError", "TimeoutExpired", "terminated",
+]);
+const fillRetryable = (error: string) => FILL_RETRY_ERRORS.has(error) || /^hands_(?:failed|timeout):[a-z]{1,10}$/.test(error);
 
 function hasSendOrDraftEvidence(result: Record<string, unknown>) {
   const timings = result.timings;
@@ -419,7 +435,7 @@ export async function claimTask(taskId: string, vps: string, db=prisma, assertOp
   const claimToken = randomUUID();
   const res = await db.csTask.updateMany({
     where: { id: taskId, kind: { not: "INBOX_SCAN" }, status: "QUEUED", storeIndex: { in: ACTIVE_CS_STORES }, updatedAt: target.updatedAt },
-    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date(), resultJson: JSON.stringify({ notAttempted: previous.notAttempted ?? 0, technicalAttempts: previous.technicalAttempts ?? 0 }) },
+    data: { status: "CLAIMED", claimedBy: `${vps}#${claimToken}`, claimedAt: new Date(), resultJson: JSON.stringify({ notAttempted: previous.notAttempted ?? 0, technicalAttempts: previous.technicalAttempts ?? 0, fillAttempts: attemptCount(previous.fillAttempts) }) },
   });
   if (res.count !== 1) throw new Error(`Task ${taskId} is not QUEUED (already claimed, changed or finished)`);
   return { ...(await db.csTask.findUnique({ where: { id: taskId } })), claimToken };
@@ -628,9 +644,19 @@ export async function completeTask(
     report.cleanupErrors.length === 0 && typeof timings.paste_verified === "number" && Number.isFinite(timings.paste_verified) &&
     timings.paste_verified >= 0 && typeof timings.cleared === "number" && Number.isFinite(timings.cleared) &&
     timings.cleared >= timings.paste_verified;
-  const technical = (outcome === "NOT_ATTEMPTED" || cleared) && !!opts.claimToken &&
-    claimTokenOf(task.claimedBy) === opts.claimToken && isAutoSend(task) && approvalFresh(task) &&
-    TRANSIENT_UI_ERRORS.has(opts.error ?? "") && !hasSendOrDraftEvidence(prior) && !hasSendOrDraftEvidence(report);
+  // The text never stood in the field as approved, and the field is proven empty
+  // again with the tab closed: the hub issued no Send permit for this claim, so
+  // nothing can have been sent. Repeated on the same approval, a bounded number of times.
+  const emptied = outcome === "FAILED" && phase === "fill" && report.readbackMatched !== true && !("paste_verified" in timings) &&
+    report.fieldEmpty === true && report.tabClosed === true && Array.isArray(report.cleanupErrors) && report.cleanupErrors.length === 0 &&
+    typeof timings.paste_intent === "number" && Number.isFinite(timings.paste_intent) && timings.paste_intent >= 0 &&
+    typeof timings.cleared === "number" && Number.isFinite(timings.cleared) && timings.cleared >= timings.paste_intent &&
+    !permitOfClaim(task);
+  const fillAttempts = attemptCount(prior.fillAttempts) + Number(emptied);
+  const fillRetry = emptied && fillRetryable(opts.error ?? "") && fillAttempts < MAX_FILL_ATTEMPTS;
+  const technical = (((outcome === "NOT_ATTEMPTED" || cleared) && TRANSIENT_UI_ERRORS.has(opts.error ?? "")) || fillRetry) &&
+    !!opts.claimToken && claimTokenOf(task.claimedBy) === opts.claimToken && isAutoSend(task) && approvalFresh(task) &&
+    !hasSendOrDraftEvidence(prior) && !hasSendOrDraftEvidence(report);
   if (recovering && !technical) throw new Error("The abandoned claim needs verified pre-send evidence under its original approval");
   if (outcome === "NOT_ATTEMPTED" || technical) {
     const count = attemptCount(prior.notAttempted) + Number(outcome === "NOT_ATTEMPTED");
@@ -645,7 +671,7 @@ export async function completeTask(
           status: blocked ? "BLOCKED" : "QUEUED",
           claimedBy: null,
           claimedAt: null,
-          resultJson: JSON.stringify({ notAttempted: count, lastPhase: phase, at: now.toISOString(), ...receipt, ...retry }),
+          resultJson: JSON.stringify({ notAttempted: count, fillAttempts, lastPhase: phase, at: now.toISOString(), ...receipt, ...retry }),
           error: opts.error ?? null,
         },
       });

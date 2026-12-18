@@ -121,7 +121,7 @@ class FakeDesktop:
         if name == 'Write Message':
             self.value = self.open_value
         if name == 'Reply':
-            self.focus = True
+            self.focus = not getattr(self, 'focus_lost_for_good', False)
 
     def zoom_out(self):
         self.events.append('zoom_out')
@@ -141,6 +141,9 @@ class FakeDesktop:
         self.on_scroll()
 
     def prepare_paste(self, body):
+        failures = getattr(self, 'clipboard_failures', [])
+        if failures:
+            raise failures.pop(0)
         self.clipboard = body
 
     def paste(self):
@@ -152,17 +155,37 @@ class FakeDesktop:
             return
         self.value = 'mismatch' if self.corrupt_paste else self.clipboard.replace('\n', '\r\n')
 
-    def type_text(self, body):
-        self.events.append('type')
+    def restart_clipboard_helper(self):
+        self.events.append('clipboard_restart')
+        if getattr(self, 'restart_fails', False):
+            raise sender.Refused('clipboard_helper_restart_failed')
+        if getattr(self, 'restart_heals', True):
+            self.stale_pastes = 0
+
+    def type_text(self, body, before):
+        # Like the real one: the caller looks at the field before every keyboard step.
+        typed = ''
+        pieces = []
+        for index, line in enumerate(body.replace('\r\n', '\n').split('\n')):
+            pieces += (['\n'] if index else []) + ([line] if line else [])
+        for piece in pieces:
+            before(typed)
+            if 'type' not in self.events:
+                self.events.append('type')
+            self.events.append('type_step')
+            typed += piece
+            if not getattr(self, 'keys_go_elsewhere', False):
+                self.value = typed.replace('\n', '\r\n')
         if getattr(self, 'corrupt_type', False):
             self.value = 'mismatch'
-            return
-        self.value = body.replace('\n', '\r\n')
 
     def clear(self):
         self.events.append('clear')
         if not self.fail_clear:
             self.value = ''
+        if getattr(self, 'clear_drops_focus', False):
+            self.focus = False
+            self.focus_lost_for_good = True
 
     def reload(self):
         self.events.append('reload')
@@ -380,19 +403,149 @@ class ReplyTest(unittest.TestCase):
         self.assertIn('paste_verified', result['timings'])
         self.permit.assert_not_called()
 
-    def test_stale_clipboard_is_cleared_and_typed_instead(self):
-        # 16.12.2026: another task's text sat in the Windows clipboard.
-        self.desktop.stale_pastes = 1
+    def test_stale_clipboard_restarts_the_helper_and_pastes_again(self):
+        # 10–18.12.2026: rdpclip.exe on the VPS hung, every paste carried another task's text.
+        self.desktop.stale_pastes = 5
         result = self.execute()
         self.assertTrue(result['result']['readbackMatched'])
         self.assertIn('sendClickedAt', result['result'])
+        events = self.desktop.events
+        self.assertEqual((events.count('paste'), events.count('clipboard_restart'), events.count('type')), (2, 1, 0))
+        # The wrong text is cleared before the helper is touched or anything is pasted again.
+        self.assertLess(events.index('clear'), events.index('clipboard_restart'))
+        self.assertEqual(len(result['result']['readbackDiag']), 1)
+        self.assertEqual([step['method'] for step in result['result']['fillTrace']],
+                         ['paste', 'paste_after_clipboard_restart'])
+
+    def test_clipboard_still_stale_after_restart_is_typed_instead(self):
+        # 16.12.2026: another task's text sat in the Windows clipboard.
+        self.desktop.stale_pastes = 5
+        self.desktop.restart_heals = False
+        result = self.execute()
+        self.assertTrue(result['result']['readbackMatched'])
+        self.assertIn('sendClickedAt', result['result'])
+        events = self.desktop.events
+        self.assertEqual((events.count('paste'), events.count('clipboard_restart'), events.count('type')), (2, 1, 1))
+        self.assertEqual(len(result['result']['readbackDiag']), 2)
+
+    def test_failed_helper_restart_goes_straight_to_typing(self):
+        self.desktop.stale_pastes = 5
+        self.desktop.restart_fails = True
+        result = self.execute()
+        self.assertTrue(result['result']['readbackMatched'])
+        events = self.desktop.events
+        self.assertEqual((events.count('paste'), events.count('type')), (1, 1))
+        self.assertEqual(result['result']['fillTrace'][1],
+                         dict(method='paste_after_clipboard_restart', skipped='clipboard_helper_restart_failed'))
+
+    def test_termination_during_helper_restart_is_not_swallowed(self):
+        self.desktop.stale_pastes = 5
+        with patch.object(self.desktop, 'restart_clipboard_helper', side_effect=sender.Refused('terminated')):
+            result = self.assert_stopped('terminated', 'FAILED')['result']
+        self.assertNotIn('type', self.desktop.events)
+        self.assertTrue(result['fieldEmpty'])
+
+    def test_text_the_keyboard_cannot_carry_is_never_typed(self):
+        body = 'Caf\u00e9 \u2014 approved response.'
+        task = dict(TASK, payload=dict(TASK['payload'], body=body), bodySha256=sender.sha(body))
+        self.desktop.stale_pastes = 5
+        self.desktop.restart_heals = False
+        result = self.execute(task=task)
+        self.assertEqual((result['outcome'], result['error']), ('FAILED', 'readback_hash_mismatch'))
+        self.assertNotIn('type', self.desktop.events)
+        self.assertNotIn('Send', self.desktop.events)
+        self.assertTrue(result['result']['fieldEmpty'])
+        self.assertEqual(result['result']['fillTrace'][-1], dict(method='type', skipped='not_typable'))
+
+    def test_focus_lost_while_clearing_means_not_one_key_is_typed(self):
+        # Review 18.12.2026: an empty field is not enough, the keys must have somewhere to go.
+        self.desktop.stale_pastes = 5
+        self.desktop.restart_fails = True
+        self.desktop.clear_drops_focus = True
+        result = self.execute()
+        self.assertEqual((result['outcome'], result['error']), ('FAILED', 'clear_focus_unproven'))
+        self.assertNotIn('type', self.desktop.events)
+        self.assertNotIn('Send', self.desktop.events)
+        self.permit.assert_not_called()
+
+    def test_keys_that_do_not_reach_the_field_stop_after_one_piece(self):
+        body = 'Hello Karl,\n\n- the outer box\nThank you'
+        task = dict(TASK, payload=dict(TASK['payload'], body=body), bodySha256=sender.sha(body))
+        self.desktop.stale_pastes = 5
+        self.desktop.restart_fails = True
+        self.desktop.keys_go_elsewhere = True
+        result = self.execute(task=task)
+        self.assertEqual((result['outcome'], result['error']), ('FAILED', 'type_progress_mismatch'))
+        self.assertEqual(self.desktop.events.count('type_step'), 1)
+        self.assertNotIn('Send', self.desktop.events)
+        self.permit.assert_not_called()
+
+    def test_typing_looks_at_the_field_before_every_keyboard_step(self):
+        desktop = sender.Desktop.__new__(sender.Desktop)
+        steps = []
+        desktop.hands = lambda *args: steps.append(args)
+        with patch.object(sender.time, 'sleep'):
+            desktop.type_text('ab\r\n\r\n- c', lambda typed: steps.append(('look', typed)))
+        self.assertEqual(steps, [('look', ''), ('type', 'ab'), ('look', 'ab'), ('key', 'shift+Return'),
+                                 ('look', 'ab\n'), ('key', 'shift+Return'), ('look', 'ab\n\n'), ('type', '- c')])
+
+    def test_a_clipboard_that_cannot_be_loaded_goes_on_to_the_next_way(self):
+        # Review 18.12.2026: an xclip timeout before the first paste used to end the attempt.
+        slow = sender.subprocess.TimeoutExpired(['xclip', '-selection', 'clipboard', '-i'], 10)
+        self.desktop.clipboard_failures = [slow]
+        result = self.execute()
+        self.assertTrue(result['result']['readbackMatched'])
+        self.assertEqual(result['result']['fillTrace'][0], dict(method='paste', skipped='clipboard_tool_timeout'))
+        self.assertEqual(result['result']['fillTrace'][1], dict(method='paste_after_clipboard_restart', matched=True))
         self.assertEqual(self.desktop.events.count('paste'), 1)
-        self.assertEqual(self.desktop.events.count('type'), 1)
-        diag = result['result']['readbackDiag']
-        self.assertEqual(len(diag), 1)
+        # Twice unusable: typed.
+        self.setUp()
+        self.desktop.clipboard_failures = [slow, sender.Refused('clipboard_not_set')]
+        result = self.execute()
+        self.assertTrue(result['result']['readbackMatched'])
+        self.assertEqual((self.desktop.events.count('paste'), self.desktop.events.count('type')), (0, 1))
+
+    def test_any_other_failure_before_the_first_paste_still_stops(self):
+        self.desktop.clipboard_failures = [sender.Refused('rdp_owner_changed')]
+        self.assert_stopped('rdp_owner_changed', 'NOT_ATTEMPTED')
+        self.assertNotIn('paste', self.desktop.events)
+        self.assertNotIn('type', self.desktop.events)
+
+    def test_clipboard_helper_restart_touches_one_session_and_always_removes_its_task(self):
+        script = sender.RDPCLIP_RESTART
+        self.assertIn("Where-Object {$_.SessionId -eq $s} | Stop-Process", script)
+        self.assertIn("'System32\\rdpclip.exe'", script)
+        self.assertRegex(script, r"finally\{Unregister-ScheduledTask -TaskName 'SSCC-RdpClip'")
+        self.assertLess(len(script.encode('utf-16-le')) * 4 / 3, 6000)   # fits one WinRM command line
+        desktop = sender.Desktop.__new__(sender.Desktop)
+        desktop.guard = lambda: None
+        for answer, ok in [(b'rdpclip=1', True), (b'noise\r\nrdpclip=1\r\n', True), (b'rdpclip=11', False),
+                           (b'rdpclip=0', False), (b'rdpclip=sessions2', False), (b'', False)]:
+            session = Mock()
+            session.run_ps.return_value = Mock(status_code=0, std_out=answer)
+            with patch.object(sender.worker, 'winrm_session', return_value=session), patch.object(sender.time, 'sleep'):
+                if ok:
+                    desktop.restart_clipboard_helper()
+                else:
+                    with self.assertRaisesRegex(sender.Refused, 'clipboard_helper_restart_failed'):
+                        desktop.restart_clipboard_helper()
+
+    def test_a_failing_step_is_named_without_its_arguments(self):
+        failed = sender.subprocess.CalledProcessError(1, ['/root/scripts/ss_hands.sh', 'type', '- the outer shipping box'])
+        self.assertEqual(sender.error_code(failed), 'hands_failed:type')
+        slow = sender.subprocess.TimeoutExpired(['/root/scripts/ss_hands.sh', 'key', 'ctrl+v'], 40)
+        self.assertEqual(sender.error_code(slow), 'hands_timeout:key')
+        self.assertEqual(sender.error_code(sender.subprocess.CalledProcessError(1, ['xclip', '-selection'])), 'clipboard_tool_failed')
+        self.assertEqual(sender.error_code(sender.subprocess.CalledProcessError(1, ['python3', 'x.py'])), 'CalledProcessError')
+
+    def test_typable_is_plain_ascii_and_line_breaks(self):
+        self.assertTrue(sender.typable('Hello Karl,\r\n- the outer box "Delivered" (2Day)'))
+        self.assertFalse(sender.typable('It\u2019s here'))
+        self.assertFalse(sender.typable('tab\there'))
 
     def test_wrong_text_every_round_stops_without_send(self):
         self.desktop.stale_pastes = 10
+        self.desktop.restart_heals = False
         self.desktop.corrupt_type = True
         result = self.assert_stopped('readback_hash_mismatch', 'FAILED')['result']
         self.assertEqual(len(result['readbackDiag']), 3)

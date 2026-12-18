@@ -24,7 +24,7 @@ import {
   setSendTransport,
   verifySentEvidence,
 } from "../send-verification";
-import { buyerWords, claimTask, completeTask, isAutoSend, issueSendPermit, listTasks, nothingSent, normalizeBody, releaseAbandonedClaims, sendModeOf, setSendMode } from "../cs-tasks";
+import { MAX_FILL_ATTEMPTS, buyerWords, claimTask, completeTask, isAutoSend, issueSendPermit, listTasks, nothingSent, normalizeBody, releaseAbandonedClaims, sendModeOf, setSendMode } from "../cs-tasks";
 import { agentClickedThis } from "../answered";
 import { arrivalKey, compareArrival, newerBuyerMessageInMail, newerBuyerMessages, ReplyOutdated, type CaseMessage, type QueueSources } from "../case-queue";
 
@@ -181,6 +181,74 @@ test("a cleared field alone never authorizes an automatic retry", async () => {
     await assert.rejects(() => completeTask("t1", "NOT_ATTEMPTED", {claimToken: "tok-1", error: "UIA refused: message_text", result: { phase: "precheck", ...evidence }}, fakeDb(contradictory, { ...ON }).db), /contradicts/);
     assert.equal(contradictory.status, "CLAIMED");
   }
+});
+
+const textDidNotLand = {
+  error: "readback_hash_mismatch", claimToken: "tok-1",
+  result: { phase: "fill", fieldEmpty: true, tabClosed: true, cleanupErrors: [], timings: { paste_intent: 2, cleared: 9 } },
+};
+
+test("a reply whose text did not land is sent again on the same approval, four attempts in all", async () => {
+  const row = claimed();
+  const approval = row.approvedAt;
+  const { db } = fakeDb(row, { ...ON });
+  let token = "tok-1";
+  for (let attempt = 1; attempt < MAX_FILL_ATTEMPTS; attempt++) {
+    const done = await completeTask("t1", "FAILED", { ...textDidNotLand, claimToken: token }, db);
+    assert.equal(done.stage, "requeued", `attempt ${attempt}`);
+    assert.equal(row.status, "QUEUED");
+    const saved = JSON.parse(String(row.resultJson));
+    assert.equal(saved.fillAttempts, attempt);
+    if (attempt === 1) assert.equal(saved.retryAt, saved.at, "the first repeat is due at once");
+    // The wait before the next attempt is the sender's business; here it has passed.
+    row.resultJson = JSON.stringify({ ...saved, retryAt: new Date(0).toISOString() });
+    const next = await claimTask("t1", "salutem-vps", db, open);
+    assert.equal(next.approvedAt, approval, "no new approval is invented");
+    assert.equal(JSON.parse(String(row.resultJson)).fillAttempts, attempt, "the count survives the next claim");
+    token = next.claimToken;
+  }
+  const last = await completeTask("t1", "FAILED", { ...textDidNotLand, claimToken: token }, db);
+  assert.equal(last.stage, "blocked");
+  assert.equal(row.status, "FAILED", "after the fourth failure the owner decides");
+});
+
+test("a broken screen step during the fill is repeated; a verdict about the conversation is not", async () => {
+  for (const error of ["hands_failed:type", "hands_timeout:key", "CalledProcessError", "clipboard_not_set", "UIA request expired without a current result"]) {
+    const row = claimed();
+    await completeTask("t1", "FAILED", { ...textDidNotLand, error }, fakeDb(row, { ...ON }).db);
+    assert.equal(row.status, "QUEUED", error);
+  }
+  for (const error of ["thread_history_changed", "thread_identity_mismatch", "last_buyer_message_differs", "seller_already_last", "approved_body_already_present", "mode_changed", "hands_failed:TYPE; rm", ""]) {
+    const row = claimed();
+    await completeTask("t1", "FAILED", { ...textDidNotLand, error }, fakeDb(row, { ...ON }).db);
+    assert.equal(row.status, "FAILED", error);
+  }
+});
+
+test("a failed fill is repeated only when the field is proven empty and no Send was authorised", async () => {
+  for (const overrides of [
+    { fieldEmpty: false }, { tabClosed: false }, { cleanupErrors: ["tab:tab_close_unproven"] }, { cleanupErrors: undefined },
+    { timings: { cleared: 9 } }, { timings: { paste_intent: 9, cleared: 2 } }, { timings: { paste_intent: 2 } },
+    { timings: { paste_intent: 2, cleared: 9, permit_requested: 5 } }, { timings: { paste_intent: 2, paste_verified: 4, cleared: 9 } },
+    { draftLeft: true }, { sendClickedAt: new Date().toISOString() }, { phase: "draft_left" }, { phase: "verify" },
+  ]) {
+    const row = claimed();
+    await completeTask("t1", "FAILED", { ...textDidNotLand, result: { ...textDidNotLand.result, ...overrides } }, fakeDb(row, { ...ON }).db);
+    assert.equal(row.status, "FAILED", JSON.stringify(overrides));
+  }
+  for (const over of [
+    { approvedBy: "agent" }, { approvedAt: new Date(0) }, { payloadJson: payload({ sendMode: "manual" }) },
+    { resultJson: JSON.stringify({ permit: { id: "p", claim: claimMark("tok-1") } }) },
+    { resultJson: JSON.stringify({ permitWithdrawn: { id: "p" } }) },
+    { resultJson: JSON.stringify({ fillAttempts: MAX_FILL_ATTEMPTS - 1 }) },
+  ]) {
+    const row = claimed(over);
+    await completeTask("t1", "FAILED", textDidNotLand, fakeDb(row, { ...ON }).db);
+    assert.equal(row.status, "FAILED", JSON.stringify(over));
+  }
+  const foreign = claimed();
+  await assert.rejects(() => completeTask("t1", "FAILED", { ...textDidNotLand, claimToken: "someone-else" }, fakeDb(foreign, { ...ON }).db));
+  assert.equal(foreign.status, "CLAIMED");
 });
 
 test("a temporary evidence read failure cannot cancel an approved reply", async () => {
