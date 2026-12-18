@@ -36,9 +36,12 @@ the system; what still cannot be sent is told to him at once.
 
 ## The line in practice — every approved reply since 2026-11-29
 
-23 approvals. 1 was replaced by a newer buyer message before sending. Of the other
-22: 21 sent by the sender and confirmed by Amazon, 1 closed by the owner by hand
-after a failed attempt (15.12). When nothing is in the way, approval → Amazon's
+25 approvals (counted at 10:30 ET on 18.12). 1 was replaced by a newer buyer message
+before sending. Of the other 24: 23 sent by the sender and confirmed by Amazon, 1
+closed by the owner by hand after a failed attempt (15.12). The last two were
+approved at 10:22:29 and 10:22:45 ET on 18.12, after the clipboard repair: Send at
+10:24:16 and 10:27:33 (one reply per run), Amazon's confirmation at 10:24:38 and
+10:29:02, paste verified on the first try both times. When nothing is in the way, approval → Amazon's
 confirmation takes **2–4 minutes** (five of five on 07–09.12).
 
 | When (ET) | What the owner saw | Real cause | Status |
@@ -116,6 +119,12 @@ eight fixed before the deploy; the findings are the bullets above marked by the
 words "never reported", "every keyboard step", "one Setting row", "skips to the
 next way", "that session only", "on record".
 
+Deployed 18.12: sender and runner copied to the server at 10:27 ET (backups
+`*.bak-20261218`, tests run there first: 160 passed); the helper restart was run
+live on Salutem through `Desktop.restart_clipboard_helper()` under the screen
+lease — the test text then arrived in the Windows clipboard. Hub part: commit
+`fd9d9ec5d`.
+
 Unchanged on purpose: one Send click per claim; an UNKNOWN result is never
 repeated; the permit; the reader (read-only, no Invoke/SetValue).
 
@@ -128,7 +137,7 @@ repeated; the permit; the reader (read-only, no Invoke/SetValue).
    makes such a wait visible; the release rule belongs to the VPS queue (Jackie).
 2. **The post-send read-back** still fails (`UIA refused: message_layout` /
    `sent_text_not_read_back`), so every send is reported UNKNOWN and Amazon's mail
-   settles it — 21 of 21 so far, within seconds to five minutes.
+   settles it — 23 of 23 so far, within seconds to five minutes.
 3. **Why `rdpclip.exe` hung** is not known (it started at the 10.12 logon). The
    sender now repairs it by itself; the cause may come back.
 4. **A note can be delivered twice** if two relay runs overlap (the relay asks,
