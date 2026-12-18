@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { prisma } from "../src/lib/prisma";
-import { amazonSafe, GROUNDS, measureChanged } from "../src/lib/adjustments/recovery/grounds";
+import { amazonSafe, GROUNDS, measureGrewAny } from "../src/lib/adjustments/recovery/grounds";
 import { cancelJob } from "../src/lib/adjustments/recovery/jobs";
 
 async function main() {
@@ -44,7 +44,7 @@ async function main() {
   for (const j of open) {
     const txs = JSON.parse(j.transactions) as string[];
     const pens = await prisma.adjustmentLedgerPenalty.findMany({ where: { storeId: j.storeId, transactionId: { in: txs } } });
-    const bad = pens.filter((p) => measureChanged(p.declared, p.audited) !== false);
+    const bad = pens.filter((p) => measureGrewAny(p.declared, p.audited) !== false);
     if (!bad.length) continue;
     console.log(`✗ ${j.id} ${j.groundKey}: ${bad.length} строк с выросшим/неизвестным замером → отмена`);
     if (!dry) await cancelJob(j.id, `довод ${j.groundKey} противоречит замеру (${bad.map((p) => p.orderId).join(", ")})`);

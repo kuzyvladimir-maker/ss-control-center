@@ -143,13 +143,39 @@ test("measureChanged understands both registry formats", async () => {
 });
 
 test("no job claims 'no change' when the audit grew", { skip: !existsSync(SNAP) }, async () => {
-  const { GROUNDS, measureChanged } = await import("../recovery/grounds");
+  const { GROUNDS, measureGrewAny } = await import("../recovery/grounds");
   const { L, derived, attribution } = model();
   const pen = new Map(L.penalties.map((p) => [p.transactionId, p]));
   const noChange = new Set(Object.values(GROUNDS).flat().filter((g) => g.requiresNoChange).map((g) => g.key));
   const jobs = planJobs({ storeId: "store1", penalties: L.penalties, derived, attribution, now: NOW, busyTransactions: new Set(), busyCases: new Set(), createdToday: { newCases: -1e9, followUps: -1e9 } });
   for (const j of jobs) {
     if (!j.groundKey || !noChange.has(j.groundKey)) continue;
-    for (const t of j.transactions) assert.equal(measureChanged(pen.get(t)!.declared, pen.get(t)!.audited), false, `${j.dedupeKey} ${t}`);
+    for (const t of j.transactions) assert.equal(measureGrewAny(pen.get(t)!.declared, pen.get(t)!.audited), false, `${j.dedupeKey} ${t}`);
+  }
+});
+
+test("strict growth check, duplicate postings, clean order lists (18.12 review)", async () => {
+  const { measureGrewAny, patternOf, composeDisputeText, GROUNDS, composeFollowUp } = await import("../recovery/grounds");
+  assert.equal(measureGrewAny("12x12x10/9lb", "13x13x10/9lb"), true);
+  assert.equal(measureGrewAny("12x9x9/8lb", "12x9x9/7lb"), false);
+  assert.equal(measureGrewAny("7x7x6/1lb", "7x7x6/1lb"), false);
+  // SURCHARGE_ONLY с ростом на 1" — это рост, а не адресная надбавка.
+  assert.equal(patternOf({ labelPaidCents: 2366, carrierChargeCents: 2391, amountCents: 25, cls: "SURCHARGE_ONLY", carrier: "FEDEX", audited: "13x13x10/9lb", declared: "12x12x10/9lb" } as never), "UNIFORM_GROWTH");
+  const line = { orderId: "113-3500894-0746612", tracking: "1", amountCents: 233, labelPaidCents: 3538, carrierChargeCents: 3771, declared: "24x13x16/38lb", audited: "24x13x16/38lb", date: "2026-09-24" };
+  const t = composeDisputeText("SURCHARGE", GROUNDS.SURCHARGE[0], { lines: [line, line], previousCases: [], attemptNo: 1 });
+  assert.match(t.body, /charged again as a separate transaction/);
+  assert.equal(t.body.match(/charged again/g)!.length, 1);
+  const f = composeFollowUp("1", "ORDER_LIST", { totalCents: 0, orders: ["111-1111111-1111111"] });
+  assert.doesNotMatch(f.body, /\?/);
+});
+
+test("ASK_ORDER_LIST never carries '?' and approved cases are not asked", { skip: !existsSync(SNAP) }, async () => {
+  const { L, derived, attribution } = model();
+  const jobs = planJobs({ storeId: "store1", penalties: L.penalties, derived, attribution, now: NOW, busyTransactions: new Set(), busyCases: new Set(), createdToday: { newCases: -1e9, followUps: -1e9 } });
+  const approved = new Set(derived.cases.filter((c) => c.status === "APPROVED").map((c) => c.caseId));
+  for (const j of jobs.filter((x) => x.type === "ASK_ORDER_LIST")) {
+    assert.ok(!j.orderIds.includes("?"), j.dedupeKey);
+    assert.ok(!j.body!.includes("?"), j.dedupeKey);
+    assert.ok(!approved.has(j.caseId ?? j.parentCaseId ?? ""), j.dedupeKey);
   }
 });

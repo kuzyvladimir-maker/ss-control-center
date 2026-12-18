@@ -255,8 +255,12 @@ export function planJobs(input: EngineInput): ProposedJob[] {
     const probableLines = current.filter((l) => eff.get(l.transactionId) === "PROBABLE");
     const openCents = openLines.reduce((s, l) => s + l.amountCents, 0);
 
+    // Amazon уже одобрил кейс, и кредит по сумме сходится — спрашивать список
+    // заказов незачем (18.12: исполнитель видел одобрения в закрытых кейсах).
+    if (probableLines.length && c.status === "APPROVED") continue;
     if (probableLines.length) {
-      const body = composeFollowUp(c.caseId, "ORDER_LIST", { totalCents: 0, orders: [...new Set(probableLines.map((l) => l.orderId ?? "?"))].slice(0, 40) });
+      const askOrders = [...new Set(probableLines.map((l) => l.orderId).filter((o): o is string => Boolean(o) && o !== "?"))];
+      const body = composeFollowUp(c.caseId, "ORDER_LIST", { totalCents: 0, orders: askOrders.slice(0, 60) });
       // Закрытый кейс: Reply недоступен — спрашиваем новым Email-кейсом со ссылкой на него.
       const closed = c.status === "AUTO_CLOSED" || c.status === "DENIED";
       jobs.push({
@@ -267,7 +271,7 @@ export function planJobs(input: EngineInput): ProposedJob[] {
         pattern: c.pattern,
         groundKey: null,
         attemptNo: null,
-        orderIds: [...new Set(probableLines.map((l) => l.orderId ?? "?"))],
+        orderIds: askOrders,
         transactions: probableLines.map((l) => l.transactionId).sort(),
         amountCents: probableLines.reduce((s, l) => s + l.amountCents, 0),
         subject: body.subject,

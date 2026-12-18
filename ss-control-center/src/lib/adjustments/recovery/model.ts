@@ -273,6 +273,15 @@ export function attributeCredits(
       const r = rowInfo.get(p.transactionId);
       return r && r.caseIds.length && (remainingPen.get(p.transactionId) ?? 0) > 0 && r.state !== "CREDITED";
     });
+  // Amazon отказал по кейсу строки уже после даты кредита — значит, этот кредит
+  // не за неё (18.12: кейсы 23964111301, 23976311251, 24003400491 — отказ 03–04.12,
+  // а пакет $6.41 пришёл 24.11).
+  const deniedAfter = (p: PenaltyRow, day: string) => {
+    if (!day) return false;
+    const r = rowInfo.get(p.transactionId);
+    const cs = r?.currentCaseId ? caseStatus.get(r.currentCaseId) : undefined;
+    return r?.state === "DENIED" && cs?.status === "DENIED" && !!cs.lastAmazonReplyAt && cs.lastAmazonReplyAt >= day;
+  };
   const rank = (p: PenaltyRow) => {
     const r = rowInfo.get(p.transactionId)!;
     const cs = r.currentCaseId ? caseStatus.get(r.currentCaseId) : undefined;
@@ -318,7 +327,7 @@ export function attributeCredits(
     for (const c of list) {
       const day = (c.dateEt ?? c.postedUtc ?? "").slice(0, 10);
       const pool = openCandidates()
-        .filter((p) => Math.abs(p.amountCents - amount) <= 5 && (!day || !p.dateEt || p.dateEt <= day))
+        .filter((p) => Math.abs(p.amountCents - amount) <= 5 && (!day || !p.dateEt || p.dateEt <= day) && !deniedAfter(p, day))
         .sort(cmp);
       if (!pool.length) continue;
       const method: AllocMethod = pool.length === 1 && list.length === 1 ? "UNIQUE_AMOUNT" : "CLASS_MULTIPLE";

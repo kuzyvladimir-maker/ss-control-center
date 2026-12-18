@@ -56,6 +56,22 @@ export function measureChanged(declared: string | null | undefined, audited: str
   return changed;
 }
 
+/**
+ * Строгая проверка для доводов «замер не изменился»: любая сторона или вес
+ * больше заявленного хоть на сколько-то → true. Найдено 18.12: строки
+ * 12x12x10 → 13x13x10 шли с доводом про адресную надбавку, а это рост на 1".
+ * Неизвестно (нет замера) → null.
+ */
+export function measureGrewAny(declared: string | null | undefined, audited: string | null | undefined): boolean | null {
+  const a = parseMeasureText(declared);
+  const b = parseMeasureText(audited);
+  if (!b.dims && b.weightLb == null) return null;
+  let grew = false;
+  if (a.dims && b.dims) grew ||= b.dims.some((v, i) => v - a.dims![i] >= 0.5);
+  if (a.weightLb != null && b.weightLb != null) grew ||= b.weightLb - a.weightLb >= 0.5;
+  return grew;
+}
+
 export const PATTERN_LABEL: Record<Pattern, string> = {
   ONE_RATE_TIER_MISMATCH: "FedEx One Rate → тариф 2Day",
   MEASUREMENT_ERROR: "Ошибка замера (одна ось / вес)",
@@ -85,7 +101,8 @@ export function patternOf(p: Pick<PenaltyRow, "labelPaidCents" | "carrierChargeC
   // «Надбавки при тех же габаритах» и «замер не изменился» — только если
   // замер действительно не вырос; иначе это рост габаритов/веса (найдено на
   // проверке формы 17.12: вес 32→43 lb шёл с доводом «ничего не менялось»).
-  const grew = measureChanged((p as { declared?: string | null }).declared ?? null, p.audited);
+  // Любой рост (даже на 1") — значит доплата из-за замера, а не надбавка.
+  const grew = measureGrewAny((p as { declared?: string | null }).declared ?? null, p.audited);
   if ((c === "SURCHARGE_ONLY" || c === "NO_BILLED_CHANGE") && grew) return "UNIFORM_GROWTH";
   if (c === "SURCHARGE_ONLY") return "SURCHARGE";
   if (c === "DECLARED_UNDER_DIMWEIGHT") return "DECLARED_UNDER_DIMWEIGHT";
@@ -253,7 +270,7 @@ export const GROUNDS: Record<Pattern, Ground[]> = {
       version: 1,
       title: "Адрес выдал Amazon (Address Correction / Residential)",
       body: () =>
-        "The ship-to address was supplied by Amazon with the order. Address-correction and residential/commercial surcharges on an Amazon-provided address cannot be attributed to the seller. Case 22413026541 was credited in full on exactly this basis.",
+        "The audit did not change the package, so the added charge is a surcharge. The ship-to address was supplied by Amazon with the order. If these are address-correction or residential/commercial surcharges, they arise from the Amazon-provided address and cannot be attributed to the seller; case 22413026541 was credited in full on exactly this basis. If they are any other surcharge, please name it for each shipment, since none was shown in the Buy Shipping quote.",
     },
     {
       key: "SURCHARGE_DAS_CHECK",
@@ -332,7 +349,7 @@ export function groundFor(pattern: Pattern, attemptNo: number, lines?: Array<Pic
   const start = (Math.max(1, attemptNo) - 1) % list.length;
   // Довод «замер не изменился» пропускаем, если по данным хоть одна строка выросла
   // или замера нет: Amazon получает только утверждения, которые подтверждают данные.
-  const ok = (g: Ground) => !g.requiresNoChange || (lines ?? []).every((l) => measureChanged(l.declared, l.audited) === false);
+  const ok = (g: Ground) => !g.requiresNoChange || (lines ?? []).every((l) => measureGrewAny(l.declared, l.audited) === false);
   for (let k = 0; k < list.length; k++) {
     const g = list[(start + k) % list.length];
     if (!lines || ok(g)) return g;
@@ -344,7 +361,13 @@ export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: Ground
   const total = ctx.lines.reduce((s, l) => s + l.amountCents, 0);
   const orders = [...new Set(ctx.lines.map((l) => l.orderId))];
   const subject = `Buy Shipping carrier adjustment dispute: ${orders.length} order${orders.length > 1 ? "s" : ""}, ${usd(total)}`;
+  // Две отдельные проводки с одинаковыми данными Amazon примет за опечатку —
+  // помечаем повтор явно (найдено 18.12: $2.33 по одному заказу дважды).
+  const seen = new Map<string, number>();
   const rows = ctx.lines.map((l) => {
+    const key = `${l.orderId}|${l.amountCents}|${l.date ?? ""}`;
+    const n = (seen.get(key) ?? 0) + 1;
+    seen.set(key, n);
     const parts = [`Order ${l.orderId}`];
     if (l.tracking) parts.push(`tracking ${l.tracking}`);
     if (l.labelPaidCents != null) parts.push(`label paid ${usd(l.labelPaidCents)}`);
@@ -352,6 +375,7 @@ export function composeDisputeText(pattern: Pattern, ground: Ground, ctx: Ground
     if (l.declared) parts.push(`declared ${l.declared}`);
     if (l.audited) parts.push(`audited ${l.audited}`);
     parts.push(`adjustment ${usd(l.amountCents)}${l.date ? ` (posted ${l.date})` : ""}`);
+    if (n > 1) parts.push(`charged again as a separate transaction (${n} of the same charge)`);
     return `- ${parts.join(", ")}`;
   });
   const shown = ctx.previousCases.slice(-3);
