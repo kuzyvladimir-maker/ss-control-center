@@ -146,7 +146,11 @@ async function overlayModuleEvents(storeId: string, penalties: PenaltyRow[]) {
   const extra = new Map<string, string[]>();
   const ourReplies = new Map<string, string>();
   for (const c of engineCases) {
+    // «Reply недоступен» (кейс Answered > 5 дней) — не решение Amazon. Если решение
+    // записано (отказ/одобрение), оно главнее пометки о закрытии (18.12).
+    const decided = c.events.some((e) => e.type === "DENIED" || e.type === "APPROVED");
     for (const e of c.events) {
+      if (decided && e.type === "AUTO_CLOSED") continue;
       const day = isoDay(e.at);
       const word = { FILED: "FILED", DENIED: "DENIED", APPROVED: "APPROVAL", AUTO_CLOSED: "CLOSED_NO_RESPONSE", CREDIT: "CREDITED" }[e.type as string];
       if (e.type === "OUR_REPLY") ourReplies.set(c.caseId, day);
@@ -171,7 +175,8 @@ async function overlayModuleEvents(storeId: string, penalties: PenaltyRow[]) {
       const cid = /(2\d{10})$/.exec(t)?.[1];
       const day = /(20\d{2}-\d{2}-\d{2})/.exec(t)?.[1] ?? "";
       const mine = jackie.filter((x) => x.caseId === cid);
-      return !mine.length || mine.every((x) => (x.date ?? "") < day);
+      // В тот же день, что подача Джеки, решение Amazon тоже добавляем.
+      return !mine.length || mine.every((x) => (x.date ?? "") <= day);
     });
     return { ...p, caseIds: [...ids, ...new Set(newIds)].join("|") || null, statusRaw: [known, ...tokens].filter(Boolean).join("; ") };
   });
